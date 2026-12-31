@@ -14,6 +14,20 @@ import (
 
 func (s *Server) handleListAccessKeys(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	if rawOrg := strings.TrimSpace(r.Header.Get("X-Kloud-Org")); rawOrg != "" && r.URL.Query().Get("mine") != "1" {
+		orgID, role, err := s.resolveActiveOrg(r)
+		if err != nil || !model.OrgRoleCanReadBuckets(role) {
+			writeJSONError(w, http.StatusForbidden, "sem permissão para listar chaves desta organização")
+			return
+		}
+		keys, err := s.svc.Users.ListAccessKeysByOrg(r.Context(), orgID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao listar chaves de acesso")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"access_keys": keys})
+		return
+	}
 	var filter *uuid.UUID
 	if user.Role != model.RoleAdmin || r.URL.Query().Get("mine") == "1" {
 		filter = &user.ID
@@ -31,6 +45,7 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name           string   `json:"name"`
 		UserID         string   `json:"user_id"`
+		OrgID          string   `json:"org_id"`
 		AllowedBuckets []string `json:"allowed_buckets"`
 		AllowedPrefix  string   `json:"allowed_prefix"`
 		Permissions    string   `json:"permissions"`
@@ -47,6 +62,28 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetUserID = parsed
+	}
+
+	targetOrgID := targetUserID
+	if strings.TrimSpace(req.OrgID) != "" || strings.TrimSpace(r.Header.Get("X-Kloud-Org")) != "" {
+		if strings.TrimSpace(req.OrgID) != "" {
+			parsedOrg, err := uuid.Parse(strings.TrimSpace(req.OrgID))
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "org_id inválido")
+				return
+			}
+			targetOrgID = parsedOrg
+			if !s.requireOrgPermission(w, r, targetOrgID, model.OrgRoleCanWriteObjects) {
+				return
+			}
+		} else {
+			orgID, role, err := s.resolveActiveOrg(r)
+			if err != nil || !model.OrgRoleCanWriteObjects(role) {
+				writeJSONError(w, http.StatusForbidden, "permissão insuficiente para criar chaves nesta organização")
+				return
+			}
+			targetOrgID = orgID
+		}
 	}
 
 	var allowedBuckets []string
@@ -69,7 +106,7 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 		expiresAt = &t
 	}
 
-	key, secret, err := s.svc.CreateScopedAccessKey(r.Context(), targetUserID, req.Name, allowedBuckets, req.AllowedPrefix, strings.TrimSpace(req.Permissions), expiresAt)
+	key, secret, err := s.svc.CreateScopedAccessKeyInOrg(r.Context(), targetUserID, targetOrgID, req.Name, allowedBuckets, req.AllowedPrefix, strings.TrimSpace(req.Permissions), expiresAt)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			writeJSONError(w, http.StatusBadRequest, "permissão inválida (use read, write ou readwrite)")

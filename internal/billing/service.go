@@ -51,6 +51,13 @@ type cachedEnforcement struct {
 	est       *model.BillingEstimate
 }
 
+// BillingNotifier sends transactional billing emails (invoices, receipts, alerts).
+type BillingNotifier interface {
+	SendInvoiceCreated(ctx context.Context, to, orgName, invoiceNumber, totalBRL, dueDate, invoiceURL string) error
+	SendInvoicePaid(ctx context.Context, to, orgName, invoiceNumber, totalBRL, method string) error
+	SendBillingAlert(ctx context.Context, to, orgName, kind, detail string) error
+}
+
 // Service handles buffered usage metering, plan enforcement, monthly invoicing, overdue checks, and HMAC billing webhooks.
 type Service struct {
 	cfg        *config.Config
@@ -58,6 +65,7 @@ type Service struct {
 	users      *repo.UserRepo
 	audit      *repo.AuditRepo
 	cipher     *crypto.Cipher
+	notifier   BillingNotifier
 	httpClient *http.Client
 
 	bufMu  sync.Mutex
@@ -87,6 +95,8 @@ func NewService(cfg *config.Config, billingRepo *repo.BillingRepo, users *repo.U
 }
 
 func (s *Service) Repo() *repo.BillingRepo { return s.repo }
+
+func (s *Service) SetNotifier(n BillingNotifier) { s.notifier = n }
 
 // Seed initializes default billing plans idempotently.
 func (s *Service) Seed(ctx context.Context) error {
@@ -234,7 +244,7 @@ func (s *Service) Flush(ctx context.Context) error {
 		}
 		rows = append(rows, model.UsageDaily{
 			Day:          k.day,
-			UserID:       k.userID,
+			OrgID:        k.userID,
 			BucketID:     bid,
 			BucketName:   k.bucketName,
 			EgressBytes:  d.egress,
@@ -414,12 +424,14 @@ func (s *Service) CheckAccess(ctx context.Context, ownerUserID uuid.UUID, access
 				s.InvalidateCache(ownerUserID)
 			}
 			s.EmitWebhook(ctx, "billing.limit.exceeded", map[string]any{
+				"org_id":  ownerUserID.String(),
 				"user_id": ownerUserID.String(),
 				"period":  period,
 				"metric":  exceededMetric,
 				"policy":  EffectivePolicy(plan, acct),
 				"plan":    plan.Slug,
 			})
+			s.notifyAlertAsync(acct, "exceeded", fmt.Sprintf("A métrica %s excedeu a franquia do plano %s no período %s.", exceededMetric, plan.Name, period))
 		}
 		policy := EffectivePolicy(plan, acct)
 		if policy == model.OverageBlock {
@@ -438,14 +450,79 @@ func (s *Service) CheckAccess(ctx context.Context, ownerUserID uuid.UUID, access
 			s.InvalidateCache(ownerUserID)
 		}
 		s.EmitWebhook(ctx, "billing.limit.warning", map[string]any{
+			"org_id":  ownerUserID.String(),
 			"user_id": ownerUserID.String(),
 			"period":  period,
 			"pct":     math.Round(maxPct*10) / 10,
 			"plan":    plan.Slug,
 		})
+		s.notifyAlertAsync(acct, "warning", fmt.Sprintf("O uso atingiu %.1f%% da franquia do plano %s no período %s.", math.Round(maxPct*10)/10, plan.Name, period))
 	}
 
 	return nil
+}
+
+func (s *Service) notifyTarget(acct *model.BillingAccount) (email, orgName string) {
+	if acct == nil {
+		return "", ""
+	}
+	email = strings.TrimSpace(acct.BillingEmail)
+	if email == "" {
+		email = strings.TrimSpace(acct.Email)
+	}
+	orgName = acct.OrgName
+	if orgName == "" {
+		orgName = acct.CompanyName
+	}
+	if orgName == "" {
+		orgName = acct.Username
+	}
+	return email, orgName
+}
+
+func (s *Service) notifyAlertAsync(acct *model.BillingAccount, kind, detail string) {
+	if s.notifier == nil {
+		return
+	}
+	to, orgName := s.notifyTarget(acct)
+	if to == "" {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.notifier.SendBillingAlert(ctx, to, orgName, kind, detail); err != nil {
+			slog.Warn("billing alert email failed", "to", to, "kind", kind, "err", err)
+		}
+	}()
+}
+
+// ChangePlan switches an organization's billing plan (self-service).
+func (s *Service) ChangePlan(ctx context.Context, orgID, planID uuid.UUID, actorID *uuid.UUID, actorName string) (*model.BillingAccount, error) {
+	plan, err := s.repo.GetPlanByID(ctx, planID)
+	if err != nil {
+		return nil, err
+	}
+	if !plan.IsActive {
+		return nil, fmt.Errorf("plano indisponível para contratação")
+	}
+	if _, err := s.repo.EnsureAccount(ctx, orgID, false); err != nil {
+		return nil, err
+	}
+	acct, err := s.repo.UpdateAccountPlan(ctx, orgID, planID)
+	if err != nil {
+		return nil, err
+	}
+	s.InvalidateCache(orgID)
+	s.recordAudit(ctx, actorID, actorName, "billing.plan.changed", map[string]any{
+		"org_id":    orgID.String(),
+		"plan_id":   plan.ID.String(),
+		"plan_slug": plan.Slug,
+		"plan_name": plan.Name,
+	})
+	return acct, nil
 }
 
 // ParsePeriodMonth parses "YYYY-MM" into inclusive start and end YYYY-MM-DD bounds.
@@ -493,8 +570,8 @@ func (s *Service) RunSnapshot(ctx context.Context, hours float64) (int, error) {
 	return n, err
 }
 
-// GenerateInvoiceForUser creates a monthly invoice for the given user and period ("YYYY-MM").
-func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, periodMonth string, actorID *uuid.UUID, actorName string) (*model.BillingInvoice, error) {
+// GenerateInvoiceForUser creates a monthly invoice for the given organization/user ID and period ("YYYY-MM").
+func (s *Service) GenerateInvoiceForUser(ctx context.Context, orgID uuid.UUID, periodMonth string, actorID *uuid.UUID, actorName string) (*model.BillingInvoice, error) {
 	if err := s.Flush(ctx); err != nil {
 		return nil, err
 	}
@@ -502,11 +579,11 @@ func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, 
 	if err != nil {
 		return nil, err
 	}
-	acct, err := s.repo.EnsureAccount(ctx, userID, s.isUserAdmin(ctx, userID))
+	acct, err := s.repo.EnsureAccount(ctx, orgID, s.isUserAdmin(ctx, orgID))
 	if err != nil {
 		return nil, err
 	}
-	usage, err := s.repo.GetUsageSummary(ctx, userID, start, end)
+	usage, err := s.repo.GetUsageSummary(ctx, orgID, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +601,8 @@ func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, 
 	planID := acct.Plan.ID
 	inv := &model.BillingInvoice{
 		ID:                   uuid.New(),
-		UserID:               userID,
+		OrgID:                orgID,
+		UserID:               acct.UserID,
 		PlanID:               &planID,
 		PlanName:             acct.Plan.Name,
 		PeriodStart:          start,
@@ -546,11 +624,12 @@ func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, 
 	if err != nil {
 		full = inv
 	}
-	s.InvalidateCache(userID)
+	s.InvalidateCache(orgID)
 	s.recordAudit(ctx, actorID, actorName, "billing.invoice.generated", map[string]any{
 		"invoice_id":     full.ID.String(),
 		"invoice_number": full.InvoiceNumber,
-		"user_id":        userID.String(),
+		"org_id":         orgID.String(),
+		"user_id":        acct.UserID.String(),
 		"period":         norm,
 		"total_cents":    full.TotalCents,
 		"status":         full.Status,
@@ -558,16 +637,33 @@ func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, 
 	s.EmitWebhook(ctx, "billing.invoice.created", map[string]any{
 		"invoice_id":     full.ID.String(),
 		"invoice_number": full.InvoiceNumber,
-		"user_id":        userID.String(),
+		"org_id":         orgID.String(),
+		"user_id":        acct.UserID.String(),
 		"period":         norm,
 		"total_cents":    full.TotalCents,
 		"status":         full.Status,
 		"due_at":         full.DueAt.Format(time.RFC3339),
 	})
+	if s.notifier != nil && full.TotalCents > 0 {
+		if to, orgName := s.notifyTarget(acct); to != "" {
+			invURL := s.cfg.ConsolePublicURL + "/?view=billing"
+			totalStr := FormatBRL(full.TotalCents)
+			dueStr := full.DueAt.Format("02/01/2006")
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := s.notifier.SendInvoiceCreated(mctx, to, orgName, full.InvoiceNumber, totalStr, dueStr, invURL); err != nil {
+					slog.Warn("invoice created email failed", "to", to, "err", err)
+				}
+			}()
+		}
+	}
 	return full, nil
 }
 
-// GenerateInvoicesForMonth generates missing invoices for every account in the requested month ("YYYY-MM").
+// GenerateInvoicesForMonth generates missing invoices for every organization account in the requested month ("YYYY-MM").
 func (s *Service) GenerateInvoicesForMonth(ctx context.Context, periodMonth string, actorID *uuid.UUID, actorName string) (created []model.BillingInvoice, skipped int, err error) {
 	if _, _, _, err := ParsePeriodMonth(periodMonth); err != nil {
 		return nil, 0, err
@@ -578,7 +674,11 @@ func (s *Service) GenerateInvoicesForMonth(ctx context.Context, periodMonth stri
 	}
 	created = make([]model.BillingInvoice, 0)
 	for _, acct := range accounts {
-		inv, err := s.GenerateInvoiceForUser(ctx, acct.UserID, periodMonth, actorID, actorName)
+		targetID := acct.OrgID
+		if targetID == uuid.Nil {
+			targetID = acct.UserID
+		}
+		inv, err := s.GenerateInvoiceForUser(ctx, targetID, periodMonth, actorID, actorName)
 		if errors.Is(err, repo.ErrAlreadyExists) {
 			skipped++
 			continue
@@ -597,11 +697,16 @@ func (s *Service) MarkInvoicePaid(ctx context.Context, id uuid.UUID, method, ref
 	if err != nil {
 		return nil, err
 	}
-	s.reconcileAccountAfterSettlement(ctx, inv.UserID)
-	s.InvalidateCache(inv.UserID)
+	orgID := inv.OrgID
+	if orgID == uuid.Nil {
+		orgID = inv.UserID
+	}
+	s.reconcileAccountAfterSettlement(ctx, orgID)
+	s.InvalidateCache(orgID)
 	s.recordAudit(ctx, actorID, actorName, "billing.invoice.paid", map[string]any{
 		"invoice_id":     inv.ID.String(),
 		"invoice_number": inv.InvoiceNumber,
+		"org_id":         orgID.String(),
 		"user_id":        inv.UserID.String(),
 		"payment_method": inv.PaymentMethod,
 		"payment_ref":    inv.PaymentRef,
@@ -610,11 +715,34 @@ func (s *Service) MarkInvoicePaid(ctx context.Context, id uuid.UUID, method, ref
 	s.EmitWebhook(ctx, "billing.invoice.paid", map[string]any{
 		"invoice_id":     inv.ID.String(),
 		"invoice_number": inv.InvoiceNumber,
+		"org_id":         orgID.String(),
 		"user_id":        inv.UserID.String(),
 		"total_cents":    inv.TotalCents,
 		"payment_method": inv.PaymentMethod,
 		"paid_at":        inv.PaidAt,
 	})
+	if s.notifier != nil {
+		to := strings.TrimSpace(inv.BillingEmail)
+		if to == "" {
+			to = strings.TrimSpace(inv.Email)
+		}
+		orgName := inv.OrgName
+		if orgName == "" {
+			orgName = inv.Username
+		}
+		if to != "" {
+			totalStr := FormatBRL(inv.TotalCents)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := s.notifier.SendInvoicePaid(mctx, to, orgName, inv.InvoiceNumber, totalStr, inv.PaymentMethod); err != nil {
+					slog.Warn("invoice paid email failed", "to", to, "err", err)
+				}
+			}()
+		}
+	}
 	return inv, nil
 }
 
@@ -624,31 +752,36 @@ func (s *Service) VoidInvoice(ctx context.Context, id uuid.UUID, notes string, a
 	if err != nil {
 		return nil, err
 	}
-	s.reconcileAccountAfterSettlement(ctx, inv.UserID)
-	s.InvalidateCache(inv.UserID)
+	orgID := inv.OrgID
+	if orgID == uuid.Nil {
+		orgID = inv.UserID
+	}
+	s.reconcileAccountAfterSettlement(ctx, orgID)
+	s.InvalidateCache(orgID)
 	s.recordAudit(ctx, actorID, actorName, "billing.invoice.voided", map[string]any{
 		"invoice_id":     inv.ID.String(),
 		"invoice_number": inv.InvoiceNumber,
+		"org_id":         orgID.String(),
 		"user_id":        inv.UserID.String(),
 		"notes":          notes,
 	})
 	return inv, nil
 }
 
-func (s *Service) reconcileAccountAfterSettlement(ctx context.Context, userID uuid.UUID) {
+func (s *Service) reconcileAccountAfterSettlement(ctx context.Context, orgID uuid.UUID) {
 	overdue, err := s.repo.ListUsersWithOverdueInvoices(ctx)
 	if err != nil {
 		return
 	}
-	if _, stillOverdue := overdue[userID]; stillOverdue {
+	if _, stillOverdue := overdue[orgID]; stillOverdue {
 		return
 	}
-	acct, err := s.repo.GetAccount(ctx, userID)
+	acct, err := s.repo.GetAccount(ctx, orgID)
 	if err != nil {
 		return
 	}
 	if acct.Status == model.BillingStatusPastDue || acct.Status == model.BillingStatusSuspended {
-		_ = s.repo.SetAccountStatus(ctx, userID, model.BillingStatusActive)
+		_ = s.repo.SetAccountStatus(ctx, orgID, model.BillingStatusActive)
 	}
 }
 
@@ -664,6 +797,7 @@ func (s *Service) RunOverdueCheck(ctx context.Context, now time.Time) (markedOve
 			s.EmitWebhook(ctx, "billing.invoice.overdue", map[string]any{
 				"invoice_id":     inv.ID.String(),
 				"invoice_number": inv.InvoiceNumber,
+				"org_id":         inv.OrgID.String(),
 				"user_id":        inv.UserID.String(),
 				"total_cents":    inv.TotalCents,
 				"due_at":         inv.DueAt.Format(time.RFC3339),
@@ -671,34 +805,36 @@ func (s *Service) RunOverdueCheck(ctx context.Context, now time.Time) (markedOve
 		}
 	}
 
-	overdueByUser, err := s.repo.ListUsersWithOverdueInvoices(ctx)
+	overdueByOrg, err := s.repo.ListUsersWithOverdueInvoices(ctx)
 	if err != nil {
 		return markedOverdue, 0, err
 	}
-	for uid, earliestDue := range overdueByUser {
-		acct, err := s.repo.GetAccount(ctx, uid)
+	for oid, earliestDue := range overdueByOrg {
+		acct, err := s.repo.GetAccount(ctx, oid)
 		if err != nil || acct.Plan == nil {
 			continue
 		}
 		grace := time.Duration(acct.Plan.GracePeriodDays) * 24 * time.Hour
 		if acct.Plan.BlockOnOverdue && now.After(earliestDue.Add(grace)) {
 			if acct.Status != model.BillingStatusSuspended {
-				if err := s.repo.SetAccountStatus(ctx, uid, model.BillingStatusSuspended); err == nil {
+				if err := s.repo.SetAccountStatus(ctx, oid, model.BillingStatusSuspended); err == nil {
 					suspended++
-					s.InvalidateCache(uid)
+					s.InvalidateCache(oid)
 					s.recordAudit(ctx, nil, "billing-worker", "billing.account.suspended", map[string]any{
-						"user_id":      uid.String(),
+						"org_id":       oid.String(),
 						"earliest_due": earliestDue.Format(time.RFC3339),
 					})
 					s.EmitWebhook(ctx, "billing.account.suspended", map[string]any{
-						"user_id":      uid.String(),
+						"org_id":       oid.String(),
+						"user_id":      acct.UserID.String(),
 						"earliest_due": earliestDue.Format(time.RFC3339),
 					})
+					s.notifyAlertAsync(acct, "suspended", fmt.Sprintf("A conta foi suspensa devido a fatura vencida desde %s.", earliestDue.Format("02/01/2006")))
 				}
 			}
 		} else if acct.Status == model.BillingStatusActive || acct.Status == model.BillingStatusWarning {
-			if err := s.repo.SetAccountStatus(ctx, uid, model.BillingStatusPastDue); err == nil {
-				s.InvalidateCache(uid)
+			if err := s.repo.SetAccountStatus(ctx, oid, model.BillingStatusPastDue); err == nil {
+				s.InvalidateCache(oid)
 			}
 		}
 	}

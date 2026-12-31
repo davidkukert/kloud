@@ -41,9 +41,9 @@ jobs:
 
       - name: Check JS syntax
         run: |
-          node --check web/static/app.js
-          node --check web/static/utils.js
-          node --check web/static/api.js
+          for f in web/static/*.js; do
+            node --check "$f"
+          done
 
       - name: Run go vet
         run: go vet ./...

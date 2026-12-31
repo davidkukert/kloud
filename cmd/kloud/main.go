@@ -17,8 +17,11 @@ import (
 	"github.com/davidkukert/kloud/internal/db"
 	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/mailer"
 	"github.com/davidkukert/kloud/internal/metrics"
+	"github.com/davidkukert/kloud/internal/migrator"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/payments"
 	"github.com/davidkukert/kloud/internal/replication"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
@@ -66,8 +69,12 @@ func main() {
 
 	bucketRepo := repo.NewBucketRepo(pool)
 	userRepo := repo.NewUserRepo(pool)
+	orgRepo := repo.NewOrgRepo(pool)
 	auditRepo := repo.NewAuditRepo(pool)
 	billingRepo := repo.NewBillingRepo(pool)
+	paymentRepo := repo.NewPaymentRepo(pool)
+	migrationRepo := repo.NewMigrationRepo(pool)
+	mailSvc := mailer.NewFromConfig(cfg)
 
 	svc := service.NewStorageService(
 		cfg,
@@ -78,20 +85,30 @@ func main() {
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
+	svc.Orgs = orgRepo
 	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
 	svc.Domains = repo.NewDomainRepo(pool)
+	svc.Migrations = migrationRepo
+	svc.Mailer = mailSvc
 	svc.Events = events.NewDispatcher(256, 4)
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
 	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	billingSvc.SetNotifier(mailSvc)
 	if err := billingSvc.Seed(ctx); err != nil {
 		slog.Error("falha ao inicializar planos de cobrança", "err", err)
 		os.Exit(1)
 	}
 	defer billingSvc.Close()
 	svc.Billing = billingSvc
+	paymentSvc := payments.NewService(cfg, paymentRepo, billingSvc, auditRepo)
+	migratorWorker := migrator.NewWorker(svc, migrationRepo)
+	defer migratorWorker.Close()
+	if n, ferr := migrationRepo.FailInterruptedJobs(ctx); ferr == nil && n > 0 {
+		slog.Warn("migrações interrompidas marcadas como falha", "count", n)
+	}
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
 		dk, _ := store.DiskUsage()
@@ -119,6 +136,8 @@ func main() {
 	consoleHandler := console.NewServer(svc, pool, lcWorker)
 	consoleHandler.SetReplicator(repWorker)
 	consoleHandler.SetBilling(billingSvc)
+	consoleHandler.SetPayments(paymentSvc)
+	consoleHandler.SetMigrator(migratorWorker)
 
 	s3Server := &http.Server{
 		Addr:              cfg.S3Addr,

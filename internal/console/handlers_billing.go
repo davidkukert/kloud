@@ -39,9 +39,12 @@ func (s *Server) handleBillingSummary(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureBillingReady(w) {
 		return
 	}
-	user := currentUser(r)
+	orgID, ok := s.resolveBillingOrg(w, r)
+	if !ok {
+		return
+	}
 	month := strings.TrimSpace(r.URL.Query().Get("month"))
-	acct, usage, est, err := s.billing.EstimateForUser(r.Context(), user.ID, month)
+	acct, usage, est, err := s.billing.EstimateForUser(r.Context(), orgID, month)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -59,6 +62,10 @@ func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	user := currentUser(r)
+	orgID, ok := s.resolveBillingOrg(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		BillingEmail      string `json:"billing_email"`
 		TaxID             string `json:"tax_id"`
@@ -69,13 +76,14 @@ func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
-	if _, err := s.billing.Repo().EnsureAccount(r.Context(), user.ID, user.Role == model.RoleAdmin); err != nil {
+	isAdmin := user.Role == model.RoleAdmin && orgID == user.ID
+	if _, err := s.billing.Repo().EnsureAccount(r.Context(), orgID, isAdmin); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao preparar conta")
 		return
 	}
 	acct, err := s.billing.Repo().UpdateAccountProfile(
 		r.Context(),
-		user.ID,
+		orgID,
 		strings.TrimSpace(req.BillingEmail),
 		strings.TrimSpace(req.TaxID),
 		strings.TrimSpace(req.CompanyName),
@@ -85,7 +93,7 @@ func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar dados de cobrança")
 		return
 	}
-	s.billing.InvalidateCache(user.ID)
+	s.billing.InvalidateCache(orgID)
 	writeJSON(w, http.StatusOK, acct)
 }
 
@@ -93,9 +101,12 @@ func (s *Server) handleBillingUsageCSV(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureBillingReady(w) {
 		return
 	}
-	user := currentUser(r)
+	orgID, ok := s.resolveBillingOrg(w, r)
+	if !ok {
+		return
+	}
 	month := strings.TrimSpace(r.URL.Query().Get("month"))
-	_, usage, _, err := s.billing.EstimateForUser(r.Context(), user.ID, month)
+	_, usage, _, err := s.billing.EstimateForUser(r.Context(), orgID, month)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -122,9 +133,12 @@ func (s *Server) handleBillingListInvoices(w http.ResponseWriter, r *http.Reques
 	if !s.ensureBillingReady(w) {
 		return
 	}
-	user := currentUser(r)
+	orgID, ok := s.resolveBillingOrg(w, r)
+	if !ok {
+		return
+	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	invoices, err := s.billing.Repo().ListInvoices(r.Context(), &user.ID, status, 200)
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), &orgID, status, 200)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao listar faturas")
 		return
@@ -137,12 +151,16 @@ func (s *Server) handleBillingInvoicesCSV(w http.ResponseWriter, r *http.Request
 		return
 	}
 	user := currentUser(r)
-	var filterUser *uuid.UUID
+	var filterOrg *uuid.UUID
 	if user.Role != model.RoleAdmin || r.URL.Query().Get("all") != "1" {
-		filterUser = &user.ID
+		orgID, ok := s.resolveBillingOrg(w, r)
+		if !ok {
+			return
+		}
+		filterOrg = &orgID
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	invoices, err := s.billing.Repo().ListInvoices(r.Context(), filterUser, status, 500)
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), filterOrg, status, 500)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao exportar faturas")
 		return
@@ -171,9 +189,10 @@ func (s *Server) handleBillingGetInvoice(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar fatura")
 		return
 	}
-	if user.Role != model.RoleAdmin && inv.UserID != user.ID {
-		writeJSONError(w, http.StatusForbidden, "acesso negado")
-		return
+	if user.Role != model.RoleAdmin && inv.OrgID != user.ID {
+		if !s.requireOrgPermission(w, r, inv.OrgID, model.OrgRoleCanManageBilling) {
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, inv)
 }
@@ -197,9 +216,10 @@ func (s *Server) handleBillingInvoiceHTML(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar fatura")
 		return
 	}
-	if user.Role != model.RoleAdmin && inv.UserID != user.ID {
-		writeJSONError(w, http.StatusForbidden, "acesso negado")
-		return
+	if user.Role != model.RoleAdmin && inv.OrgID != user.ID {
+		if !s.requireOrgPermission(w, r, inv.OrgID, model.OrgRoleCanManageBilling) {
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -211,10 +231,19 @@ func (s *Server) handleBillingListCredits(w http.ResponseWriter, r *http.Request
 		return
 	}
 	user := currentUser(r)
-	targetID := user.ID
-	if qUser := strings.TrimSpace(r.URL.Query().Get("user_id")); qUser != "" && user.Role == model.RoleAdmin {
-		if parsed, err := uuid.Parse(qUser); err == nil {
-			targetID = parsed
+	targetID, ok := s.resolveBillingOrg(w, r)
+	if !ok {
+		return
+	}
+	if user.Role == model.RoleAdmin {
+		qTarget := strings.TrimSpace(r.URL.Query().Get("org_id"))
+		if qTarget == "" {
+			qTarget = strings.TrimSpace(r.URL.Query().Get("user_id"))
+		}
+		if qTarget != "" {
+			if parsed, err := uuid.Parse(qTarget); err == nil {
+				targetID = parsed
+			}
 		}
 	}
 	entries, err := s.billing.Repo().ListCreditLedger(r.Context(), targetID, 200)
@@ -583,14 +612,18 @@ func (s *Server) handleAdminBillingListInvoices(w http.ResponseWriter, r *http.R
 	if !s.ensureBillingReady(w) {
 		return
 	}
-	var userID *uuid.UUID
-	if rawUser := strings.TrimSpace(r.URL.Query().Get("user_id")); rawUser != "" {
-		if parsed, err := uuid.Parse(rawUser); err == nil {
-			userID = &parsed
+	var filterOrgID *uuid.UUID
+	rawTarget := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(r.URL.Query().Get("user_id"))
+	}
+	if rawTarget != "" {
+		if parsed, err := uuid.Parse(rawTarget); err == nil {
+			filterOrgID = &parsed
 		}
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	invoices, err := s.billing.Repo().ListInvoices(r.Context(), userID, status, 500)
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), filterOrgID, status, 500)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao listar faturas")
 		return
@@ -605,18 +638,23 @@ func (s *Server) handleAdminBillingGenerateInvoices(w http.ResponseWriter, r *ht
 	actor := currentUser(r)
 	var req struct {
 		Month  string `json:"month"`
+		OrgID  string `json:"org_id"`
 		UserID string `json:"user_id"`
 	}
 	_ = decodeJSON(r, &req)
-	if strings.TrimSpace(req.UserID) != "" {
-		uid, err := uuid.Parse(strings.TrimSpace(req.UserID))
+	rawTarget := strings.TrimSpace(req.OrgID)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.UserID)
+	}
+	if rawTarget != "" {
+		targetID, err := uuid.Parse(rawTarget)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "user_id inválido")
+			writeJSONError(w, http.StatusBadRequest, "org_id/user_id inválido")
 			return
 		}
-		inv, err := s.billing.GenerateInvoiceForUser(r.Context(), uid, req.Month, &actor.ID, actor.Username)
+		inv, err := s.billing.GenerateInvoiceForUser(r.Context(), targetID, req.Month, &actor.ID, actor.Username)
 		if errors.Is(err, repo.ErrAlreadyExists) {
-			writeJSONError(w, http.StatusConflict, "já existe fatura para este usuário e período")
+			writeJSONError(w, http.StatusConflict, "já existe fatura para esta organização e período")
 			return
 		}
 		if err != nil {

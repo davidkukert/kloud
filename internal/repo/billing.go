@@ -356,7 +356,7 @@ func (r *BillingRepo) DeletePlan(ctx context.Context, id uuid.UUID) error {
 
 const accountJoinSelect = `
 	SELECT
-		a.user_id, u.username, u.email, a.plan_id, a.status, a.credit_balance_cents,
+		a.org_id, o.name, o.slug, o.is_personal, o.owner_user_id, u.username, u.email, a.plan_id, a.status, a.credit_balance_cents,
 		a.billing_email, a.tax_id, a.company_name, a.alert_threshold_pct,
 		a.custom_overage_policy, a.last_warning_period, a.last_exceeded_period, a.updated_at,
 		p.id, p.slug, p.name, p.description, p.currency, p.monthly_price_cents,
@@ -367,7 +367,8 @@ const accountJoinSelect = `
 		p.overage_policy, p.block_on_overdue, p.grace_period_days, p.is_active, p.is_default,
 		p.created_at, p.updated_at
 	FROM billing_accounts a
-	JOIN users u ON u.id = a.user_id
+	JOIN organizations o ON o.id = a.org_id
+	JOIN users u ON u.id = o.owner_user_id
 	JOIN billing_plans p ON p.id = a.plan_id
 `
 
@@ -375,7 +376,7 @@ func scanAccount(row pgx.Row) (*model.BillingAccount, error) {
 	var a model.BillingAccount
 	var p model.BillingPlan
 	err := row.Scan(
-		&a.UserID, &a.Username, &a.Email, &a.PlanID, &a.Status, &a.CreditBalanceCents,
+		&a.OrgID, &a.OrgName, &a.OrgSlug, &a.IsPersonal, &a.UserID, &a.Username, &a.Email, &a.PlanID, &a.Status, &a.CreditBalanceCents,
 		&a.BillingEmail, &a.TaxID, &a.CompanyName, &a.AlertThresholdPct,
 		&a.CustomOveragePolicy, &a.LastWarningPeriod, &a.LastExceededPeriod, &a.UpdatedAt,
 		&p.ID, &p.Slug, &p.Name, &p.Description, &p.Currency, &p.MonthlyPriceCents,
@@ -401,13 +402,43 @@ func scanAccount(row pgx.Row) (*model.BillingAccount, error) {
 	return &a, nil
 }
 
-func (r *BillingRepo) EnsureAccount(ctx context.Context, userID uuid.UUID, isAdmin bool) (*model.BillingAccount, error) {
-	acct, err := r.GetAccount(ctx, userID)
+func (r *BillingRepo) EnsureAccount(ctx context.Context, orgID uuid.UUID, isAdmin bool) (*model.BillingAccount, error) {
+	acct, err := r.GetAccount(ctx, orgID)
 	if err == nil {
 		return acct, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return nil, err
+	}
+
+	// If orgID doesn't exist in organizations yet, check if it's a user ID and create its personal org.
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)`, orgID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		var uname string
+		if err := r.pool.QueryRow(ctx, `SELECT username FROM users WHERE id = $1`, orgID).Scan(&uname); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		slug := SlugifyOrg(uname) + "-" + orgID.String()[:6]
+		if _, err := r.pool.Exec(ctx, `
+			INSERT INTO organizations (id, name, slug, is_personal, owner_user_id)
+			VALUES ($1, $2, $3, true, $1)
+			ON CONFLICT (id) DO NOTHING
+		`, orgID, uname, slug); err != nil {
+			return nil, err
+		}
+		if _, err := r.pool.Exec(ctx, `
+			INSERT INTO organization_members (org_id, user_id, role)
+			VALUES ($1, $1, 'owner')
+			ON CONFLICT (org_id, user_id) DO NOTHING
+		`, orgID); err != nil {
+			return nil, err
+		}
 	}
 
 	var plan *model.BillingPlan
@@ -422,20 +453,21 @@ func (r *BillingRepo) EnsureAccount(ctx context.Context, userID uuid.UUID, isAdm
 	}
 
 	_, err = r.pool.Exec(ctx, `
-		INSERT INTO billing_accounts (user_id, plan_id, status, billing_email)
-		SELECT u.id, $2, 'active', u.email
-		FROM users u
-		WHERE u.id = $1
-		ON CONFLICT (user_id) DO NOTHING
-	`, userID, plan.ID)
+		INSERT INTO billing_accounts (org_id, user_id, plan_id, status, billing_email)
+		SELECT o.id, o.owner_user_id, $2, 'active', u.email
+		FROM organizations o
+		JOIN users u ON u.id = o.owner_user_id
+		WHERE o.id = $1
+		ON CONFLICT (org_id) DO NOTHING
+	`, orgID, plan.ID)
 	if err != nil {
 		return nil, err
 	}
-	return r.GetAccount(ctx, userID)
+	return r.GetAccount(ctx, orgID)
 }
 
-func (r *BillingRepo) GetAccount(ctx context.Context, userID uuid.UUID) (*model.BillingAccount, error) {
-	return scanAccount(r.pool.QueryRow(ctx, accountJoinSelect+` WHERE a.user_id = $1`, userID))
+func (r *BillingRepo) GetAccount(ctx context.Context, orgID uuid.UUID) (*model.BillingAccount, error) {
+	return scanAccount(r.pool.QueryRow(ctx, accountJoinSelect+` WHERE a.org_id = $1`, orgID))
 }
 
 func (r *BillingRepo) ListAccounts(ctx context.Context) ([]model.BillingAccount, error) {
@@ -448,17 +480,43 @@ func (r *BillingRepo) ListAccounts(ctx context.Context) ([]model.BillingAccount,
 		adminPlanID = ent.ID
 	}
 
+	// Ensure personal orgs exist for all users.
 	if _, err := r.pool.Exec(ctx, `
-		INSERT INTO billing_accounts (user_id, plan_id, status, billing_email)
-		SELECT u.id, CASE WHEN u.role = 'admin' THEN $1::uuid ELSE $2::uuid END, 'active', u.email
+		INSERT INTO organizations (id, name, slug, is_personal, owner_user_id)
+		SELECT u.id, u.username,
+		       lower(trim(both '-' FROM regexp_replace(u.username, '[^a-zA-Z0-9-]+', '-', 'g'))) || '-' || substr(u.id::text, 1, 6),
+		       true, u.id
 		FROM users u
-		WHERE NOT EXISTS (SELECT 1 FROM billing_accounts a WHERE a.user_id = u.id)
-		ON CONFLICT (user_id) DO NOTHING
+		WHERE NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id = u.id)
+		ON CONFLICT (id) DO NOTHING
+	`); err != nil {
+		return nil, err
+	}
+	if _, err := r.pool.Exec(ctx, `
+		INSERT INTO organization_members (org_id, user_id, role)
+		SELECT o.id, o.owner_user_id, 'owner'
+		FROM organizations o
+		WHERE o.is_personal = true
+		ON CONFLICT (org_id, user_id) DO NOTHING
+	`); err != nil {
+		return nil, err
+	}
+
+	// Ensure billing accounts exist for all organizations.
+	if _, err := r.pool.Exec(ctx, `
+		INSERT INTO billing_accounts (org_id, user_id, plan_id, status, billing_email)
+		SELECT o.id, o.owner_user_id,
+		       CASE WHEN o.is_personal AND u.role = 'admin' THEN $1::uuid ELSE $2::uuid END,
+		       'active', u.email
+		FROM organizations o
+		JOIN users u ON u.id = o.owner_user_id
+		WHERE NOT EXISTS (SELECT 1 FROM billing_accounts a WHERE a.org_id = o.id)
+		ON CONFLICT (org_id) DO NOTHING
 	`, adminPlanID, defaultPlan.ID); err != nil {
 		return nil, err
 	}
 
-	rows, err := r.pool.Query(ctx, accountJoinSelect+` ORDER BY u.username ASC`)
+	rows, err := r.pool.Query(ctx, accountJoinSelect+` ORDER BY o.is_personal DESC, lower(o.name) ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +533,7 @@ func (r *BillingRepo) ListAccounts(ctx context.Context) ([]model.BillingAccount,
 	return out, rows.Err()
 }
 
-func (r *BillingRepo) UpdateAccountProfile(ctx context.Context, userID uuid.UUID, billingEmail, taxID, companyName string, alertThresholdPct int) (*model.BillingAccount, error) {
+func (r *BillingRepo) UpdateAccountProfile(ctx context.Context, orgID uuid.UUID, billingEmail, taxID, companyName string, alertThresholdPct int) (*model.BillingAccount, error) {
 	if alertThresholdPct <= 0 || alertThresholdPct > 100 {
 		alertThresholdPct = 80
 	}
@@ -486,18 +544,31 @@ func (r *BillingRepo) UpdateAccountProfile(ctx context.Context, userID uuid.UUID
 			company_name = $4,
 			alert_threshold_pct = $5,
 			updated_at = NOW()
-		WHERE user_id = $1
-	`, userID, billingEmail, taxID, companyName, alertThresholdPct)
+		WHERE org_id = $1
+	`, orgID, billingEmail, taxID, companyName, alertThresholdPct)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
 		return nil, ErrNotFound
 	}
-	return r.GetAccount(ctx, userID)
+	return r.GetAccount(ctx, orgID)
 }
 
-func (r *BillingRepo) UpdateAccountAdmin(ctx context.Context, userID, planID uuid.UUID, status, customOveragePolicy string, alertThresholdPct int) (*model.BillingAccount, error) {
+func (r *BillingRepo) UpdateAccountPlan(ctx context.Context, orgID, planID uuid.UUID) (*model.BillingAccount, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE billing_accounts SET plan_id = $2, updated_at = NOW() WHERE org_id = $1
+	`, orgID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	return r.GetAccount(ctx, orgID)
+}
+
+func (r *BillingRepo) UpdateAccountAdmin(ctx context.Context, orgID, planID uuid.UUID, status, customOveragePolicy string, alertThresholdPct int) (*model.BillingAccount, error) {
 	if alertThresholdPct <= 0 || alertThresholdPct > 100 {
 		alertThresholdPct = 80
 	}
@@ -508,23 +579,23 @@ func (r *BillingRepo) UpdateAccountAdmin(ctx context.Context, userID, planID uui
 			custom_overage_policy = $4,
 			alert_threshold_pct = $5,
 			updated_at = NOW()
-		WHERE user_id = $1
-	`, userID, planID, status, customOveragePolicy, alertThresholdPct)
+		WHERE org_id = $1
+	`, orgID, planID, status, customOveragePolicy, alertThresholdPct)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
 		return nil, ErrNotFound
 	}
-	return r.GetAccount(ctx, userID)
+	return r.GetAccount(ctx, orgID)
 }
 
-func (r *BillingRepo) SetAccountStatus(ctx context.Context, userID uuid.UUID, status string) error {
+func (r *BillingRepo) SetAccountStatus(ctx context.Context, orgID uuid.UUID, status string) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE billing_accounts
 		SET status = $2, updated_at = NOW()
-		WHERE user_id = $1
-	`, userID, status)
+		WHERE org_id = $1
+	`, orgID, status)
 	if err != nil {
 		return err
 	}
@@ -534,21 +605,21 @@ func (r *BillingRepo) SetAccountStatus(ctx context.Context, userID uuid.UUID, st
 	return nil
 }
 
-func (r *BillingRepo) MarkPeriodAlertSent(ctx context.Context, userID uuid.UUID, kind, period string) error {
+func (r *BillingRepo) MarkPeriodAlertSent(ctx context.Context, orgID uuid.UUID, kind, period string) error {
 	var q string
 	switch kind {
 	case "warning":
-		q = `UPDATE billing_accounts SET last_warning_period = $2, updated_at = NOW() WHERE user_id = $1`
+		q = `UPDATE billing_accounts SET last_warning_period = $2, updated_at = NOW() WHERE org_id = $1`
 	case "exceeded":
-		q = `UPDATE billing_accounts SET last_exceeded_period = $2, updated_at = NOW() WHERE user_id = $1`
+		q = `UPDATE billing_accounts SET last_exceeded_period = $2, updated_at = NOW() WHERE org_id = $1`
 	default:
 		return nil
 	}
-	_, err := r.pool.Exec(ctx, q, userID, period)
+	_, err := r.pool.Exec(ctx, q, orgID, period)
 	return err
 }
 
-func (r *BillingRepo) AdjustCredits(ctx context.Context, userID uuid.UUID, amountCents int64, reason string, invoiceID, createdBy *uuid.UUID) (*model.BillingCreditEntry, error) {
+func (r *BillingRepo) AdjustCredits(ctx context.Context, orgID uuid.UUID, amountCents int64, reason string, invoiceID, createdBy *uuid.UUID) (*model.BillingCreditEntry, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -556,9 +627,10 @@ func (r *BillingRepo) AdjustCredits(ctx context.Context, userID uuid.UUID, amoun
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var balance int64
+	var ownerID *uuid.UUID
 	if err := tx.QueryRow(ctx, `
-		SELECT credit_balance_cents FROM billing_accounts WHERE user_id = $1 FOR UPDATE
-	`, userID).Scan(&balance); err != nil {
+		SELECT credit_balance_cents, user_id FROM billing_accounts WHERE org_id = $1 FOR UPDATE
+	`, orgID).Scan(&balance, &ownerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -571,14 +643,19 @@ func (r *BillingRepo) AdjustCredits(ctx context.Context, userID uuid.UUID, amoun
 	}
 
 	if _, err := tx.Exec(ctx, `
-		UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE user_id = $1
-	`, userID, nextBalance); err != nil {
+		UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE org_id = $1
+	`, orgID, nextBalance); err != nil {
 		return nil, err
 	}
 
+	uid := uuid.Nil
+	if ownerID != nil {
+		uid = *ownerID
+	}
 	entry := &model.BillingCreditEntry{
 		ID:                uuid.New(),
-		UserID:            userID,
+		OrgID:             orgID,
+		UserID:            uid,
 		AmountCents:       amountCents,
 		BalanceAfterCents: nextBalance,
 		Reason:            reason,
@@ -586,10 +663,10 @@ func (r *BillingRepo) AdjustCredits(ctx context.Context, userID uuid.UUID, amoun
 		CreatedBy:         createdBy,
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO billing_credit_ledger (id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO billing_credit_ledger (id, org_id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING created_at
-	`, entry.ID, entry.UserID, entry.AmountCents, entry.BalanceAfterCents, entry.Reason, entry.InvoiceID, entry.CreatedBy).Scan(&entry.CreatedAt); err != nil {
+	`, entry.ID, entry.OrgID, ownerID, entry.AmountCents, entry.BalanceAfterCents, entry.Reason, entry.InvoiceID, entry.CreatedBy).Scan(&entry.CreatedAt); err != nil {
 		return nil, err
 	}
 
@@ -599,17 +676,17 @@ func (r *BillingRepo) AdjustCredits(ctx context.Context, userID uuid.UUID, amoun
 	return entry, nil
 }
 
-func (r *BillingRepo) ListCreditLedger(ctx context.Context, userID uuid.UUID, limit int) ([]model.BillingCreditEntry, error) {
+func (r *BillingRepo) ListCreditLedger(ctx context.Context, orgID uuid.UUID, limit int) ([]model.BillingCreditEntry, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by, created_at
+		SELECT id, org_id, COALESCE(user_id, org_id), amount_cents, balance_after_cents, reason, invoice_id, created_by, created_at
 		FROM billing_credit_ledger
-		WHERE user_id = $1
+		WHERE org_id = $1
 		ORDER BY created_at DESC
 		LIMIT $2
-	`, userID, limit)
+	`, orgID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +695,7 @@ func (r *BillingRepo) ListCreditLedger(ctx context.Context, userID uuid.UUID, li
 	out := make([]model.BillingCreditEntry, 0)
 	for rows.Next() {
 		var e model.BillingCreditEntry
-		if err := rows.Scan(&e.ID, &e.UserID, &e.AmountCents, &e.BalanceAfterCents, &e.Reason, &e.InvoiceID, &e.CreatedBy, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.UserID, &e.AmountCents, &e.BalanceAfterCents, &e.Reason, &e.InvoiceID, &e.CreatedBy, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -632,18 +709,22 @@ func (r *BillingRepo) UpsertUsageDailyBatch(ctx context.Context, rows []model.Us
 	}
 	batch := &pgx.Batch{}
 	for _, row := range rows {
+		orgID := row.OrgID
+		if orgID == uuid.Nil {
+			orgID = row.UserID
+		}
 		batch.Queue(`
 			INSERT INTO usage_daily (
-				day, user_id, bucket_id, bucket_name,
+				day, org_id, user_id, bucket_id, bucket_name,
 				egress_bytes, ingress_bytes, class_a_ops, class_b_ops
-			) VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8)
-			ON CONFLICT (day, user_id, bucket_name) DO UPDATE SET
+			) VALUES ($1::date, $2, (SELECT owner_user_id FROM organizations WHERE id = $2), $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (day, org_id, bucket_name) DO UPDATE SET
 				bucket_id = COALESCE(EXCLUDED.bucket_id, usage_daily.bucket_id),
 				egress_bytes = usage_daily.egress_bytes + EXCLUDED.egress_bytes,
 				ingress_bytes = usage_daily.ingress_bytes + EXCLUDED.ingress_bytes,
 				class_a_ops = usage_daily.class_a_ops + EXCLUDED.class_a_ops,
 				class_b_ops = usage_daily.class_b_ops + EXCLUDED.class_b_ops
-		`, row.Day, row.UserID, row.BucketID, row.BucketName, row.EgressBytes, row.IngressBytes, row.ClassAOps, row.ClassBOps)
+		`, row.Day, orgID, row.BucketID, row.BucketName, row.EgressBytes, row.IngressBytes, row.ClassAOps, row.ClassBOps)
 	}
 	br := r.pool.SendBatch(ctx, batch)
 	defer br.Close()
@@ -662,10 +743,10 @@ func (r *BillingRepo) RecordStorageSnapshot(ctx context.Context, day string, hou
 		hours = 1.0
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT b.owner_id, b.id, b.name, COALESCE(SUM(o.size), 0) AS total_bytes
+		SELECT COALESCE(b.org_id, b.owner_id), b.owner_id, b.id, b.name, COALESCE(SUM(o.size), 0) AS total_bytes
 		FROM buckets b
 		LEFT JOIN objects o ON o.bucket_id = b.id AND o.is_delete_marker = false
-		GROUP BY b.owner_id, b.id, b.name
+		GROUP BY COALESCE(b.org_id, b.owner_id), b.owner_id, b.id, b.name
 		HAVING COALESCE(SUM(o.size), 0) > 0
 	`)
 	if err != nil {
@@ -674,6 +755,7 @@ func (r *BillingRepo) RecordStorageSnapshot(ctx context.Context, day string, hou
 	defer rows.Close()
 
 	type snap struct {
+		orgID      uuid.UUID
 		userID     uuid.UUID
 		bucketID   uuid.UUID
 		bucketName string
@@ -682,7 +764,7 @@ func (r *BillingRepo) RecordStorageSnapshot(ctx context.Context, day string, hou
 	var snaps []snap
 	for rows.Next() {
 		var s snap
-		if err := rows.Scan(&s.userID, &s.bucketID, &s.bucketName, &s.totalBytes); err != nil {
+		if err := rows.Scan(&s.orgID, &s.userID, &s.bucketID, &s.bucketName, &s.totalBytes); err != nil {
 			return 0, err
 		}
 		snaps = append(snaps, s)
@@ -702,15 +784,15 @@ func (r *BillingRepo) RecordStorageSnapshot(ctx context.Context, day string, hou
 		}
 		batch.Queue(`
 			INSERT INTO usage_daily (
-				day, user_id, bucket_id, bucket_name,
+				day, org_id, user_id, bucket_id, bucket_name,
 				storage_byte_hours, storage_samples, peak_storage_bytes
-			) VALUES ($1::date, $2, $3, $4, $5, 1, $6)
-			ON CONFLICT (day, user_id, bucket_name) DO UPDATE SET
+			) VALUES ($1::date, $2, $3, $4, $5, $6, 1, $7)
+			ON CONFLICT (day, org_id, bucket_name) DO UPDATE SET
 				bucket_id = EXCLUDED.bucket_id,
 				storage_byte_hours = usage_daily.storage_byte_hours + EXCLUDED.storage_byte_hours,
 				storage_samples = usage_daily.storage_samples + 1,
 				peak_storage_bytes = GREATEST(usage_daily.peak_storage_bytes, EXCLUDED.peak_storage_bytes)
-		`, day, s.userID, s.bucketID, s.bucketName, byteHours, s.totalBytes)
+		`, day, s.orgID, s.userID, s.bucketID, s.bucketName, byteHours, s.totalBytes)
 	}
 	br := r.pool.SendBatch(ctx, batch)
 	defer br.Close()
@@ -723,7 +805,7 @@ func (r *BillingRepo) RecordStorageSnapshot(ctx context.Context, day string, hou
 	return len(snaps), nil
 }
 
-func (r *BillingRepo) GetUsageSummary(ctx context.Context, userID uuid.UUID, periodStart, periodEnd string) (*model.UsageSummary, error) {
+func (r *BillingRepo) GetUsageSummary(ctx context.Context, orgID uuid.UUID, periodStart, periodEnd string) (*model.UsageSummary, error) {
 	summary := &model.UsageSummary{
 		PeriodStart: periodStart,
 		PeriodEnd:   periodEnd,
@@ -735,8 +817,8 @@ func (r *BillingRepo) GetUsageSummary(ctx context.Context, userID uuid.UUID, per
 		SELECT COALESCE(SUM(o.size), 0)
 		FROM objects o
 		JOIN buckets b ON b.id = o.bucket_id
-		WHERE b.owner_id = $1 AND o.is_delete_marker = false
-	`, userID).Scan(&summary.CurrentStorageBytes); err != nil {
+		WHERE COALESCE(b.org_id, b.owner_id) = $1 AND o.is_delete_marker = false
+	`, orgID).Scan(&summary.CurrentStorageBytes); err != nil {
 		return nil, err
 	}
 
@@ -751,10 +833,10 @@ func (r *BillingRepo) GetUsageSummary(ctx context.Context, userID uuid.UUID, per
 			COALESCE(SUM(class_a_ops), 0),
 			COALESCE(SUM(class_b_ops), 0)
 		FROM usage_daily
-		WHERE user_id = $1 AND day >= $2::date AND day <= $3::date
+		WHERE org_id = $1 AND day >= $2::date AND day <= $3::date
 		GROUP BY day
 		ORDER BY day ASC
-	`, userID, periodStart, periodEnd)
+	`, orgID, periodStart, periodEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -762,7 +844,8 @@ func (r *BillingRepo) GetUsageSummary(ctx context.Context, userID uuid.UUID, per
 
 	for dailyRows.Next() {
 		var d model.UsageDaily
-		d.UserID = userID
+		d.OrgID = orgID
+		d.UserID = orgID
 		if err := dailyRows.Scan(
 			&d.Day, &d.StorageByteHours, &d.StorageSamples, &d.PeakStorageBytes,
 			&d.EgressBytes, &d.IngressBytes, &d.ClassAOps, &d.ClassBOps,
@@ -793,10 +876,10 @@ func (r *BillingRepo) GetUsageSummary(ctx context.Context, userID uuid.UUID, per
 			COALESCE(SUM(class_a_ops), 0),
 			COALESCE(SUM(class_b_ops), 0)
 		FROM usage_daily
-		WHERE user_id = $1 AND day >= $2::date AND day <= $3::date AND bucket_name <> ''
+		WHERE org_id = $1 AND day >= $2::date AND day <= $3::date AND bucket_name <> ''
 		GROUP BY bucket_name
 		ORDER BY SUM(egress_bytes + ingress_bytes) DESC, bucket_name ASC
-	`, userID, periodStart, periodEnd)
+	`, orgID, periodStart, periodEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -848,10 +931,13 @@ func advisoryLockKey(s string) int64 {
 	return int64(h.Sum64())
 }
 
-// CreateInvoice creates an invoice atomically and optionally applies credits from the user's balance.
+// CreateInvoice creates an invoice atomically and optionally applies credits from the organization's balance.
 func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoice, applyCredits bool, actorID *uuid.UUID) error {
 	if inv.ID == uuid.Nil {
 		inv.ID = uuid.New()
+	}
+	if inv.OrgID == uuid.Nil {
+		inv.OrgID = inv.UserID
 	}
 	if inv.Currency == "" {
 		inv.Currency = "BRL"
@@ -867,13 +953,22 @@ func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoi
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var balance int64
+	var ownerID *uuid.UUID
 	if err := tx.QueryRow(ctx, `
-		SELECT credit_balance_cents FROM billing_accounts WHERE user_id = $1 FOR UPDATE
-	`, inv.UserID).Scan(&balance); err != nil {
+		SELECT credit_balance_cents, user_id FROM billing_accounts WHERE org_id = $1 FOR UPDATE
+	`, inv.OrgID).Scan(&balance, &ownerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
+	}
+	if inv.UserID == uuid.Nil && ownerID != nil {
+		inv.UserID = *ownerID
+	}
+	var userIDArg *uuid.UUID
+	if inv.UserID != uuid.Nil {
+		uCopy := inv.UserID
+		userIDArg = &uCopy
 	}
 
 	if inv.InvoiceNumber == "" {
@@ -921,7 +1016,7 @@ func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoi
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO billing_invoices (
-			id, invoice_number, user_id, plan_id, plan_name,
+			id, invoice_number, org_id, user_id, plan_id, plan_name,
 			period_start, period_end, currency,
 			base_cents, storage_overage_cents, egress_overage_cents,
 			ingress_overage_cents, requests_overage_cents,
@@ -929,17 +1024,17 @@ func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoi
 			usage_summary_json, status, due_at, paid_at,
 			payment_method, payment_ref, notes
 		) VALUES (
-			$1, $2, $3, $4, $5,
-			$6::date, $7::date, $8,
-			$9, $10, $11,
-			$12, $13,
-			$14, $15, $16,
-			$17, $18, $19, $20,
-			$21, $22, $23
+			$1, $2, $3, $4, $5, $6,
+			$7::date, $8::date, $9,
+			$10, $11, $12,
+			$13, $14,
+			$15, $16, $17,
+			$18, $19, $20, $21,
+			$22, $23, $24
 		)
 		RETURNING created_at
 	`,
-		inv.ID, inv.InvoiceNumber, inv.UserID, inv.PlanID, inv.PlanName,
+		inv.ID, inv.InvoiceNumber, inv.OrgID, userIDArg, inv.PlanID, inv.PlanName,
 		inv.PeriodStart, inv.PeriodEnd, inv.Currency,
 		inv.BaseCents, inv.StorageOverageCents, inv.EgressOverageCents,
 		inv.IngressOverageCents, inv.RequestsOverageCents,
@@ -957,14 +1052,14 @@ func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoi
 	if creditsApplied > 0 {
 		nextBalance := balance - creditsApplied
 		if _, err := tx.Exec(ctx, `
-			UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE user_id = $1
-		`, inv.UserID, nextBalance); err != nil {
+			UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE org_id = $1
+		`, inv.OrgID, nextBalance); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO billing_credit_ledger (id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, uuid.New(), inv.UserID, -creditsApplied, nextBalance, fmt.Sprintf("Aplicação na fatura %s", inv.InvoiceNumber), inv.ID, actorID); err != nil {
+			INSERT INTO billing_credit_ledger (id, org_id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, uuid.New(), inv.OrgID, userIDArg, -creditsApplied, nextBalance, fmt.Sprintf("Aplicação na fatura %s", inv.InvoiceNumber), inv.ID, actorID); err != nil {
 			return err
 		}
 	}
@@ -974,7 +1069,7 @@ func (r *BillingRepo) CreateInvoice(ctx context.Context, inv *model.BillingInvoi
 
 const invoiceSelect = `
 	SELECT
-		i.id, i.invoice_number, i.user_id, u.username, u.email,
+		i.id, i.invoice_number, i.org_id, o.name, o.slug, o.is_personal, o.owner_user_id, u.username, u.email,
 		COALESCE(a.billing_email, ''), COALESCE(a.company_name, ''), COALESCE(a.tax_id, ''),
 		i.plan_id, i.plan_name,
 		to_char(i.period_start, 'YYYY-MM-DD'), to_char(i.period_end, 'YYYY-MM-DD'),
@@ -984,15 +1079,16 @@ const invoiceSelect = `
 		i.usage_summary_json, i.status, i.due_at, i.paid_at,
 		i.payment_method, i.payment_ref, i.notes, i.created_at
 	FROM billing_invoices i
-	JOIN users u ON u.id = i.user_id
-	LEFT JOIN billing_accounts a ON a.user_id = i.user_id
+	JOIN organizations o ON o.id = i.org_id
+	JOIN users u ON u.id = o.owner_user_id
+	LEFT JOIN billing_accounts a ON a.org_id = i.org_id
 `
 
 func scanInvoice(row pgx.Row) (*model.BillingInvoice, error) {
 	var inv model.BillingInvoice
 	var rawSummary []byte
 	err := row.Scan(
-		&inv.ID, &inv.InvoiceNumber, &inv.UserID, &inv.Username, &inv.Email,
+		&inv.ID, &inv.InvoiceNumber, &inv.OrgID, &inv.OrgName, &inv.OrgSlug, &inv.IsPersonal, &inv.UserID, &inv.Username, &inv.Email,
 		&inv.BillingEmail, &inv.CompanyName, &inv.TaxID,
 		&inv.PlanID, &inv.PlanName,
 		&inv.PeriodStart, &inv.PeriodEnd,
@@ -1018,15 +1114,15 @@ func (r *BillingRepo) GetInvoice(ctx context.Context, id uuid.UUID) (*model.Bill
 	return scanInvoice(r.pool.QueryRow(ctx, invoiceSelect+` WHERE i.id = $1`, id))
 }
 
-func (r *BillingRepo) ListInvoices(ctx context.Context, userID *uuid.UUID, status string, limit int) ([]model.BillingInvoice, error) {
+func (r *BillingRepo) ListInvoices(ctx context.Context, orgID *uuid.UUID, status string, limit int) ([]model.BillingInvoice, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	where := make([]string, 0, 2)
 	args := make([]any, 0, 3)
-	if userID != nil {
-		args = append(args, *userID)
-		where = append(where, fmt.Sprintf("i.user_id = $%d", len(args)))
+	if orgID != nil {
+		args = append(args, *orgID)
+		where = append(where, fmt.Sprintf("i.org_id = $%d", len(args)))
 	}
 	if status != "" {
 		args = append(args, status)
@@ -1088,15 +1184,16 @@ func (r *BillingRepo) VoidInvoice(ctx context.Context, id uuid.UUID, notes strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var userID uuid.UUID
+	var orgID uuid.UUID
+	var ownerID *uuid.UUID
 	var invNum, status string
 	var creditsApplied int64
 	if err := tx.QueryRow(ctx, `
-		SELECT user_id, invoice_number, status, credits_applied_cents
+		SELECT org_id, user_id, invoice_number, status, credits_applied_cents
 		FROM billing_invoices
 		WHERE id = $1
 		FOR UPDATE
-	`, id).Scan(&userID, &invNum, &status, &creditsApplied); err != nil {
+	`, id).Scan(&orgID, &ownerID, &invNum, &status, &creditsApplied); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -1118,20 +1215,20 @@ func (r *BillingRepo) VoidInvoice(ctx context.Context, id uuid.UUID, notes strin
 	if creditsApplied > 0 {
 		var balance int64
 		if err := tx.QueryRow(ctx, `
-			SELECT credit_balance_cents FROM billing_accounts WHERE user_id = $1 FOR UPDATE
-		`, userID).Scan(&balance); err != nil {
+			SELECT credit_balance_cents FROM billing_accounts WHERE org_id = $1 FOR UPDATE
+		`, orgID).Scan(&balance); err != nil {
 			return nil, err
 		}
 		nextBalance := balance + creditsApplied
 		if _, err := tx.Exec(ctx, `
-			UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE user_id = $1
-		`, userID, nextBalance); err != nil {
+			UPDATE billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE org_id = $1
+		`, orgID, nextBalance); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO billing_credit_ledger (id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, uuid.New(), userID, creditsApplied, nextBalance, fmt.Sprintf("Estorno por cancelamento da fatura %s", invNum), id, actorID); err != nil {
+			INSERT INTO billing_credit_ledger (id, org_id, user_id, amount_cents, balance_after_cents, reason, invoice_id, created_by)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, uuid.New(), orgID, ownerID, creditsApplied, nextBalance, fmt.Sprintf("Estorno por cancelamento da fatura %s", invNum), id, actorID); err != nil {
 			return nil, err
 		}
 	}
@@ -1167,10 +1264,10 @@ func (r *BillingRepo) MarkOverdueInvoices(ctx context.Context, now time.Time) ([
 
 func (r *BillingRepo) ListUsersWithOverdueInvoices(ctx context.Context) (map[uuid.UUID]time.Time, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT user_id, MIN(due_at)
+		SELECT org_id, MIN(due_at)
 		FROM billing_invoices
 		WHERE status = 'overdue'
-		GROUP BY user_id
+		GROUP BY org_id
 	`)
 	if err != nil {
 		return nil, err
@@ -1179,12 +1276,12 @@ func (r *BillingRepo) ListUsersWithOverdueInvoices(ctx context.Context) (map[uui
 
 	out := make(map[uuid.UUID]time.Time)
 	for rows.Next() {
-		var uid uuid.UUID
+		var orgID uuid.UUID
 		var earliest time.Time
-		if err := rows.Scan(&uid, &earliest); err != nil {
+		if err := rows.Scan(&orgID, &earliest); err != nil {
 			return nil, err
 		}
-		out[uid] = earliest
+		out[orgID] = earliest
 	}
 	return out, rows.Err()
 }

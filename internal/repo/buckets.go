@@ -24,6 +24,28 @@ func (r *BucketRepo) CreateBucket(ctx context.Context, b *model.Bucket) error {
 	if b.ID == uuid.Nil {
 		b.ID = uuid.New()
 	}
+	if b.OrgID == uuid.Nil {
+		b.OrgID = b.OwnerID
+	}
+	if b.OrgID == b.OwnerID {
+		// Ensure personal org exists for owner_id (backwards compatible with callers/tests without OrgRepo).
+		var uname string
+		_ = r.pool.QueryRow(ctx, `SELECT username FROM users WHERE id = $1`, b.OwnerID).Scan(&uname)
+		if uname == "" {
+			uname = "user"
+		}
+		slug := SlugifyOrg(uname) + "-" + b.OwnerID.String()[:6]
+		_, _ = r.pool.Exec(ctx, `
+			INSERT INTO organizations (id, name, slug, is_personal, owner_user_id)
+			VALUES ($1, $2, $3, true, $1)
+			ON CONFLICT (id) DO NOTHING
+		`, b.OwnerID, uname, slug)
+		_, _ = r.pool.Exec(ctx, `
+			INSERT INTO organization_members (org_id, user_id, role)
+			VALUES ($1, $1, 'owner')
+			ON CONFLICT (org_id, user_id) DO NOTHING
+		`, b.OwnerID)
+	}
 	if b.VersioningStatus == "" {
 		b.VersioningStatus = model.VersioningUnversioned
 	}
@@ -32,13 +54,13 @@ func (r *BucketRepo) CreateBucket(ctx context.Context, b *model.Bucket) error {
 	}
 	err := r.pool.QueryRow(ctx, `
 		INSERT INTO buckets (
-			id, name, owner_id, region, is_public, versioning_status,
+			id, name, owner_id, org_id, region, is_public, versioning_status,
 			quota_bytes, default_encryption, object_lock_enabled,
 			default_retention_mode, default_retention_days, compression
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING created_at
-	`, b.ID, b.Name, b.OwnerID, b.Region, b.IsPublic, b.VersioningStatus,
+	`, b.ID, b.Name, b.OwnerID, b.OrgID, b.Region, b.IsPublic, b.VersioningStatus,
 		b.QuotaBytes, b.DefaultEncryption, b.ObjectLockEnabled,
 		b.DefaultRetentionMode, b.DefaultRetentionDays, b.Compression).Scan(&b.CreatedAt)
 	if isUniqueViolation(err) {
@@ -48,7 +70,9 @@ func (r *BucketRepo) CreateBucket(ctx context.Context, b *model.Bucket) error {
 }
 
 const bucketSelectSQL = `
-	SELECT b.id, b.name, b.owner_id, u.username, b.region, b.is_public, b.versioning_status,
+	SELECT b.id, b.name, b.owner_id, u.username,
+	       COALESCE(b.org_id, b.owner_id), COALESCE(o.name, u.username), COALESCE(o.slug, ''),
+	       b.region, b.is_public, b.versioning_status,
 	       b.quota_bytes, b.policy_json, b.cors_json, b.lifecycle_json, b.default_encryption,
 	       b.object_lock_enabled, b.default_retention_mode, b.default_retention_days,
 	       b.compression, b.website_json, b.webhooks_json,
@@ -56,6 +80,7 @@ const bucketSelectSQL = `
 	       COALESCE((SELECT COUNT(*) FROM bucket_domains bd WHERE bd.bucket_id = b.id AND bd.is_verified = true), 0)
 	FROM buckets b
 	JOIN users u ON u.id = b.owner_id
+	LEFT JOIN organizations o ON o.id = b.org_id
 	LEFT JOIN (
 		SELECT bucket_id, COUNT(*) FILTER (WHERE is_latest = true AND is_delete_marker = false) AS obj_count,
 		       COALESCE(SUM(size) FILTER (WHERE is_delete_marker = false), 0) AS total_size
@@ -68,7 +93,9 @@ func scanBucket(row rowScanner) (*model.Bucket, error) {
 	b := &model.Bucket{}
 	var policyRaw, corsRaw, lifecycleRaw, websiteRaw, webhooksRaw []byte
 	err := row.Scan(
-		&b.ID, &b.Name, &b.OwnerID, &b.OwnerUsername, &b.Region, &b.IsPublic, &b.VersioningStatus,
+		&b.ID, &b.Name, &b.OwnerID, &b.OwnerUsername,
+		&b.OrgID, &b.OrgName, &b.OrgSlug,
+		&b.Region, &b.IsPublic, &b.VersioningStatus,
 		&b.QuotaBytes, &policyRaw, &corsRaw, &lifecycleRaw, &b.DefaultEncryption,
 		&b.ObjectLockEnabled, &b.DefaultRetentionMode, &b.DefaultRetentionDays,
 		&b.Compression, &websiteRaw, &webhooksRaw,
@@ -118,6 +145,50 @@ func (r *BucketRepo) ListBuckets(ctx context.Context, ownerID *uuid.UUID) ([]mod
 	} else {
 		rows, err = r.pool.Query(ctx, bucketSelectSQL+` ORDER BY b.name COLLATE "C" ASC`)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	buckets := make([]model.Bucket, 0)
+	for rows.Next() {
+		b, err := scanBucket(rows)
+		if err != nil {
+			return nil, err
+		}
+		buckets = append(buckets, *b)
+	}
+	return buckets, rows.Err()
+}
+
+func (r *BucketRepo) ListBucketsByOrg(ctx context.Context, orgID uuid.UUID) ([]model.Bucket, error) {
+	rows, err := r.pool.Query(ctx, bucketSelectSQL+` WHERE b.org_id = $1 ORDER BY b.name COLLATE "C" ASC`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	buckets := make([]model.Bucket, 0)
+	for rows.Next() {
+		b, err := scanBucket(rows)
+		if err != nil {
+			return nil, err
+		}
+		buckets = append(buckets, *b)
+	}
+	return buckets, rows.Err()
+}
+
+func (r *BucketRepo) ListBucketsForUser(ctx context.Context, userID uuid.UUID) ([]model.Bucket, error) {
+	rows, err := r.pool.Query(ctx, bucketSelectSQL+`
+		WHERE b.owner_id = $1
+		   OR EXISTS (
+		       SELECT 1 FROM organization_members m
+		       WHERE m.org_id = b.org_id AND m.user_id = $1
+		         AND m.role IN ('owner', 'admin', 'developer', 'viewer')
+		   )
+		ORDER BY b.name COLLATE "C" ASC
+	`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +291,17 @@ func (r *BucketRepo) GetUserTotalStoredBytes(ctx context.Context, ownerID uuid.U
 		JOIN buckets b ON b.id = o.bucket_id
 		WHERE b.owner_id = $1 AND o.is_delete_marker = false
 	`, ownerID).Scan(&total)
+	return total, err
+}
+
+func (r *BucketRepo) GetOrgTotalStoredBytes(ctx context.Context, orgID uuid.UUID) (int64, error) {
+	var total int64
+	err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(o.size), 0)
+		FROM objects o
+		JOIN buckets b ON b.id = o.bucket_id
+		WHERE COALESCE(b.org_id, b.owner_id) = $1 AND o.is_delete_marker = false
+	`, orgID).Scan(&total)
 	return total, err
 }
 
@@ -335,6 +417,19 @@ func (r *BucketRepo) GetStats(ctx context.Context, user *model.User) (*model.Sta
 			(SELECT COALESCE(SUM(o.size), 0) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.owner_id = $1 AND o.is_delete_marker = false),
 			(SELECT COUNT(*) FROM access_keys WHERE user_id = $1)
 	`, user.ID).Scan(&st.BucketCount, &st.ObjectCount, &st.VersionCount, &st.TotalSize, &st.AccessKeyCount)
+	return st, err
+}
+
+func (r *BucketRepo) GetStatsForOrg(ctx context.Context, orgID uuid.UUID) (*model.Stats, error) {
+	st := &model.Stats{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM buckets WHERE org_id = $1),
+			(SELECT COUNT(*) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.org_id = $1 AND o.is_latest = true AND o.is_delete_marker = false),
+			(SELECT COUNT(*) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.org_id = $1),
+			(SELECT COALESCE(SUM(o.size), 0) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.org_id = $1 AND o.is_delete_marker = false),
+			(SELECT COUNT(*) FROM access_keys WHERE org_id = $1)
+	`, orgID).Scan(&st.BucketCount, &st.ObjectCount, &st.VersionCount, &st.TotalSize, &st.AccessKeyCount)
 	return st, err
 }
 

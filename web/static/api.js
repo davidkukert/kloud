@@ -1,8 +1,21 @@
 const MULTIPART_THRESHOLD = 5 * 1024 * 1024; // 5 MiB
 const CHUNK_SIZE = 5 * 1024 * 1024;
 
+let activeOrgId = '';
+
+export function setActiveOrgId(id) {
+  activeOrgId = id || '';
+}
+
+export function getActiveOrgId() {
+  return activeOrgId;
+}
+
 export async function apiRequest(path, options = {}) {
   const headers = { ...(options.headers || {}) };
+  if (activeOrgId && !headers['X-Kloud-Org']) {
+    headers['X-Kloud-Org'] = activeOrgId;
+  }
   let body = options.body;
   if (body && !(body instanceof FormData) && !(body instanceof Blob) && typeof body === 'object') {
     headers['Content-Type'] = 'application/json';
@@ -20,6 +33,7 @@ export async function apiRequest(path, options = {}) {
     const msg = (data && data.error) || `Erro HTTP ${resp.status}`;
     const err = new Error(msg);
     err.status = resp.status;
+    err.data = data;
     throw err;
   }
   return data;
@@ -40,6 +54,9 @@ export function uploadFileWithProgress(bucket, key, file, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/v1/buckets/${encodeURIComponent(bucket)}/objects/upload`);
     xhr.withCredentials = true;
+    if (activeOrgId) {
+      xhr.setRequestHeader('X-Kloud-Org', activeOrgId);
+    }
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) {
         onProgress(Math.round((ev.loaded / ev.total) * 100));

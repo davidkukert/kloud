@@ -15,6 +15,7 @@ import (
 	"github.com/davidkukert/kloud/internal/lifecycle"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -260,8 +261,24 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		fs := flag.NewFlagSet("admin billing-generate", flag.ContinueOnError)
 		month := fs.String("month", "", "mês de referência YYYY-MM (padrão: mês atual)")
 		userRef := fs.String("user", "", "username ou e-mail opcional para gerar fatura individual")
+		orgRef := fs.String("org", "", "UUID da organização opcional para gerar fatura individual")
 		if err := fs.Parse(rest); err != nil {
 			return 1
+		}
+		if strings.TrimSpace(*orgRef) != "" {
+			orgID, err := uuid.Parse(strings.TrimSpace(*orgRef))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "erro: --org inválido: %v\n", err)
+				return 1
+			}
+			inv, err := billingSvc.GenerateInvoiceForUser(ctx, orgID, *month, nil, "cli")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "erro ao gerar fatura: %v\n", err)
+				return 1
+			}
+			out, _ := json.MarshalIndent(inv, "", "  ")
+			fmt.Println(string(out))
+			return 0
 		}
 		if strings.TrimSpace(*userRef) != "" {
 			u, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*userRef))
@@ -291,6 +308,27 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		fmt.Println(string(out))
 		return 0
 
+	case "test-email":
+		fs := flag.NewFlagSet("admin test-email", flag.ContinueOnError)
+		to := fs.String("to", "", "endereço de e-mail destinatário")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*to) == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --to <email>")
+			return 1
+		}
+		if svc.Mailer == nil {
+			fmt.Fprintln(os.Stderr, "erro: mailer não inicializado")
+			return 1
+		}
+		if err := svc.Mailer.SendWelcomeEmail(ctx, strings.TrimSpace(*to), "admin-test", cfg.ConsolePublicURL); err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao enviar e-mail: %v\n", err)
+			return 1
+		}
+		fmt.Printf("OK: e-mail de teste enviado via driver %q para %s\n", svc.Mailer.Driver(), strings.TrimSpace(*to))
+		return 0
+
 	default:
 		fmt.Fprintf(os.Stderr, "subcomando admin desconhecido: %q\n", sub)
 		printAdminUsage()
@@ -310,6 +348,7 @@ Comandos disponíveis:
   scrub
   verify-domain    --domain <host>
   billing-snapshot [--hours 1.0]
-  billing-generate [--month YYYY-MM] [--user <id>]
+  billing-generate [--month YYYY-MM] [--user <id> | --org <uuid>]
+  test-email       --to <email>
   export-config`)
 }

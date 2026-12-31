@@ -56,13 +56,14 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := &model.User{
-		ID:           uuid.New(),
-		Username:     username,
-		Email:        email,
-		PasswordHash: string(hash),
-		Role:         role,
-		IsActive:     true,
-		QuotaBytes:   req.QuotaBytes,
+		ID:            uuid.New(),
+		Username:      username,
+		Email:         email,
+		EmailVerified: true,
+		PasswordHash:  string(hash),
+		Role:          role,
+		IsActive:      true,
+		QuotaBytes:    req.QuotaBytes,
 	}
 	if err := s.svc.Users.CreateUser(r.Context(), u); err != nil {
 		if errors.Is(err, repo.ErrAlreadyExists) {
@@ -72,6 +73,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao criar usuário")
 		return
 	}
+	s.ensurePersonalOrg(r.Context(), u)
 	writeJSON(w, http.StatusCreated, u)
 }
 

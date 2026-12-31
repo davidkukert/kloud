@@ -23,11 +23,24 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, user 
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/")
 		return
 	}
-	var ownerFilter *uuid.UUID
-	if user.Role != model.RoleAdmin {
-		ownerFilter = &user.ID
+	var (
+		buckets []model.Bucket
+		err     error
+	)
+	if ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil {
+		if user.Role != model.RoleAdmin && s.svc.Orgs != nil {
+			role, rerr := s.svc.Orgs.GetMemberRole(r.Context(), *ak.OrgID, user.ID)
+			if rerr != nil || !model.OrgRoleCanReadBuckets(role) {
+				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/")
+				return
+			}
+		}
+		buckets, err = s.svc.Buckets.ListBucketsByOrg(r.Context(), *ak.OrgID)
+	} else if user.Role == model.RoleAdmin {
+		buckets, err = s.svc.Buckets.ListBuckets(r.Context(), nil)
+	} else {
+		buckets, err = s.svc.Buckets.ListBucketsForUser(r.Context(), user.ID)
 	}
-	buckets, err := s.svc.Buckets.ListBuckets(r.Context(), ownerFilter)
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/")
 		return
@@ -67,6 +80,17 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}
+	targetOrgID := user.ID
+	if ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil {
+		targetOrgID = *ak.OrgID
+		if user.Role != model.RoleAdmin && s.svc.Orgs != nil {
+			role, rerr := s.svc.Orgs.GetMemberRole(r.Context(), targetOrgID, user.ID)
+			if rerr != nil || !model.OrgRoleCanCreateBucket(role) {
+				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
+				return
+			}
+		}
+	}
 	isPublic := strings.EqualFold(r.Header.Get("X-Amz-Acl"), "public-read")
 	objectLock := strings.EqualFold(r.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"), "true")
 
@@ -83,14 +107,14 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user
 		}
 	}
 
-	_, err := s.svc.CreateBucketWithOptions(r.Context(), bucketName, user.ID, region, isPublic, objectLock, "", 0)
+	_, err := s.svc.CreateBucketInOrg(r.Context(), bucketName, user.ID, targetOrgID, region, isPublic, objectLock, "", 0)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidBucketName):
 			writeS3Error(w, r, http.StatusBadRequest, "InvalidBucketName", "The specified bucket is not valid.", "/"+bucketName)
 		case errors.Is(err, repo.ErrAlreadyExists):
 			existing, getErr := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
-			if getErr == nil && existing.OwnerID == user.ID {
+			if getErr == nil && (existing.OwnerID == user.ID || existing.OrgID == targetOrgID) {
 				writeS3Error(w, r, http.StatusConflict, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it.", "/"+bucketName)
 				return
 			}
@@ -136,7 +160,7 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
-	if !service.CanManageBucket(user, bucket) || (ak != nil && !service.CheckAccessKeyScope(ak, "s3:DeleteBucket", bucket.Name, "", "")) {
+	if !s.svc.CanDeleteBucketCtx(r.Context(), user, bucket) || (ak != nil && !service.CheckAccessKeyScope(ak, "s3:DeleteBucket", bucket.Name, "", "")) {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}

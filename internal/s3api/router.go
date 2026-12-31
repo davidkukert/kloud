@@ -140,7 +140,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var ownerID, bucketID uuid.UUID
 			bName := bucket
 			if targetBucket != nil {
-				ownerID = targetBucket.OwnerID
+				ownerID = targetBucket.BillingOrgID()
 				bucketID = targetBucket.ID
 				bName = targetBucket.Name
 			} else if actor != nil {
@@ -255,7 +255,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.svc.Billing != nil {
 		var ownerID uuid.UUID
 		if targetBucket != nil {
-			ownerID = targetBucket.OwnerID
+			ownerID = targetBucket.BillingOrgID()
+		} else if ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil {
+			ownerID = *ak.OrgID
 		} else if actor != nil {
 			ownerID = actor.ID
 		}

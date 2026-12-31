@@ -16,7 +16,6 @@ import (
 
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
-	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -81,7 +80,7 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -283,7 +282,7 @@ func (s *Server) loadShareObject(r *http.Request, link *model.ShareLink) (*model
 func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, link *model.ShareLink, obj *model.ObjectVersion) {
 	b, _ := s.svc.Buckets.GetBucketByID(r.Context(), link.BucketID)
 	if b != nil && s.svc.Billing != nil {
-		if err := s.svc.Billing.CheckAccess(r.Context(), b.OwnerID, "read", 0); err != nil {
+		if err := s.svc.Billing.CheckAccess(r.Context(), b.BillingOrgID(), "read", 0); err != nil {
 			renderShareMessage(w, http.StatusPaymentRequired, "Download indisponível", "O proprietário deste arquivo atingiu o limite do plano ou possui pendência financeira.")
 			return
 		}
@@ -305,7 +304,7 @@ func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, lin
 	w.WriteHeader(http.StatusOK)
 	n, _ := io.Copy(w, rc)
 	if b != nil && s.svc.Billing != nil {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, n, 0, 0, 1)
 	}
 }
 

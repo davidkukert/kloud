@@ -247,16 +247,18 @@ func (s *Server) resolveOIDCUser(ctx context.Context, sub, email, preferredUsern
 	randPwd, _ := crypto.GenerateToken()
 	hash, _ := bcrypt.GenerateFromPassword([]byte(randPwd), bcrypt.DefaultCost)
 	u := &model.User{
-		ID:           uuid.New(),
-		Username:     username,
-		Email:        email,
-		PasswordHash: string(hash),
-		Role:         model.RoleUser,
-		IsActive:     true,
-		OIDCSubject:  sub,
+		ID:            uuid.New(),
+		Username:      username,
+		Email:         email,
+		EmailVerified: true,
+		PasswordHash:  string(hash),
+		Role:          model.RoleUser,
+		IsActive:      true,
+		OIDCSubject:   sub,
 	}
 	if err := s.svc.Users.CreateUser(ctx, u); err != nil {
 		return nil, err
 	}
+	s.ensurePersonalOrg(ctx, u)
 	return u, nil
 }

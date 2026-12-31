@@ -28,9 +28,15 @@
       </div>
 
       <h1 id="login-heading" class="auth-title">Entrar no Console</h1>
-      <p class="auth-desc">Gerencie buckets, objetos, versões e chaves de acesso da sua nuvem S3.</p>
+      <p id="login-subtitle" class="auth-desc">Gerencie buckets, objetos, versões e chaves de acesso da sua nuvem S3.</p>
+
+      <div id="auth-tabs" class="auth-tabs" role="tablist">
+        <button id="auth-tab-login" type="button" class="auth-tab active" data-auth-mode="login">Entrar</button>
+        <button id="auth-tab-register" type="button" class="auth-tab" data-auth-mode="register">Criar conta</button>
+      </div>
 
       <div id="login-error" class="inline-alert inline-alert-danger hidden" role="alert"></div>
+      <div id="login-info" class="inline-alert inline-alert-accent hidden" role="status"></div>
 
       <form id="login-form" class="form-stack" autocomplete="on">
         <label class="field">
@@ -46,7 +52,46 @@
           <input id="login-totp" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="input" placeholder="123456" />
         </label>
         <button id="login-submit" type="submit" class="btn btn-primary btn-block">Acessar console</button>
+        <div class="auth-links-row">
+          <button id="show-forgot-btn" type="button" class="btn-link">Esqueci minha senha</button>
+          <button id="resend-verify-link" type="button" class="btn-link hidden">Reenviar confirmação</button>
+        </div>
       </form>
+
+      <form id="register-form" class="form-stack hidden" autocomplete="on">
+        <label class="field">
+          <span class="field-label">Usuário</span>
+          <input id="register-username" type="text" class="input" placeholder="seu-usuario" minlength="3" maxlength="40" required />
+        </label>
+        <label class="field">
+          <span class="field-label">E-mail</span>
+          <input id="register-email" type="email" class="input" placeholder="voce@empresa.com.br" required />
+        </label>
+        <label class="field">
+          <span class="field-label">Senha (mínimo 8 caracteres)</span>
+          <input id="register-password" type="password" class="input" placeholder="••••••••" minlength="8" required />
+        </label>
+        <button id="register-submit" type="submit" class="btn btn-primary btn-block">Criar conta gratuita</button>
+      </form>
+
+      <form id="forgot-form" class="form-stack hidden">
+        <label class="field">
+          <span class="field-label">E-mail da conta</span>
+          <input id="forgot-email" type="email" class="input" placeholder="voce@empresa.com.br" required />
+        </label>
+        <button id="forgot-submit" type="submit" class="btn btn-primary btn-block">Enviar link de redefinição</button>
+        <button id="back-to-login-from-forgot" type="button" class="btn-link">Voltar ao login</button>
+      </form>
+
+      <form id="reset-form" class="form-stack hidden">
+        <label class="field">
+          <span class="field-label">Nova senha (mínimo 8 caracteres)</span>
+          <input id="reset-password" type="password" class="input" placeholder="••••••••" minlength="8" required />
+        </label>
+        <button id="reset-submit" type="submit" class="btn btn-primary btn-block">Salvar nova senha</button>
+        <button id="back-to-login-from-reset" type="button" class="btn-link">Voltar ao login</button>
+      </form>
+
       <div id="login-sso-wrap" class="sso-divider hidden">
         <span class="sso-divider-text">ou</span>
         <a id="login-sso-btn" href="/api/v1/auth/oidc/login" class="btn btn-secondary btn-block" style="text-decoration:none;text-align:center;">Entrar com SSO</a>
@@ -74,10 +119,28 @@
         </button>
       </div>
 
+      <div id="org-switcher-wrap" class="org-switcher-wrap">
+        <span class="endpoint-label">Organização</span>
+        <div class="org-switcher-row">
+          <select id="org-switcher" class="input org-switcher-select" aria-label="Selecionar organização"></select>
+          <button id="new-org-btn" type="button" class="icon-btn icon-btn-sm" title="Nova organização" aria-label="Criar nova organização">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+      </div>
+
       <nav class="sidebar-nav">
         <button id="nav-buckets" type="button" class="nav-item active" data-view="buckets">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
           <span>Buckets</span>
+        </button>
+        <button id="nav-migrations" type="button" class="nav-item" data-view="migrations">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Migrações</span>
+        </button>
+        <button id="nav-org" type="button" class="nav-item" data-view="org">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/><path d="M9 9h.01M9 13h.01M9 17h.01"/></svg>
+          <span>Equipe &amp; Org</span>
         </button>
         <button id="nav-billing" type="button" class="nav-item" data-view="billing">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
@@ -148,6 +211,16 @@
         </div>
         <div id="topbar-actions" class="topbar-actions"></div>
       </header>
+
+      <div id="email-verify-banner" class="verify-banner hidden">
+        <span>Seu e-mail ainda não foi confirmado. Verifique sua caixa de entrada para garantir alertas de cobrança e segurança.</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="banner-resend-verify-btn" type="button" class="btn btn-secondary btn-sm">Reenviar link</button>
+          <button id="banner-dismiss-verify-btn" type="button" class="icon-btn icon-btn-sm" aria-label="Dispensar aviso">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
 
       <main id="main-content" class="main-content">
         <!-- Renderizado dinamicamente por app.js -->

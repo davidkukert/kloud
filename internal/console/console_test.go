@@ -30,8 +30,11 @@ import (
 	"github.com/davidkukert/kloud/internal/db"
 	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/mailer"
 	"github.com/davidkukert/kloud/internal/metrics"
+	"github.com/davidkukert/kloud/internal/migrator"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/payments"
 	"github.com/davidkukert/kloud/internal/replication"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
@@ -44,6 +47,8 @@ type consoleTestEnv struct {
 	pool       *pgxpool.Pool
 	svc        *service.StorageService
 	billingSvc *billing.Service
+	paymentSvc *payments.Service
+	migWorker  *migrator.Worker
 	s3Srv      *httptest.Server
 	consoleSrv *httptest.Server
 	cipher     *crypto.Cipher
@@ -65,7 +70,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		pool.Close()
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE TABLE bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
 		pool.Close()
 		t.Fatalf("truncate: %v", err)
 	}
@@ -81,20 +86,24 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
 	cfg := &config.Config{
-		Region:             "us-east-1",
-		S3PublicURL:        "http://localhost:9000",
-		ConsolePublicURL:   "http://localhost:9001",
-		CORSAllowedOrigins: "*",
-		MaxUploadSize:      50 * 1024 * 1024,
-		MetricsEnabled:     true,
-		AuditRetentionDays: 30,
-		LoginMaxAttempts:   5,
-		LoginWindow:        5 * time.Minute,
-		RootUser:           "admin",
-		RootEmail:          "admin@kloud.local",
-		RootPassword:       "kloudadmin123",
-		BillingCurrency:    "BRL",
-		BillingDueDays:     10,
+		Region:               "us-east-1",
+		S3PublicURL:          "http://localhost:9000",
+		ConsolePublicURL:     "http://localhost:9001",
+		CORSAllowedOrigins:   "*",
+		MaxUploadSize:        50 * 1024 * 1024,
+		MetricsEnabled:       true,
+		AuditRetentionDays:   30,
+		LoginMaxAttempts:     5,
+		LoginWindow:          5 * time.Minute,
+		RootUser:             "admin",
+		RootEmail:            "admin@kloud.local",
+		RootPassword:         "kloudadmin123",
+		BillingCurrency:      "BRL",
+		BillingDueDays:       10,
+		SignupEnabled:        true,
+		MailDriver:           "log",
+		PaymentProvider:      "simulated",
+		PaymentWebhookSecret: "test-pay-secret",
 	}
 	if tweak != nil {
 		tweak(cfg)
@@ -103,6 +112,9 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	userRepo := repo.NewUserRepo(pool)
 	auditRepo := repo.NewAuditRepo(pool)
 	billingRepo := repo.NewBillingRepo(pool)
+	orgRepo := repo.NewOrgRepo(pool)
+	migRepo := repo.NewMigrationRepo(pool)
+	payRepo := repo.NewPaymentRepo(pool)
 	svc := service.NewStorageService(
 		cfg, cipher, store,
 		userRepo,
@@ -110,6 +122,9 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
+	svc.Orgs = orgRepo
+	svc.Migrations = migRepo
+	svc.Mailer = mailer.NewFromConfig(cfg)
 	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
@@ -124,6 +139,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	svc.Replicator = repWorker
 
 	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	billingSvc.SetNotifier(svc.Mailer)
 	if err := billingSvc.Seed(ctx); err != nil {
 		svc.Events.Close()
 		pool.Close()
@@ -141,14 +157,20 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	s3Srv := httptest.NewServer(s3api.NewServer(svc))
 	cfg.S3PublicURL = s3Srv.URL
 
+	paymentSvc := payments.NewService(cfg, payRepo, billingSvc, auditRepo)
+	migWorker := migrator.NewWorker(svc, migRepo)
+
 	lcWorker := lifecycle.NewWorker(svc)
 	consoleHandler := console.NewServer(svc, pool, lcWorker)
 	consoleHandler.SetReplicator(repWorker)
 	consoleHandler.SetBilling(billingSvc)
+	consoleHandler.SetPayments(paymentSvc)
+	consoleHandler.SetMigrator(migWorker)
 	consoleSrv := httptest.NewServer(consoleHandler)
 	cfg.ConsolePublicURL = consoleSrv.URL
 
 	t.Cleanup(func() {
+		migWorker.Close()
 		consoleSrv.Close()
 		s3Srv.Close()
 		billingSvc.Close()
@@ -159,6 +181,8 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		pool:       pool,
 		svc:        svc,
 		billingSvc: billingSvc,
+		paymentSvc: paymentSvc,
+		migWorker:  migWorker,
 		s3Srv:      s3Srv,
 		consoleSrv: consoleSrv,
 		cipher:     cipher,
@@ -1138,5 +1162,484 @@ func TestConsoleCustomDomains(t *testing.T) {
 		}
 	}
 }
+
+func consoleReq(t *testing.T, client *http.Client, baseURL, method, path, orgID, body string) *http.Response {
+	t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, baseURL+path, rd)
+	if err != nil {
+		t.Fatalf("new req %s %s: %v", method, path, err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if orgID != "" {
+		req.Header.Set("X-Kloud-Org", orgID)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do req %s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func waitMailParam(t *testing.T, m *mailer.Service, param string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for i := len(m.Recent()) - 1; i >= 0; i-- {
+			rec := m.Recent()[i]
+			for _, src := range []string{rec.Text, rec.HTML} {
+				idx := strings.Index(src, param+"=")
+				if idx < 0 {
+					continue
+				}
+				rest := src[idx+len(param)+1:]
+				end := strings.IndexAny(rest, " \r\n\t\"'<>")
+				if end >= 0 {
+					rest = rest[:end]
+				}
+				if rest != "" {
+					return rest
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for email containing %s=", param)
+	return ""
+}
+
+func TestConsole_SelfServiceSignupVerifyAndPasswordReset(t *testing.T) {
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.SignupEnabled = true
+		c.RequireEmailVerification = true
+		c.MailDriver = "log"
+	})
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	// Register new user.
+	reg := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"joao","email":"joao@exemplo.com.br","password":"Password123!"}`)
+	if reg.StatusCode != http.StatusCreated {
+		raw, _ := io.ReadAll(reg.Body)
+		_ = reg.Body.Close()
+		t.Fatalf("register expected 201, got %d: %s", reg.StatusCode, string(raw))
+	}
+	_ = reg.Body.Close()
+
+	// Login must fail until email is verified.
+	unvLogin := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"joao","password":"Password123!"}`)
+	var errBody map[string]any
+	_ = json.NewDecoder(unvLogin.Body).Decode(&errBody)
+	_ = unvLogin.Body.Close()
+	if unvLogin.StatusCode != http.StatusForbidden || errBody["code"] != "email_not_verified" {
+		t.Fatalf("expected 403 email_not_verified, got %d body=%+v", unvLogin.StatusCode, errBody)
+	}
+
+	// Extract verification token from captured log email and verify.
+	verifyTok := waitMailParam(t, env.svc.Mailer, "verify_token")
+	vr := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/verify-email", "", `{"token":"`+verifyTok+`"}`)
+	_ = vr.Body.Close()
+	if vr.StatusCode != http.StatusOK {
+		t.Fatalf("verify-email expected 200, got %d", vr.StatusCode)
+	}
+
+	// Login now succeeds.
+	okLogin := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"joao@exemplo.com.br","password":"Password123!"}`)
+	_ = okLogin.Body.Close()
+	if okLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login after verify expected 200, got %d", okLogin.StatusCode)
+	}
+
+	// Request password reset and consume token.
+	fp := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/forgot-password", "", `{"email":"joao@exemplo.com.br"}`)
+	_ = fp.Body.Close()
+	if fp.StatusCode != http.StatusOK {
+		t.Fatalf("forgot-password expected 200, got %d", fp.StatusCode)
+	}
+	resetTok := waitMailParam(t, env.svc.Mailer, "reset_token")
+	rp := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/reset-password", "", `{"token":"`+resetTok+`","new_password":"NewPassword456!"}`)
+	_ = rp.Body.Close()
+	if rp.StatusCode != http.StatusOK {
+		t.Fatalf("reset-password expected 200, got %d", rp.StatusCode)
+	}
+
+	// Old session must be invalidated after reset.
+	meResp := consoleReq(t, client, env.consoleSrv.URL, http.MethodGet, "/api/v1/auth/me", "", "")
+	_ = meResp.Body.Close()
+	if meResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old session 401 after reset, got %d", meResp.StatusCode)
+	}
+
+	// Login with new password succeeds.
+	newLogin := consoleReq(t, client, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"joao","password":"NewPassword456!"}`)
+	_ = newLogin.Body.Close()
+	if newLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login with new password expected 200, got %d", newLogin.StatusCode)
+	}
+}
+
+func TestConsole_OrganizationsRBACAndOrgBilling(t *testing.T) {
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.SignupEnabled = true
+		c.RequireEmailVerification = false
+	})
+
+	ownerJar, _ := cookiejar.New(nil)
+	ownerClient := &http.Client{Jar: ownerJar}
+	memberJar, _ := cookiejar.New(nil)
+	memberClient := &http.Client{Jar: memberJar}
+
+	// Register owner and member (auto-login).
+	r1 := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"owner1","email":"owner1@acme.com.br","password":"Password123!"}`)
+	var r1Data struct {
+		User model.User `json:"user"`
+	}
+	_ = json.NewDecoder(r1.Body).Decode(&r1Data)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("register owner1 status=%d", r1.StatusCode)
+	}
+
+	r2 := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"member1","email":"member1@acme.com.br","password":"Password123!"}`)
+	var r2Data struct {
+		User model.User `json:"user"`
+	}
+	_ = json.NewDecoder(r2.Body).Decode(&r2Data)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusCreated {
+		t.Fatalf("register member1 status=%d", r2.StatusCode)
+	}
+
+	// Owner creates team org.
+	orgResp := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"Acme Cloud","slug":"acme-cloud"}`)
+	var org model.Organization
+	_ = json.NewDecoder(orgResp.Body).Decode(&org)
+	_ = orgResp.Body.Close()
+	if orgResp.StatusCode != http.StatusCreated || org.IsPersonal {
+		t.Fatalf("create org failed: status=%d org=%+v", orgResp.StatusCode, org)
+	}
+
+	// Owner creates bucket inside team org.
+	cb := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", org.ID.String(), `{"name":"acme-data"}`)
+	var teamBucket model.Bucket
+	_ = json.NewDecoder(cb.Body).Decode(&teamBucket)
+	_ = cb.Body.Close()
+	if cb.StatusCode != http.StatusCreated || teamBucket.OrgID != org.ID {
+		t.Fatalf("create team bucket failed: status=%d bkt=%+v", cb.StatusCode, teamBucket)
+	}
+
+	// Invite member1 as viewer and accept.
+	invResp := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+org.ID.String()+"/invites", "", `{"email":"member1@acme.com.br","role":"viewer"}`)
+	var invData struct {
+		AcceptURL string `json:"accept_url"`
+	}
+	_ = json.NewDecoder(invResp.Body).Decode(&invData)
+	_ = invResp.Body.Close()
+	if invResp.StatusCode != http.StatusCreated || invData.AcceptURL == "" {
+		t.Fatalf("create invite failed: status=%d", invResp.StatusCode)
+	}
+	parsedURL, _ := url.Parse(invData.AcceptURL)
+	invTok := parsedURL.Query().Get("invite_token")
+	acc := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/invites/accept", "", `{"token":"`+invTok+`"}`)
+	_ = acc.Body.Close()
+	if acc.StatusCode != http.StatusOK {
+		t.Fatalf("accept invite failed: status=%d", acc.StatusCode)
+	}
+
+	// Viewer: can list/read buckets, cannot create/delete buckets or access billing.
+	lb := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/buckets", org.ID.String(), "")
+	_ = lb.Body.Close()
+	if lb.StatusCode != http.StatusOK {
+		t.Fatalf("viewer list buckets expected 200, got %d", lb.StatusCode)
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", org.ID.String(), `{"name":"viewer-nope"}`); r.StatusCode != http.StatusForbidden {
+		_ = r.Body.Close()
+		t.Fatalf("viewer create bucket expected 403, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/billing/summary", org.ID.String(), ""); r.StatusCode != http.StatusForbidden {
+		_ = r.Body.Close()
+		t.Fatalf("viewer billing summary expected 403, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+
+	// Promote to billing: can access billing, cannot create buckets.
+	pr := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPatch, "/api/v1/orgs/"+org.ID.String()+"/members/"+r2Data.User.ID.String(), "", `{"role":"billing"}`)
+	_ = pr.Body.Close()
+	if pr.StatusCode != http.StatusOK {
+		t.Fatalf("promote to billing status=%d", pr.StatusCode)
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/billing/summary", org.ID.String(), ""); r.StatusCode != http.StatusOK {
+		_ = r.Body.Close()
+		t.Fatalf("billing role summary expected 200, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", org.ID.String(), `{"name":"bill-nope"}`); r.StatusCode != http.StatusForbidden {
+		_ = r.Body.Close()
+		t.Fatalf("billing role create bucket expected 403, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+
+	// Promote to developer: can create bucket, cannot delete bucket or manage members.
+	pr2 := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodPatch, "/api/v1/orgs/"+org.ID.String()+"/members/"+r2Data.User.ID.String(), "", `{"role":"developer"}`)
+	_ = pr2.Body.Close()
+	if pr2.StatusCode != http.StatusOK {
+		t.Fatalf("promote to developer status=%d", pr2.StatusCode)
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", org.ID.String(), `{"name":"dev-ok-bkt"}`); r.StatusCode != http.StatusCreated {
+		raw, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		t.Fatalf("developer create bucket expected 201, got %d: %s", r.StatusCode, string(raw))
+	} else {
+		_ = r.Body.Close()
+	}
+	if r := consoleReq(t, memberClient, env.consoleSrv.URL, http.MethodDelete, "/api/v1/buckets/acme-data", org.ID.String(), ""); r.StatusCode != http.StatusForbidden {
+		_ = r.Body.Close()
+		t.Fatalf("developer delete bucket expected 403, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+
+	// Team org usage metering must persist cleanly (owner_user_id FK) and stay isolated from personal org.
+	env.billingSvc.RecordUsage(org.ID, teamBucket.ID, teamBucket.Name, 4096, 1024, 2, 5)
+	if err := env.billingSvc.Flush(context.Background()); err != nil {
+		t.Fatalf("billing flush for team org failed: %v", err)
+	}
+	teamSum := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/billing/summary", org.ID.String(), "")
+	var teamSumData struct {
+		Usage model.UsageSummary `json:"usage"`
+	}
+	_ = json.NewDecoder(teamSum.Body).Decode(&teamSumData)
+	_ = teamSum.Body.Close()
+	if teamSumData.Usage.EgressBytes != 4096 || teamSumData.Usage.ClassAOps != 2 {
+		t.Fatalf("expected team usage 4096 egress / 2 classA, got %+v", teamSumData.Usage)
+	}
+
+	persSum := consoleReq(t, ownerClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/billing/summary", r1Data.User.ID.String(), "")
+	var persSumData struct {
+		Usage model.UsageSummary `json:"usage"`
+	}
+	_ = json.NewDecoder(persSum.Body).Decode(&persSumData)
+	_ = persSum.Body.Close()
+	if persSumData.Usage.EgressBytes != 0 {
+		t.Fatalf("expected personal org usage isolated (0 egress), got %+v", persSumData.Usage)
+	}
+}
+
+func TestConsole_PaymentGatewayAutoSettlementAndReactivation(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	jar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: jar}
+
+	login := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"admin","password":"kloudadmin123"}`)
+	_ = login.Body.Close()
+
+	// Create team org, upgrade to Pro plan, generate open invoice, suspend org.
+	orgResp := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"Pix Corp","slug":"pix-corp"}`)
+	var org model.Organization
+	_ = json.NewDecoder(orgResp.Body).Decode(&org)
+	_ = orgResp.Body.Close()
+
+	plansResp := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/billing/plans", org.ID.String(), "")
+	var plansData struct {
+		Plans []model.BillingPlan `json:"plans"`
+	}
+	_ = json.NewDecoder(plansResp.Body).Decode(&plansData)
+	_ = plansResp.Body.Close()
+	var proID string
+	for _, p := range plansData.Plans {
+		if p.Slug == "pro" {
+			proID = p.ID.String()
+		}
+	}
+	if proID == "" {
+		t.Fatalf("pro plan not seeded")
+	}
+	cp := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/billing/plan", org.ID.String(), `{"plan_id":"`+proID+`"}`)
+	_ = cp.Body.Close()
+	if cp.StatusCode != http.StatusOK {
+		t.Fatalf("change plan expected 200, got %d", cp.StatusCode)
+	}
+
+	month := time.Now().UTC().Format("2006-01")
+	gen := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/admin/billing/invoices/generate", "", `{"month":"`+month+`","org_id":"`+org.ID.String()+`"}`)
+	var genData struct {
+		Created []model.BillingInvoice `json:"created"`
+	}
+	_ = json.NewDecoder(gen.Body).Decode(&genData)
+	_ = gen.Body.Close()
+	if gen.StatusCode != http.StatusCreated || len(genData.Created) != 1 || genData.Created[0].TotalCents <= 0 {
+		t.Fatalf("generate invoice unexpected: status=%d data=%+v", gen.StatusCode, genData)
+	}
+	inv := genData.Created[0]
+
+	// Suspend org account.
+	if err := env.billingSvc.Repo().SetAccountStatus(context.Background(), org.ID, model.BillingStatusSuspended); err != nil {
+		t.Fatalf("suspend org: %v", err)
+	}
+	env.billingSvc.InvalidateCache(org.ID)
+
+	// Create Pix charge.
+	payResp := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/billing/invoices/"+inv.ID.String()+"/pay", org.ID.String(), `{"method":"pix"}`)
+	var payData struct {
+		Transaction model.PaymentTransaction `json:"transaction"`
+		Provider    string                   `json:"provider"`
+	}
+	_ = json.NewDecoder(payResp.Body).Decode(&payData)
+	_ = payResp.Body.Close()
+	if payResp.StatusCode != http.StatusCreated || payData.Provider != "simulated" || !strings.HasPrefix(payData.Transaction.PixQRCode, "data:image/svg+xml;base64,") || payData.Transaction.PixCopyPaste == "" {
+		t.Fatalf("create pix charge failed: status=%d data=%+v", payResp.StatusCode, payData)
+	}
+
+	// Sandbox simulate-confirm must settle invoice and reactivate org.
+	sim := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/billing/payments/"+payData.Transaction.ID.String()+"/simulate-confirm", org.ID.String(), "")
+	_ = sim.Body.Close()
+	if sim.StatusCode != http.StatusOK {
+		t.Fatalf("simulate-confirm expected 200, got %d", sim.StatusCode)
+	}
+
+	gotInv, err := env.billingSvc.Repo().GetInvoice(context.Background(), inv.ID)
+	if err != nil || gotInv.Status != model.InvoiceStatusPaid {
+		t.Fatalf("expected invoice paid, got %+v err=%v", gotInv, err)
+	}
+	gotAcct, err := env.billingSvc.Repo().GetAccount(context.Background(), org.ID)
+	if err != nil || gotAcct.Status != model.BillingStatusActive {
+		t.Fatalf("expected org reactivated to active, got %+v err=%v", gotAcct, err)
+	}
+
+	// Duplicate webhook with valid HMAC must remain idempotent (200).
+	whBody, _ := json.Marshal(map[string]any{
+		"event_id":           "dup-evt-1",
+		"provider_charge_id": payData.Transaction.ProviderChargeID,
+		"invoice_id":         inv.ID.String(),
+		"method":             "pix",
+		"status":             "paid",
+	})
+	mac := hmac.New(sha256.New, []byte("test-pay-secret"))
+	mac.Write(whBody)
+	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	whReq, _ := http.NewRequest(http.MethodPost, env.consoleSrv.URL+"/api/v1/webhooks/payments/simulated", bytes.NewReader(whBody))
+	whReq.Header.Set("Content-Type", "application/json")
+	whReq.Header.Set("X-Kloud-Payment-Signature", sig)
+	whResp, err := http.DefaultClient.Do(whReq)
+	if err != nil {
+		t.Fatalf("duplicate webhook: %v", err)
+	}
+	_ = whResp.Body.Close()
+	if whResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected idempotent webhook 200, got %d", whResp.StatusCode)
+	}
+}
+
+func TestConsole_MigrationsAPI(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	jar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: jar}
+
+	login := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"admin","password":"kloudadmin123"}`)
+	_ = login.Body.Close()
+
+	// Create source & destination buckets.
+	for _, b := range []string{"src-mig", "dst-mig"} {
+		r := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", "", `{"name":"`+b+`"}`)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create bucket %s status=%d", b, r.StatusCode)
+		}
+	}
+
+	// Upload sample object via console multipart endpoint.
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("key", "app/config.json")
+	fw, _ := mw.CreateFormFile("file", "config.json")
+	_, _ = fw.Write([]byte(`{"migrated":true}`))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest(http.MethodPost, env.consoleSrv.URL+"/api/v1/buckets/src-mig/objects/upload", &mp)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := adminClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload source object failed: status=%v err=%v", upResp, err)
+	}
+	_ = upResp.Body.Close()
+
+	// Create access key for source S3 endpoint.
+	akResp := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/access-keys", "", `{"name":"mig-api-key"}`)
+	var akData struct {
+		AccessKey struct {
+			AccessKeyID string `json:"access_key_id"`
+		} `json:"access_key"`
+		Secret string `json:"secret_access_key"`
+	}
+	_ = json.NewDecoder(akResp.Body).Decode(&akData)
+	_ = akResp.Body.Close()
+
+	// Test connection endpoint.
+	testPayload, _ := json.Marshal(map[string]any{
+		"provider_preset":   "minio",
+		"source_endpoint":   env.s3Srv.URL,
+		"source_region":     "us-east-1",
+		"source_bucket":     "src-mig",
+		"source_access_key": akData.AccessKey.AccessKeyID,
+		"source_secret_key": akData.Secret,
+		"use_path_style":    true,
+	})
+	tr := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/migrations/test", "", string(testPayload))
+	_ = tr.Body.Close()
+	if tr.StatusCode != http.StatusOK {
+		t.Fatalf("migrations/test expected 200, got %d", tr.StatusCode)
+	}
+
+	// Start migration job.
+	createPayload, _ := json.Marshal(map[string]any{
+		"provider_preset":   "minio",
+		"source_endpoint":   env.s3Srv.URL,
+		"source_region":     "us-east-1",
+		"source_bucket":     "src-mig",
+		"source_access_key": akData.AccessKey.AccessKeyID,
+		"source_secret_key": akData.Secret,
+		"dest_bucket":       "dst-mig",
+		"use_path_style":    true,
+	})
+	cr := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/migrations", "", string(createPayload))
+	var job model.BucketMigration
+	_ = json.NewDecoder(cr.Body).Decode(&job)
+	_ = cr.Body.Close()
+	if cr.StatusCode != http.StatusCreated {
+		t.Fatalf("create migration expected 201, got %d", cr.StatusCode)
+	}
+
+	// Poll until completed.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		gr := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodGet, "/api/v1/migrations/"+job.ID.String(), "", "")
+		_ = json.NewDecoder(gr.Body).Decode(&job)
+		_ = gr.Body.Close()
+		if job.Status == "completed" || job.Status == "failed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if job.Status != "completed" || job.CopiedObjects != 1 {
+		t.Fatalf("expected migration completed with 1 object, got %+v", job)
+	}
+
+	// Delete migration record.
+	dr := consoleReq(t, adminClient, env.consoleSrv.URL, http.MethodDelete, "/api/v1/migrations/"+job.ID.String(), "", "")
+	_ = dr.Body.Close()
+	if dr.StatusCode != http.StatusOK {
+		t.Fatalf("delete migration expected 200, got %d", dr.StatusCode)
+	}
+}
+
 
 

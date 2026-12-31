@@ -84,7 +84,7 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 	if s.svc.Billing != nil {
-		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.OwnerID, "write", header.Size); err != nil {
+		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.BillingOrgID(), "write", header.Size); err != nil {
 			if errors.Is(err, service.ErrPaymentRequired) {
 				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+bucketName+"/"+key)
 				return

@@ -11,7 +11,6 @@ import (
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/policy"
 	"github.com/davidkukert/kloud/internal/repo"
-	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
 
@@ -614,7 +613,7 @@ func (s *Server) loadManagedBucket(w http.ResponseWriter, r *http.Request) (*mod
 		}
 		return nil, false
 	}
-	if !service.CanManageBucket(user, b) {
+	if !s.svc.CanManageBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão para gerenciar este bucket")
 		return nil, false
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/events"
+	"github.com/davidkukert/kloud/internal/mailer"
 	"github.com/davidkukert/kloud/internal/metrics"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/policy"
@@ -50,18 +51,19 @@ type Replicator interface {
 	NotifyDelete(srcBucket *model.Bucket, key string)
 }
 
-// BillingController enforces plan/payment rules and meters per-user S3 and console usage.
+// BillingController enforces plan/payment rules and meters per-organization S3 and console usage.
 type BillingController interface {
 	RecordUsage(ownerUserID, bucketID uuid.UUID, bucketName string, egressBytes, ingressBytes, classAOps, classBOps int64)
 	CheckAccess(ctx context.Context, ownerUserID uuid.UUID, accessKind string, incomingBytes int64) error
 }
 
-// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, replication, billing, and custom domains.
+// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, replication, billing, custom domains, organizations, and transactional mail.
 type StorageService struct {
 	Cfg         *config.Config
 	Cipher      *crypto.Cipher
 	Store       *storage.LocalStore
 	Users       *repo.UserRepo
+	Orgs        *repo.OrgRepo
 	Buckets     *repo.BucketRepo
 	Objects     *repo.ObjectRepo
 	Multipart   *repo.MultipartRepo
@@ -69,7 +71,9 @@ type StorageService struct {
 	Shares      *repo.ShareRepo
 	Replication *repo.ReplicationRepo
 	Domains     *repo.DomainRepo
+	Migrations  *repo.MigrationRepo
 	DNSResolver DNSResolver
+	Mailer      *mailer.Service
 	Metrics     *metrics.Registry
 	Events      *events.Dispatcher
 	Replicator  Replicator
@@ -165,15 +169,19 @@ func (s *StorageService) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("hash root password: %w", err)
 	}
 	admin := &model.User{
-		ID:           uuid.New(),
-		Username:     s.Cfg.RootUser,
-		Email:        s.Cfg.RootEmail,
-		PasswordHash: string(hash),
-		Role:         model.RoleAdmin,
-		IsActive:     true,
+		ID:            uuid.New(),
+		Username:      s.Cfg.RootUser,
+		Email:         s.Cfg.RootEmail,
+		EmailVerified: true,
+		PasswordHash:  string(hash),
+		Role:          model.RoleAdmin,
+		IsActive:      true,
 	}
 	if err := s.Users.CreateUser(ctx, admin); err != nil {
 		return fmt.Errorf("create root admin user: %w", err)
+	}
+	if s.Orgs != nil {
+		_, _ = s.Orgs.EnsurePersonalOrg(ctx, admin)
 	}
 	slog.Info("usuário administrador inicial criado", "username", admin.Username, "email", admin.Email)
 
@@ -182,9 +190,11 @@ func (s *StorageService) Bootstrap(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("encrypt root secret key: %w", err)
 		}
+		orgID := admin.ID
 		key := &model.AccessKey{
 			ID:           uuid.New(),
 			UserID:       admin.ID,
+			OrgID:        &orgID,
 			AccessKeyID:  s.Cfg.RootAccessKey,
 			SecretKeyEnc: enc,
 			Name:         "Root Key",
@@ -228,6 +238,44 @@ func CanWriteBucket(user *model.User, bucket *model.Bucket) bool {
 
 func CanManageBucket(user *model.User, bucket *model.Bucket) bool {
 	return CanWriteBucket(user, bucket)
+}
+
+// BucketMemberRole resolves user's effective role on bucket's organization.
+func (s *StorageService) BucketMemberRole(ctx context.Context, user *model.User, bucket *model.Bucket) string {
+	if user == nil || !user.IsActive || bucket == nil {
+		return ""
+	}
+	if user.Role == model.RoleAdmin {
+		return model.OrgRoleOwner
+	}
+	if bucket.OwnerID == user.ID {
+		return model.OrgRoleOwner
+	}
+	if s.Orgs != nil && bucket.OrgID != uuid.Nil {
+		if role, err := s.Orgs.GetMemberRole(ctx, bucket.OrgID, user.ID); err == nil {
+			return role
+		}
+	}
+	return ""
+}
+
+func (s *StorageService) CanReadBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
+	if bucket != nil && bucket.IsPublic {
+		return true
+	}
+	return model.OrgRoleCanReadBuckets(s.BucketMemberRole(ctx, user, bucket))
+}
+
+func (s *StorageService) CanWriteBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
+	return model.OrgRoleCanWriteObjects(s.BucketMemberRole(ctx, user, bucket))
+}
+
+func (s *StorageService) CanManageBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
+	return model.OrgRoleCanManageBucket(s.BucketMemberRole(ctx, user, bucket))
+}
+
+func (s *StorageService) CanDeleteBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
+	return model.OrgRoleCanDeleteBucket(s.BucketMemberRole(ctx, user, bucket))
 }
 
 // CheckAccessKeyScope enforces scoped access key restrictions (bucket allowlist, prefix, read/write, expiry).
@@ -283,9 +331,14 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 	if ak != nil && !CheckAccessKeyScope(ak, action, bucket.Name, key, prefix) {
 		return false
 	}
-	isAdminOrOwner := user != nil && user.IsActive && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
+	isPlatformAdmin := user != nil && user.IsActive && user.Role == model.RoleAdmin
+	if !isPlatformAdmin && ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil && bucket.OrgID != uuid.Nil && *ak.OrgID != bucket.OrgID {
+		return false
+	}
+	memberRole := s.BucketMemberRole(context.Background(), user, bucket)
+	isBucketAdmin := isPlatformAdmin || memberRole == model.OrgRoleOwner || memberRole == model.OrgRoleAdmin
 	isPolicyAdmin := action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy" || action == "s3:GetBucketPolicy" || action == "s3:DeleteBucket"
-	if isAdminOrOwner && isPolicyAdmin {
+	if isBucketAdmin && isPolicyAdmin {
 		return true
 	}
 
@@ -309,7 +362,13 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 		}
 	}
 
-	if isAdminOrOwner {
+	if isBucketAdmin {
+		return true
+	}
+	if memberRole == model.OrgRoleDeveloper && action != "s3:DeleteBucket" {
+		return true
+	}
+	if memberRole == model.OrgRoleViewer && isReadOnlyAction(action) {
 		return true
 	}
 	if bucket.IsPublic && isReadOnlyAction(action) {
@@ -418,6 +477,17 @@ func (s *StorageService) CheckQuota(ctx context.Context, bucket *model.Bucket, i
 			return ErrQuotaExceeded
 		}
 	}
+	if s.Orgs != nil && bucket.OrgID != uuid.Nil && bucket.OrgID != bucket.OwnerID {
+		if org, err := s.Orgs.GetOrgByID(ctx, bucket.OrgID); err == nil && org.QuotaBytes > 0 {
+			used, err := s.Buckets.GetOrgTotalStoredBytes(ctx, org.ID)
+			if err != nil {
+				return err
+			}
+			if used+delta > org.QuotaBytes {
+				return ErrQuotaExceeded
+			}
+		}
+	}
 	owner, err := s.Users.GetUserByID(ctx, bucket.OwnerID)
 	if err == nil && owner.QuotaBytes > 0 {
 		used, err := s.Buckets.GetUserTotalStoredBytes(ctx, owner.ID)
@@ -470,6 +540,10 @@ func (s *StorageService) CreateAccessKey(ctx context.Context, userID uuid.UUID, 
 }
 
 func (s *StorageService) CreateScopedAccessKey(ctx context.Context, userID uuid.UUID, name string, allowedBuckets []string, allowedPrefix, permissions string, expiresAt *time.Time) (*model.AccessKey, string, error) {
+	return s.CreateScopedAccessKeyInOrg(ctx, userID, userID, name, allowedBuckets, allowedPrefix, permissions, expiresAt)
+}
+
+func (s *StorageService) CreateScopedAccessKeyInOrg(ctx context.Context, userID, orgID uuid.UUID, name string, allowedBuckets []string, allowedPrefix, permissions string, expiresAt *time.Time) (*model.AccessKey, string, error) {
 	if permissions == "" {
 		permissions = model.KeyPermReadWrite
 	}
@@ -488,9 +562,15 @@ func (s *StorageService) CreateScopedAccessKey(ctx context.Context, userID uuid.
 	if err != nil {
 		return nil, "", err
 	}
+	var orgPtr *uuid.UUID
+	if orgID != uuid.Nil {
+		oCopy := orgID
+		orgPtr = &oCopy
+	}
 	k := &model.AccessKey{
 		ID:             uuid.New(),
 		UserID:         userID,
+		OrgID:          orgPtr,
 		AccessKeyID:    accessKeyID,
 		SecretKeyEnc:   enc,
 		Name:           strings.TrimSpace(name),
@@ -542,6 +622,10 @@ func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID 
 }
 
 func (s *StorageService) CreateBucketWithOptions(ctx context.Context, name string, ownerID uuid.UUID, region string, isPublic, objectLock bool, compression string, quotaBytes int64) (*model.Bucket, error) {
+	return s.CreateBucketInOrg(ctx, name, ownerID, ownerID, region, isPublic, objectLock, compression, quotaBytes)
+}
+
+func (s *StorageService) CreateBucketInOrg(ctx context.Context, name string, ownerID, orgID uuid.UUID, region string, isPublic, objectLock bool, compression string, quotaBytes int64) (*model.Bucket, error) {
 	if err := ValidateBucketName(name); err != nil {
 		return nil, err
 	}
@@ -551,10 +635,14 @@ func (s *StorageService) CreateBucketWithOptions(ctx context.Context, name strin
 	if compression == "" {
 		compression = s.Cfg.DefaultCompression
 	}
+	if orgID == uuid.Nil {
+		orgID = ownerID
+	}
 	b := &model.Bucket{
 		ID:                uuid.New(),
 		Name:              name,
 		OwnerID:           ownerID,
+		OrgID:             orgID,
 		Region:            region,
 		IsPublic:          isPublic,
 		VersioningStatus:  model.VersioningUnversioned,

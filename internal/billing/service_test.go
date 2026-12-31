@@ -38,7 +38,7 @@ func setupBillingTest(t *testing.T) (*Service, *repo.UserRepo, *repo.BucketRepo,
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate db: %v", err)
 	}
-	_, _ = pool.Exec(ctx, `TRUNCATE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
+	_, _ = pool.Exec(ctx, `TRUNCATE bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
 
 	cipher, err := crypto.NewCipher("test-billing-encryption-key")
 	if err != nil {

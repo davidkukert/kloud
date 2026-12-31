@@ -25,7 +25,7 @@ func (s *Server) serveCustomDomain(sw *statusResponseWriter, r *http.Request, do
 		if s.svc.Billing != nil && bucket != nil &&
 			sw.status != http.StatusPaymentRequired && sw.status != http.StatusServiceUnavailable &&
 			sw.status != http.StatusForbidden && sw.status != http.StatusMethodNotAllowed {
-			s.svc.Billing.RecordUsage(bucket.OwnerID, bucket.ID, bucket.Name, bytesSent, 0, 0, 1)
+			s.svc.Billing.RecordUsage(bucket.BillingOrgID(), bucket.ID, bucket.Name, bytesSent, 0, 0, 1)
 		}
 	}()
 
@@ -75,7 +75,7 @@ func (s *Server) serveCustomDomain(sw *statusResponseWriter, r *http.Request, do
 	}
 
 	if s.svc.Billing != nil {
-		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.OwnerID, "read", 0); err != nil {
+		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.BillingOrgID(), "read", 0); err != nil {
 			http.Error(sw, "payment required or plan limit exceeded", http.StatusPaymentRequired)
 			return
 		}

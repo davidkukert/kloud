@@ -13,8 +13,10 @@ import (
 	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/migrator"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/netutil"
+	"github.com/davidkukert/kloud/internal/payments"
 	"github.com/davidkukert/kloud/internal/ratelimit"
 	"github.com/davidkukert/kloud/internal/replication"
 	"github.com/davidkukert/kloud/internal/s3api"
@@ -36,6 +38,8 @@ type Server struct {
 	lifecycle      *lifecycle.Worker
 	replicator     *replication.Worker
 	billing        *billing.Service
+	payments       *payments.Service
+	migrator       *migrator.Worker
 	loginLimiter   *ratelimit.SlidingWindowLimiter
 	trustedProxies []netip.Prefix
 	mux            *http.ServeMux
@@ -71,6 +75,14 @@ func (s *Server) SetBilling(b *billing.Service) {
 	s.billing = b
 }
 
+func (s *Server) SetPayments(p *payments.Service) {
+	s.payments = p
+}
+
+func (s *Server) SetMigrator(m *migrator.Worker) {
+	s.migrator = m
+}
+
 func (s *Server) realIP(r *http.Request) string {
 	return netutil.RealClientIP(r, s.trustedProxies)
 }
@@ -98,10 +110,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /s/{slug}", s.handleViewShare)
 	s.mux.HandleFunc("POST /s/{slug}/download", s.handleDownloadShare)
 
-	// Auth, OIDC, 2FA & Stats
+	// Public Payment Gateway Webhooks (authenticated by provider signature)
+	s.mux.HandleFunc("POST /api/v1/webhooks/payments/{provider}", s.handlePaymentWebhook)
+
+	// Auth, Self-Service, OIDC, 2FA & Stats
 	s.mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
 	s.mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
 	s.mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
+	s.mux.HandleFunc("POST /api/v1/auth/verify-email", s.handleVerifyEmail)
+	s.mux.HandleFunc("POST /api/v1/auth/resend-verification", s.handleResendVerification)
+	s.mux.HandleFunc("POST /api/v1/auth/forgot-password", s.handleForgotPassword)
+	s.mux.HandleFunc("POST /api/v1/auth/reset-password", s.handleResetPassword)
+	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.requireAuth(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
@@ -109,6 +130,27 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/2fa/enable", s.requireAuth(s.handle2FAEnable))
 	s.mux.HandleFunc("POST /api/v1/auth/2fa/disable", s.requireAuth(s.handle2FADisable))
 	s.mux.HandleFunc("GET /api/v1/stats", s.requireAuth(s.handleStats))
+
+	// Organizations, RBAC & Invites
+	s.mux.HandleFunc("GET /api/v1/orgs", s.requireAuth(s.handleListOrgs))
+	s.mux.HandleFunc("POST /api/v1/orgs", s.requireAuth(s.handleCreateOrg))
+	s.mux.HandleFunc("POST /api/v1/orgs/invites/accept", s.requireAuth(s.handleAcceptOrgInvite))
+	s.mux.HandleFunc("GET /api/v1/orgs/{id}", s.requireAuth(s.handleGetOrg))
+	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}", s.requireAuth(s.handleUpdateOrg))
+	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}", s.requireAuth(s.handleDeleteOrg))
+	s.mux.HandleFunc("POST /api/v1/orgs/{id}/members", s.requireAuth(s.handleAddOrgMember))
+	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleUpdateOrgMemberRole))
+	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleRemoveOrgMember))
+	s.mux.HandleFunc("POST /api/v1/orgs/{id}/invites", s.requireAuth(s.handleCreateOrgInvite))
+	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}/invites/{inviteId}", s.requireAuth(s.handleDeleteOrgInvite))
+
+	// Bucket Migrations (S3 / R2 / MinIO)
+	s.mux.HandleFunc("POST /api/v1/migrations/test", s.requireAuth(s.handleTestMigration))
+	s.mux.HandleFunc("GET /api/v1/migrations", s.requireAuth(s.handleListMigrations))
+	s.mux.HandleFunc("POST /api/v1/migrations", s.requireAuth(s.handleCreateMigration))
+	s.mux.HandleFunc("GET /api/v1/migrations/{id}", s.requireAuth(s.handleGetMigration))
+	s.mux.HandleFunc("POST /api/v1/migrations/{id}/cancel", s.requireAuth(s.handleCancelMigration))
+	s.mux.HandleFunc("DELETE /api/v1/migrations/{id}", s.requireAuth(s.handleDeleteMigration))
 
 	// Share links management
 	s.mux.HandleFunc("GET /api/v1/shares", s.requireAuth(s.handleListShares))
@@ -181,15 +223,19 @@ func (s *Server) routes() {
 	// Audit Logs
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.requireAuth(s.handleListAuditLogs))
 
-	// Billing & Usage (authenticated user)
+	// Billing, Plans & Payments (org-scoped RBAC)
 	s.mux.HandleFunc("GET /api/v1/billing/summary", s.requireAuth(s.handleBillingSummary))
 	s.mux.HandleFunc("PATCH /api/v1/billing/profile", s.requireAuth(s.handleBillingUpdateProfile))
+	s.mux.HandleFunc("POST /api/v1/billing/plan", s.requireAuth(s.handleBillingChangePlan))
 	s.mux.HandleFunc("GET /api/v1/billing/usage.csv", s.requireAuth(s.handleBillingUsageCSV))
 	s.mux.HandleFunc("GET /api/v1/billing/plans", s.requireAuth(s.handleBillingListPlans))
 	s.mux.HandleFunc("GET /api/v1/billing/invoices", s.requireAuth(s.handleBillingListInvoices))
 	s.mux.HandleFunc("GET /api/v1/billing/invoices.csv", s.requireAuth(s.handleBillingInvoicesCSV))
 	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}", s.requireAuth(s.handleBillingGetInvoice))
 	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}/html", s.requireAuth(s.handleBillingInvoiceHTML))
+	s.mux.HandleFunc("POST /api/v1/billing/invoices/{id}/pay", s.requireAuth(s.handleCreateInvoicePayment))
+	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}/payments", s.requireAuth(s.handleListInvoicePayments))
+	s.mux.HandleFunc("POST /api/v1/billing/payments/{txId}/simulate-confirm", s.requireAuth(s.handleSimulatePaymentConfirm))
 	s.mux.HandleFunc("GET /api/v1/billing/credits", s.requireAuth(s.handleBillingListCredits))
 
 	// Users, Billing Admin & System Maintenance (admin only)

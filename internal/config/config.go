@@ -63,6 +63,30 @@ type Config struct {
 	BillingWebhookSecret    string
 	CustomDomainCNAMETarget string
 	ACMEAutoCustomDomains   bool
+
+	// Self-service & transactional mailer
+	SignupEnabled            bool
+	RequireEmailVerification bool
+	MailDriver               string
+	MailFrom                 string
+	SMTPHost                 string
+	SMTPPort                 int
+	SMTPUser                 string
+	SMTPPass                 string
+	SMTPTLS                  string
+	ResendAPIKey             string
+	ResendBaseURL            string
+
+	// Payment gateway (Pix / Card)
+	PaymentProvider      string
+	PaymentWebhookSecret string
+	AsaasAPIKey          string
+	AsaasBaseURL         string
+	StripeSecretKey      string
+	StripeBaseURL        string
+	PixMerchantKey       string
+	PixMerchantName      string
+	PixMerchantCity      string
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -135,6 +159,18 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	signupEnabled, err := getEnvBool("KLOUD_SIGNUP_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	requireEmailVerification, err := getEnvBool("KLOUD_REQUIRE_EMAIL_VERIFICATION", false)
+	if err != nil {
+		return nil, err
+	}
+	smtpPort, err := getEnvInt64("KLOUD_SMTP_PORT", 587)
+	if err != nil {
+		return nil, err
+	}
 
 	defaultSSE := strings.TrimSpace(os.Getenv("KLOUD_DEFAULT_SSE"))
 	if defaultSSE != "" && defaultSSE != "AES256" {
@@ -145,63 +181,132 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("variável KLOUD_DEFAULT_COMPRESSION inválida: %q (use '' ou 'zstd')", defaultComp)
 	}
 
+	smtpHost := strings.TrimSpace(os.Getenv("KLOUD_SMTP_HOST"))
+	resendAPIKey := strings.TrimSpace(os.Getenv("KLOUD_RESEND_API_KEY"))
+	mailDriver := strings.ToLower(strings.TrimSpace(os.Getenv("KLOUD_MAIL_DRIVER")))
+	if mailDriver == "" {
+		switch {
+		case resendAPIKey != "":
+			mailDriver = "resend"
+		case smtpHost != "":
+			mailDriver = "smtp"
+		default:
+			mailDriver = "log"
+		}
+	}
+	switch mailDriver {
+	case "log", "smtp", "resend":
+	default:
+		return nil, fmt.Errorf("variável KLOUD_MAIL_DRIVER inválida: %q (use 'log', 'smtp' ou 'resend')", mailDriver)
+	}
+	smtpTLS := strings.ToLower(getEnv("KLOUD_SMTP_TLS", "starttls"))
+	switch smtpTLS {
+	case "starttls", "tls", "none":
+	default:
+		return nil, fmt.Errorf("variável KLOUD_SMTP_TLS inválida: %q (use 'starttls', 'tls' ou 'none')", smtpTLS)
+	}
+
+	asaasAPIKey := strings.TrimSpace(os.Getenv("KLOUD_ASAAS_API_KEY"))
+	stripeSecretKey := strings.TrimSpace(os.Getenv("KLOUD_STRIPE_SECRET_KEY"))
+	paymentProvider := strings.ToLower(strings.TrimSpace(os.Getenv("KLOUD_PAYMENT_PROVIDER")))
+	if paymentProvider == "" {
+		switch {
+		case asaasAPIKey != "":
+			paymentProvider = "asaas"
+		case stripeSecretKey != "":
+			paymentProvider = "stripe"
+		default:
+			paymentProvider = "simulated"
+		}
+	}
+	switch paymentProvider {
+	case "simulated", "asaas", "stripe":
+	default:
+		return nil, fmt.Errorf("variável KLOUD_PAYMENT_PROVIDER inválida: %q (use 'simulated', 'asaas' ou 'stripe')", paymentProvider)
+	}
+
 	encKey := strings.TrimSpace(os.Getenv("KLOUD_ENCRYPTION_KEY"))
 	if encKey == "" {
 		encKey = DefaultDevEncryptionKey
 		slog.Warn("KLOUD_ENCRYPTION_KEY não definida; usando chave padrão de desenvolvimento")
 	}
 
+	paymentWebhookSecret := strings.TrimSpace(os.Getenv("KLOUD_PAYMENT_WEBHOOK_SECRET"))
+	if paymentWebhookSecret == "" && paymentProvider == "simulated" {
+		paymentWebhookSecret = encKey + ":simulated-payments"
+	}
+
 	cfg := &Config{
-		S3Addr:                  getEnv("KLOUD_S3_ADDR", ":9000"),
-		ConsoleAddr:             getEnv("KLOUD_CONSOLE_ADDR", ":9001"),
-		S3PublicURL:             strings.TrimRight(getEnv("KLOUD_S3_PUBLIC_URL", "http://localhost:9000"), "/"),
-		ConsolePublicURL:        strings.TrimRight(getEnv("KLOUD_CONSOLE_PUBLIC_URL", "http://localhost:9001"), "/"),
-		S3Domain:                strings.ToLower(strings.Trim(getEnv("KLOUD_S3_DOMAIN", ""), ".")),
-		WebsiteDomain:           strings.ToLower(strings.Trim(getEnv("KLOUD_WEBSITE_DOMAIN", ""), ".")),
-		Region:                  getEnv("KLOUD_REGION", "us-east-1"),
-		DatabaseURL:             getEnv("KLOUD_DATABASE_URL", "postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable"),
-		DataDir:                 getEnv("KLOUD_DATA_DIR", "./data"),
-		EncryptionKey:           encKey,
-		CookieSecure:            cookieSecure,
-		CORSAllowedOrigins:      getEnv("KLOUD_CORS_ALLOWED_ORIGINS", "*"),
-		MaxUploadSize:           maxUpload,
-		RootUser:                getEnv("KLOUD_ROOT_USER", "admin"),
-		RootEmail:               getEnv("KLOUD_ROOT_EMAIL", "admin@kloud.local"),
-		RootPassword:            getEnv("KLOUD_ROOT_PASSWORD", "kloudadmin123"),
-		RootAccessKey:           strings.TrimSpace(os.Getenv("KLOUD_ROOT_ACCESS_KEY")),
-		RootSecretKey:           strings.TrimSpace(os.Getenv("KLOUD_ROOT_SECRET_KEY")),
-		LifecycleInterval:       lifecycleInterval,
-		GCInterval:              gcInterval,
-		GCGracePeriod:           gcGracePeriod,
-		ScrubInterval:           scrubInterval,
-		AuditRetentionDays:      int(auditRetentionDays),
-		DefaultSSE:              defaultSSE,
-		DefaultCompression:      defaultComp,
-		DedupEnabled:            dedupEnabled,
-		MetricsEnabled:          metricsEnabled,
-		TrustedProxies:          getEnvCSV("KLOUD_TRUSTED_PROXIES"),
-		TLSCertFile:             strings.TrimSpace(os.Getenv("KLOUD_TLS_CERT")),
-		TLSKeyFile:              strings.TrimSpace(os.Getenv("KLOUD_TLS_KEY")),
-		ACMEDomains:             getEnvCSV("KLOUD_ACME_DOMAINS"),
-		ACMECacheDir:            getEnv("KLOUD_ACME_CACHE_DIR", "./acme-cache"),
-		ACMEEmail:               strings.TrimSpace(os.Getenv("KLOUD_ACME_EMAIL")),
-		LoginMaxAttempts:        int(loginMaxAttempts),
-		LoginWindow:             loginWindow,
-		S3RateLimitRPS:          s3RPS,
-		S3RateLimitBurst:        int(s3Burst),
-		OIDCIssuer:              strings.TrimRight(strings.TrimSpace(os.Getenv("KLOUD_OIDC_ISSUER")), "/"),
-		OIDCClientID:            strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_ID")),
-		OIDCClientSecret:        strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_SECRET")),
-		OIDCRedirectURL:         strings.TrimSpace(os.Getenv("KLOUD_OIDC_REDIRECT_URL")),
-		OIDCProviderName:        getEnv("KLOUD_OIDC_PROVIDER_NAME", "SSO"),
-		BillingCurrency:         strings.ToUpper(getEnv("KLOUD_BILLING_CURRENCY", "BRL")),
-		BillingDueDays:          int(billingDueDays),
-		UsageSnapshotInterval:   usageSnapshotInterval,
-		BillingCheckInterval:    billingCheckInterval,
-		BillingWebhookURL:       strings.TrimSpace(os.Getenv("KLOUD_BILLING_WEBHOOK_URL")),
-		CustomDomainCNAMETarget: strings.ToLower(strings.Trim(strings.TrimSpace(os.Getenv("KLOUD_CUSTOM_DOMAIN_CNAME_TARGET")), ".")),
-		ACMEAutoCustomDomains:   acmeAutoCustomDomains,
-		BillingWebhookSecret:  strings.TrimSpace(os.Getenv("KLOUD_BILLING_WEBHOOK_SECRET")),
+		S3Addr:                   getEnv("KLOUD_S3_ADDR", ":9000"),
+		ConsoleAddr:              getEnv("KLOUD_CONSOLE_ADDR", ":9001"),
+		S3PublicURL:              strings.TrimRight(getEnv("KLOUD_S3_PUBLIC_URL", "http://localhost:9000"), "/"),
+		ConsolePublicURL:         strings.TrimRight(getEnv("KLOUD_CONSOLE_PUBLIC_URL", "http://localhost:9001"), "/"),
+		S3Domain:                 strings.ToLower(strings.Trim(getEnv("KLOUD_S3_DOMAIN", ""), ".")),
+		WebsiteDomain:            strings.ToLower(strings.Trim(getEnv("KLOUD_WEBSITE_DOMAIN", ""), ".")),
+		Region:                   getEnv("KLOUD_REGION", "us-east-1"),
+		DatabaseURL:              getEnv("KLOUD_DATABASE_URL", "postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable"),
+		DataDir:                  getEnv("KLOUD_DATA_DIR", "./data"),
+		EncryptionKey:            encKey,
+		CookieSecure:             cookieSecure,
+		CORSAllowedOrigins:       getEnv("KLOUD_CORS_ALLOWED_ORIGINS", "*"),
+		MaxUploadSize:            maxUpload,
+		RootUser:                 getEnv("KLOUD_ROOT_USER", "admin"),
+		RootEmail:                getEnv("KLOUD_ROOT_EMAIL", "admin@kloud.local"),
+		RootPassword:             getEnv("KLOUD_ROOT_PASSWORD", "kloudadmin123"),
+		RootAccessKey:            strings.TrimSpace(os.Getenv("KLOUD_ROOT_ACCESS_KEY")),
+		RootSecretKey:            strings.TrimSpace(os.Getenv("KLOUD_ROOT_SECRET_KEY")),
+		LifecycleInterval:        lifecycleInterval,
+		GCInterval:               gcInterval,
+		GCGracePeriod:            gcGracePeriod,
+		ScrubInterval:            scrubInterval,
+		AuditRetentionDays:       int(auditRetentionDays),
+		DefaultSSE:               defaultSSE,
+		DefaultCompression:       defaultComp,
+		DedupEnabled:             dedupEnabled,
+		MetricsEnabled:           metricsEnabled,
+		TrustedProxies:           getEnvCSV("KLOUD_TRUSTED_PROXIES"),
+		TLSCertFile:              strings.TrimSpace(os.Getenv("KLOUD_TLS_CERT")),
+		TLSKeyFile:               strings.TrimSpace(os.Getenv("KLOUD_TLS_KEY")),
+		ACMEDomains:              getEnvCSV("KLOUD_ACME_DOMAINS"),
+		ACMECacheDir:             getEnv("KLOUD_ACME_CACHE_DIR", "./acme-cache"),
+		ACMEEmail:                strings.TrimSpace(os.Getenv("KLOUD_ACME_EMAIL")),
+		LoginMaxAttempts:         int(loginMaxAttempts),
+		LoginWindow:              loginWindow,
+		S3RateLimitRPS:           s3RPS,
+		S3RateLimitBurst:         int(s3Burst),
+		OIDCIssuer:               strings.TrimRight(strings.TrimSpace(os.Getenv("KLOUD_OIDC_ISSUER")), "/"),
+		OIDCClientID:             strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_ID")),
+		OIDCClientSecret:         strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_SECRET")),
+		OIDCRedirectURL:          strings.TrimSpace(os.Getenv("KLOUD_OIDC_REDIRECT_URL")),
+		OIDCProviderName:         getEnv("KLOUD_OIDC_PROVIDER_NAME", "SSO"),
+		BillingCurrency:          strings.ToUpper(getEnv("KLOUD_BILLING_CURRENCY", "BRL")),
+		BillingDueDays:           int(billingDueDays),
+		UsageSnapshotInterval:    usageSnapshotInterval,
+		BillingCheckInterval:     billingCheckInterval,
+		BillingWebhookURL:        strings.TrimSpace(os.Getenv("KLOUD_BILLING_WEBHOOK_URL")),
+		CustomDomainCNAMETarget:  strings.ToLower(strings.Trim(strings.TrimSpace(os.Getenv("KLOUD_CUSTOM_DOMAIN_CNAME_TARGET")), ".")),
+		ACMEAutoCustomDomains:    acmeAutoCustomDomains,
+		BillingWebhookSecret:     strings.TrimSpace(os.Getenv("KLOUD_BILLING_WEBHOOK_SECRET")),
+		SignupEnabled:            signupEnabled,
+		RequireEmailVerification: requireEmailVerification,
+		MailDriver:               mailDriver,
+		MailFrom:                 getEnv("KLOUD_MAIL_FROM", "Kloud <no-reply@kloud.local>"),
+		SMTPHost:                 smtpHost,
+		SMTPPort:                 int(smtpPort),
+		SMTPUser:                 strings.TrimSpace(os.Getenv("KLOUD_SMTP_USER")),
+		SMTPPass:                 os.Getenv("KLOUD_SMTP_PASS"),
+		SMTPTLS:                  smtpTLS,
+		ResendAPIKey:             resendAPIKey,
+		ResendBaseURL:            strings.TrimRight(getEnv("KLOUD_RESEND_BASE_URL", "https://api.resend.com"), "/"),
+		PaymentProvider:          paymentProvider,
+		PaymentWebhookSecret:     paymentWebhookSecret,
+		AsaasAPIKey:              asaasAPIKey,
+		AsaasBaseURL:             strings.TrimRight(getEnv("KLOUD_ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3"), "/"),
+		StripeSecretKey:          stripeSecretKey,
+		StripeBaseURL:            strings.TrimRight(getEnv("KLOUD_STRIPE_BASE_URL", "https://api.stripe.com"), "/"),
+		PixMerchantKey:           getEnv("KLOUD_PIX_MERCHANT_KEY", "pix@kloud.local"),
+		PixMerchantName:          getEnv("KLOUD_PIX_MERCHANT_NAME", "KLOUD STORAGE"),
+		PixMerchantCity:          getEnv("KLOUD_PIX_MERCHANT_CITY", "SAO PAULO"),
 	}
 
 	if (cfg.RootAccessKey == "") != (cfg.RootSecretKey == "") {

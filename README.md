@@ -54,6 +54,13 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 - **Inadimplência e carência**: faturas `open` vencidas viram `overdue`; após `grace_period_days` em planos com `block_on_overdue=true`, a conta é marcada `suspended` (`402 PaymentRequired`) e reativada automaticamente após baixa manual ou cancelamento.
 - **Webhooks de cobrança HMAC-SHA256**: eventos `billing.invoice.created`, `billing.invoice.paid`, `billing.invoice.overdue`, `billing.limit.warning`, `billing.limit.exceeded` e `billing.account.suspended` assinados em `X-Kloud-Signature-256`, configuráveis no console admin (criptografados com `KLOUD_ENCRYPTION_KEY`) ou via variáveis de ambiente.
 
+## Plataforma SaaS (Self-Service, Pagamentos, Equipes & Migrações)
+
+- **Self-service e E-mail transacional**: cadastro público (`/api/v1/auth/register`), confirmação de e-mail (`/api/v1/auth/verify-email` e reenvio), recuperação/redefinição de senha (`/api/v1/auth/forgot-password`, `/api/v1/auth/reset-password`, com revogação de sessões) e troca autenticada (`/api/v1/auth/change-password`). Drivers de envio: `log` (ring buffer em memória para desenvolvimento), `smtp` (`starttls`/`tls`/`none`) e `resend`.
+- **Gateway de pagamento Pix / Cartão**: baixa automática de faturas abertas/vencidas e reativação automática de contas suspensas (`402` → `active`) via webhook idempotente (`POST /api/v1/webhooks/payments/{provider}`). Suporta `simulated` (QR Code SVG + Pix Copia e Cola EMVCo CRC16 + sandbox `simulate-confirm`), `asaas` (API v3 Pix/Cartão) e `stripe` (Checkout Session BRL com verificação `Stripe-Signature`).
+- **Organizações / Equipes (RBAC + Billing por org)**: cada usuário possui uma organização pessoal (`id = user.id`) e pode criar equipes multi-usuário com 5 papéis RBAC (`owner`, `admin`, `developer`, `billing`, `viewer`), convites por e-mail/link (`/api/v1/orgs/{id}/invites`), seletor de organização no menu lateral (`X-Kloud-Org`), chaves S3 e faturamento isolados por organização.
+- **Migrador de buckets S3 / R2 / MinIO / Spaces / B2**: importação assíncrona em background com presets de provedor, teste de conexão (`POST /api/v1/migrations/test`), modo simulação (`dry_run`), preservação de metadados e tags, opção de sobrescrita, barra de progresso em tempo real e cancelamento (`/api/v1/migrations`).
+
 ## CLI Administrativo (`kloud admin`)
 
 O mesmo binário oferece subcomandos operacionais sem subir os servidores HTTP:
@@ -66,8 +73,9 @@ kloud admin gc
 kloud admin lifecycle
 kloud admin scrub                               # retorna exit code 2 se detectar blob corrompido ou ausente
 kloud admin verify-domain --domain cdn.site.com # aprova manualmente um domínio personalizado
+kloud admin test-email --to voce@exemplo.com    # envia e-mail transacional de teste
 kloud admin billing-snapshot [--hours 1.0]      # registra amostra de armazenamento em usage_daily
-kloud admin billing-generate [--month YYYY-MM] [--user <id>]
+kloud admin billing-generate [--month YYYY-MM] [--org <id> | --user <id>]
 kloud admin export-config                       # exporta buckets, domínios e regras de replicação (sem segredos) em JSON
 ```
 
@@ -94,7 +102,7 @@ docker compose up --build -d
 ## Grafana & CI/CD
 
 - **Grafana**: importe [`deploy/grafana-dashboard.json`](deploy/grafana-dashboard.json) apontando para seu datasource Prometheus que coleta `GET :9001/metrics`.
-- **GitHub Actions**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa `node --check`, `go vet ./...`, `go test -p 1 -race -v ./...` com PostgreSQL 19, build do binário e build/publicação da imagem Docker no GHCR em pushes para `main`/tags `v*`.
+- **GitHub Actions**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa `node --check` em todos os arquivos `web/static/*.js`, `go vet ./...`, `go test -p 1 -race -v ./...` com PostgreSQL 19, build do binário e build/publicação da imagem Docker no GHCR em pushes para `main`/tags `v*`.
 
 ## Variáveis de Ambiente
 
@@ -103,14 +111,14 @@ docker compose up --build -d
 | `KLOUD_S3_ADDR` | `:9000` | Endereço de escuta da API S3 |
 | `KLOUD_CONSOLE_ADDR` | `:9001` | Endereço de escuta do Console Web |
 | `KLOUD_S3_PUBLIC_URL` | `http://localhost:9000` | URL pública usada em Presigned URLs e snippets |
-| `KLOUD_CONSOLE_PUBLIC_URL` | `http://localhost:9001` | URL pública usada em links `/s/<slug>` e `/web/<bucket>/` |
+| `KLOUD_CONSOLE_PUBLIC_URL` | `http://localhost:9001` | URL pública usada em links `/s/<slug>`, `/web/<bucket>/` e e-mails |
 | `KLOUD_S3_DOMAIN` | `""` | Domínio base opcional para Virtual-Hosted-Style |
 | `KLOUD_WEBSITE_DOMAIN` | `""` | Domínio base opcional para sites estáticos (`*.dominio`) |
 | `KLOUD_CUSTOM_DOMAIN_CNAME_TARGET` | *(host de `KLOUD_S3_PUBLIC_URL`)* | Destino exibido nas instruções DNS CNAME dos domínios personalizados |
 | `KLOUD_REGION` | `us-east-1` | Região padrão |
 | `KLOUD_DATABASE_URL` | `postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable` | String de conexão PostgreSQL |
 | `KLOUD_DATA_DIR` | `./data` | Diretório local para armazenamento dos blobs |
-| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (chaves, DEKs, TOTP, replicação e webhooks de cobrança) |
+| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (chaves, DEKs, TOTP, replicação, migrações e webhooks) |
 | `KLOUD_DEFAULT_SSE` | `""` | Criptografia padrão de novos objetos (`""` ou `"AES256"`) |
 | `KLOUD_DEFAULT_COMPRESSION` | `""` | Compressão padrão de novos objetos (`""` ou `"zstd"`) |
 | `KLOUD_DEDUP_ENABLED` | `false` | Deduplicação segura por SHA-256 para objetos não criptografados |
@@ -130,6 +138,17 @@ docker compose up --build -d
 | `KLOUD_LOGIN_WINDOW` | `5m` | Janela deslizante do rate limit de login |
 | `KLOUD_S3_RATE_LIMIT_RPS` | `0` | Limite de requisições S3 por IP/segundo (`0` = desativado) |
 | `KLOUD_S3_RATE_LIMIT_BURST` | `50` | Burst permitido no token bucket S3 |
+| `KLOUD_SIGNUP_ENABLED` | `true` | Habilita cadastro self-service no Console |
+| `KLOUD_REQUIRE_EMAIL_VERIFICATION` | `false` | Bloqueia login até confirmação do e-mail cadastrado |
+| `KLOUD_MAIL_DRIVER` | `log` | Driver de e-mail transacional: `log`, `smtp` ou `resend` |
+| `KLOUD_MAIL_FROM` | `Kloud <noreply@kloud.local>` | Remetente padrão dos e-mails |
+| `KLOUD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `TLS` | `""` / `587` / `starttls` | Configuração do servidor SMTP (`starttls`, `tls`, `none`) |
+| `KLOUD_RESEND_API_KEY` / `BASE_URL` | `""` | Credenciais para envio via API Resend |
+| `KLOUD_PAYMENT_PROVIDER` | *(auto)* | `simulated`, `asaas` ou `stripe` (auto-detecta pela chave configurada) |
+| `KLOUD_PAYMENT_WEBHOOK_SECRET` | `""` | Segredo de verificação dos webhooks do gateway de pagamento |
+| `KLOUD_ASAAS_API_KEY` / `BASE_URL` | `""` | Credenciais da API v3 do Asaas (Pix / Cartão) |
+| `KLOUD_STRIPE_SECRET_KEY` / `BASE_URL` | `""` | Credenciais da API Stripe (Checkout BRL) |
+| `KLOUD_PIX_MERCHANT_KEY` / `NAME` / `CITY` | `kloud@pix.local` / `KLOUD CLOUD` / `SAO PAULO` | Dados do recebedor para geração de Pix EMVCo no modo sandbox |
 | `KLOUD_OIDC_ISSUER` | `""` | URL do emissor OpenID Connect (ex.: Keycloak, Authentik, Google) |
 | `KLOUD_OIDC_CLIENT_ID` | `""` | Client ID OIDC |
 | `KLOUD_OIDC_CLIENT_SECRET` | `""` | Client Secret OIDC |

@@ -31,6 +31,14 @@ const (
 	AuditSourceConsole   = "console"
 	AuditSourceLifecycle = "lifecycle"
 	AuditSourceBilling   = "billing"
+	AuditSourcePayment   = "payment"
+	AuditSourceMigration = "migration"
+
+	OrgRoleOwner     = "owner"
+	OrgRoleAdmin     = "admin"
+	OrgRoleDeveloper = "developer"
+	OrgRoleBilling   = "billing"
+	OrgRoleViewer    = "viewer"
 
 	OverageCharge = "charge"
 	OverageWarn   = "warn"
@@ -47,27 +55,81 @@ const (
 	InvoiceStatusVoid    = "void"
 )
 
-// User represents a platform account that can log into the console and own S3 resources.
-type User struct {
-	ID            uuid.UUID `json:"id"`
-	Username      string    `json:"username"`
-	Email         string    `json:"email"`
-	PasswordHash  string    `json:"-"`
-	Role          string    `json:"role"`
-	IsActive      bool      `json:"is_active"`
-	QuotaBytes    int64     `json:"quota_bytes"`
-	UsedBytes     int64     `json:"used_bytes"`
-	TOTPSecretEnc string    `json:"-"`
-	TOTPEnabled   bool      `json:"totp_enabled"`
-	OIDCSubject   string    `json:"oidc_subject,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+func ValidOrgRole(role string) bool {
+	switch role {
+	case OrgRoleOwner, OrgRoleAdmin, OrgRoleDeveloper, OrgRoleBilling, OrgRoleViewer:
+		return true
+	default:
+		return false
+	}
 }
 
-// AccessKey represents an S3 API credential pair belonging to a user, with optional scoping.
+func OrgRoleCanReadBuckets(role string) bool {
+	switch role {
+	case OrgRoleOwner, OrgRoleAdmin, OrgRoleDeveloper, OrgRoleViewer:
+		return true
+	default:
+		return false
+	}
+}
+
+func OrgRoleCanWriteObjects(role string) bool {
+	switch role {
+	case OrgRoleOwner, OrgRoleAdmin, OrgRoleDeveloper:
+		return true
+	default:
+		return false
+	}
+}
+
+func OrgRoleCanCreateBucket(role string) bool {
+	return OrgRoleCanWriteObjects(role)
+}
+
+func OrgRoleCanManageBucket(role string) bool {
+	return OrgRoleCanWriteObjects(role)
+}
+
+func OrgRoleCanDeleteBucket(role string) bool {
+	return role == OrgRoleOwner || role == OrgRoleAdmin
+}
+
+func OrgRoleCanManageBilling(role string) bool {
+	return role == OrgRoleOwner || role == OrgRoleAdmin || role == OrgRoleBilling
+}
+
+func OrgRoleCanManageMembers(role string) bool {
+	return role == OrgRoleOwner || role == OrgRoleAdmin
+}
+
+func OrgRoleCanManageOrg(role string) bool {
+	return role == OrgRoleOwner
+}
+
+// User represents a platform account that can log into the console and own S3 resources.
+type User struct {
+	ID              uuid.UUID  `json:"id"`
+	Username        string     `json:"username"`
+	Email           string     `json:"email"`
+	EmailVerified   bool       `json:"email_verified"`
+	EmailVerifiedAt *time.Time `json:"email_verified_at,omitempty"`
+	PasswordHash    string     `json:"-"`
+	Role            string     `json:"role"`
+	IsActive        bool       `json:"is_active"`
+	QuotaBytes      int64      `json:"quota_bytes"`
+	UsedBytes       int64      `json:"used_bytes"`
+	TOTPSecretEnc   string     `json:"-"`
+	TOTPEnabled     bool       `json:"totp_enabled"`
+	OIDCSubject     string     `json:"oidc_subject,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// AccessKey represents an S3 API credential pair belonging to a user/organization, with optional scoping.
 type AccessKey struct {
 	ID             uuid.UUID  `json:"id"`
 	UserID         uuid.UUID  `json:"user_id"`
+	OrgID          *uuid.UUID `json:"org_id,omitempty"`
 	Username       string     `json:"username,omitempty"`
 	AccessKeyID    string     `json:"access_key_id"`
 	SecretKeyEnc   string     `json:"-"`
@@ -141,6 +203,9 @@ type Bucket struct {
 	Name                 string          `json:"name"`
 	OwnerID              uuid.UUID       `json:"owner_id"`
 	OwnerUsername        string          `json:"owner_username,omitempty"`
+	OrgID                uuid.UUID       `json:"org_id"`
+	OrgName              string          `json:"org_name,omitempty"`
+	OrgSlug              string          `json:"org_slug,omitempty"`
 	Region               string          `json:"region"`
 	IsPublic             bool            `json:"is_public"`
 	VersioningStatus     string          `json:"versioning_status"`
@@ -159,6 +224,17 @@ type Bucket struct {
 	TotalSize            int64           `json:"total_size"`
 	CustomDomainCount    int64           `json:"custom_domain_count,omitempty"`
 	CreatedAt            time.Time       `json:"created_at"`
+}
+
+// BillingOrgID returns the billing/RBAC organization ID for the bucket, falling back to OwnerID for legacy structs.
+func (b *Bucket) BillingOrgID() uuid.UUID {
+	if b == nil {
+		return uuid.Nil
+	}
+	if b.OrgID != uuid.Nil {
+		return b.OrgID
+	}
+	return b.OwnerID
 }
 
 const (
@@ -438,8 +514,12 @@ type BillingPlan struct {
 	UpdatedAt                  time.Time `json:"updated_at"`
 }
 
-// BillingAccount holds a user's billing plan assignment, status, credit balance, and profile.
+// BillingAccount holds an organization's billing plan assignment, status, credit balance, and profile.
 type BillingAccount struct {
+	OrgID                  uuid.UUID    `json:"org_id"`
+	OrgName                string       `json:"org_name,omitempty"`
+	OrgSlug                string       `json:"org_slug,omitempty"`
+	IsPersonal             bool         `json:"is_personal"`
 	UserID                 uuid.UUID    `json:"user_id"`
 	Username               string       `json:"username,omitempty"`
 	Email                  string       `json:"email,omitempty"`
@@ -458,9 +538,10 @@ type BillingAccount struct {
 	UpdatedAt              time.Time    `json:"updated_at"`
 }
 
-// UsageDaily captures daily usage metrics for a user and bucket.
+// UsageDaily captures daily usage metrics for an organization and bucket.
 type UsageDaily struct {
 	Day              string     `json:"day"`
+	OrgID            uuid.UUID  `json:"org_id"`
 	UserID           uuid.UUID  `json:"user_id"`
 	BucketID         *uuid.UUID `json:"bucket_id,omitempty"`
 	BucketName       string     `json:"bucket_name"`
@@ -484,7 +565,7 @@ type UsageBucketBreakdown struct {
 	ClassBOps        int64  `json:"class_b_ops"`
 }
 
-// UsageSummary aggregates usage across a billing period for a user.
+// UsageSummary aggregates usage across a billing period for an organization.
 type UsageSummary struct {
 	PeriodStart          string                 `json:"period_start"`
 	PeriodEnd            string                 `json:"period_end"`
@@ -537,6 +618,10 @@ type BillingEstimate struct {
 type BillingInvoice struct {
 	ID                   uuid.UUID       `json:"id"`
 	InvoiceNumber        string          `json:"invoice_number"`
+	OrgID                uuid.UUID       `json:"org_id"`
+	OrgName              string          `json:"org_name,omitempty"`
+	OrgSlug              string          `json:"org_slug,omitempty"`
+	IsPersonal           bool            `json:"is_personal"`
 	UserID               uuid.UUID       `json:"user_id"`
 	Username             string          `json:"username,omitempty"`
 	Email                string          `json:"email,omitempty"`
@@ -569,6 +654,7 @@ type BillingInvoice struct {
 // BillingCreditEntry records a credit balance adjustment in the ledger.
 type BillingCreditEntry struct {
 	ID                uuid.UUID  `json:"id"`
+	OrgID             uuid.UUID  `json:"org_id"`
 	UserID            uuid.UUID  `json:"user_id"`
 	AmountCents       int64      `json:"amount_cents"`
 	BalanceAfterCents int64      `json:"balance_after_cents"`
@@ -601,6 +687,115 @@ type BillingOverviewAdmin struct {
 	OverdueCount   int64 `json:"overdue_count"`
 	OverdueCents   int64 `json:"overdue_cents"`
 	PaidMonthCents int64 `json:"paid_month_cents"`
+}
+
+// AuthToken stores hashed one-time tokens for email verification and password reset.
+type AuthToken struct {
+	ID        uuid.UUID  `json:"id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	Purpose   string     `json:"purpose"` // "verify_email" | "password_reset"
+	TokenHash string     `json:"-"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// Organization represents a personal or team workspace that owns buckets and billing.
+type Organization struct {
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	Slug        string    `json:"slug"`
+	IsPersonal  bool      `json:"is_personal"`
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	QuotaBytes  int64     `json:"quota_bytes"`
+	Role        string    `json:"role,omitempty"`
+	MemberCount int64     `json:"member_count,omitempty"`
+	BucketCount int64     `json:"bucket_count,omitempty"`
+	UsedBytes   int64     `json:"used_bytes,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// OrganizationMember represents a user's RBAC membership within an organization.
+type OrganizationMember struct {
+	OrgID    uuid.UUID `json:"org_id"`
+	UserID   uuid.UUID `json:"user_id"`
+	Username string    `json:"username"`
+	Email    string    `json:"email"`
+	Role     string    `json:"role"`
+	JoinedAt time.Time `json:"joined_at"`
+}
+
+// OrganizationInvite represents a pending email invitation to join an organization.
+type OrganizationInvite struct {
+	ID         uuid.UUID  `json:"id"`
+	OrgID      uuid.UUID  `json:"org_id"`
+	OrgName    string     `json:"org_name,omitempty"`
+	Email      string     `json:"email"`
+	Role       string     `json:"role"`
+	TokenHash  string     `json:"-"`
+	InvitedBy  *uuid.UUID `json:"invited_by,omitempty"`
+	Inviter    string     `json:"inviter,omitempty"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// PaymentTransaction tracks a Pix or Card payment attempt against a billing invoice.
+type PaymentTransaction struct {
+	ID                 uuid.UUID       `json:"id"`
+	InvoiceID          uuid.UUID       `json:"invoice_id"`
+	OrgID              uuid.UUID       `json:"org_id"`
+	Provider           string          `json:"provider"`
+	ProviderChargeID   string          `json:"provider_charge_id"`
+	Method             string          `json:"method"` // "pix" | "card"
+	AmountCents        int64           `json:"amount_cents"`
+	Currency           string          `json:"currency"`
+	Status             string          `json:"status"` // "pending" | "paid" | "failed" | "expired" | "refunded"
+	PixQRCode          string          `json:"pix_qr_code,omitempty"`
+	PixCopyPaste       string          `json:"pix_copy_paste,omitempty"`
+	CheckoutURL        string          `json:"checkout_url,omitempty"`
+	ExpiresAt          *time.Time      `json:"expires_at,omitempty"`
+	PaidAt             *time.Time      `json:"paid_at,omitempty"`
+	LastWebhookEventID string          `json:"last_webhook_event_id,omitempty"`
+	RawResponse        json.RawMessage `json:"-"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
+}
+
+// BucketMigration tracks an asynchronous import job from an external S3-compatible bucket.
+type BucketMigration struct {
+	ID                uuid.UUID  `json:"id"`
+	OrgID             uuid.UUID  `json:"org_id"`
+	DestBucketID      uuid.UUID  `json:"dest_bucket_id"`
+	DestBucketName    string     `json:"dest_bucket_name"`
+	CreatedBy         *uuid.UUID `json:"created_by,omitempty"`
+	ProviderPreset    string     `json:"provider_preset"`
+	SourceEndpoint    string     `json:"source_endpoint"`
+	SourceRegion      string     `json:"source_region"`
+	SourceBucket      string     `json:"source_bucket"`
+	SourcePrefix      string     `json:"source_prefix"`
+	DestPrefix        string     `json:"dest_prefix"`
+	SourceAccessKey   string     `json:"source_access_key"`
+	SourceSecretEnc   string     `json:"-"`
+	UsePathStyle      bool       `json:"use_path_style"`
+	OverwriteExisting bool       `json:"overwrite_existing"`
+	PreserveMetadata  bool       `json:"preserve_metadata"`
+	PreserveTags      bool       `json:"preserve_tags"`
+	DryRun            bool       `json:"dry_run"`
+	Status            string     `json:"status"` // "pending" | "running" | "completed" | "failed" | "canceled"
+	TotalObjects      int64      `json:"total_objects"`
+	CopiedObjects     int64      `json:"copied_objects"`
+	SkippedObjects    int64      `json:"skipped_objects"`
+	FailedObjects     int64      `json:"failed_objects"`
+	TotalBytes        int64      `json:"total_bytes"`
+	CopiedBytes       int64      `json:"copied_bytes"`
+	CurrentKey        string     `json:"current_key,omitempty"`
+	LastError         string     `json:"last_error,omitempty"`
+	StartedAt         *time.Time `json:"started_at,omitempty"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // QuotedETag wraps a raw ETag in double quotes as required by HTTP and S3 XML responses.

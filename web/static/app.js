@@ -1,4 +1,4 @@
-import { apiRequest, uploadFileWithProgress } from './api.js';
+import { apiRequest, uploadFileWithProgress, setActiveOrgId, getActiveOrgId } from './api.js';
 import {
   escapeHtml,
   formatBytes,
@@ -14,16 +14,28 @@ import {
   copyText,
   showToast,
 } from './utils.js';
+import { renderOrgView, openCreateOrgModal } from './orgs.js';
+import { openInvoicePaymentModal } from './payments.js';
+import { renderMigrationsView, stopMigrationsPolling } from './migrations.js';
 
 const GB = 1024 * 1024 * 1024;
 
 const state = {
   user: null,
+  orgs: [],
+  activeOrgId: localStorage.getItem('kloud-org-id') || '',
+  paymentProvider: 'simulated',
+  signupEnabled: true,
+  authMode: 'login', // login | register | forgot | reset
+  resetToken: '',
+  pendingInviteToken: '',
+  verifyBannerDismissed: false,
+  lastUnverifiedEmail: '',
   s3PublicURL: 'http://localhost:9000',
   consolePublicURL: window.location.origin,
   region: 'us-east-1',
   websiteDomain: '',
-  view: 'buckets', // buckets | explorer | billing | shares | keys | users | monitoring | guide
+  view: 'buckets', // buckets | explorer | migrations | org | billing | shares | keys | users | monitoring | guide
   billingTab: 'overview', // overview | invoices | plans | admin
   billingMonth: new Date().toISOString().slice(0, 7),
   viewMode: localStorage.getItem('kloud-view-mode') || 'list', // list | grid
@@ -63,6 +75,62 @@ function init() {
   applyTheme(localStorage.getItem('kloud-theme') || 'dark');
 
   el('login-form').addEventListener('submit', onLoginSubmit);
+  el('register-form')?.addEventListener('submit', onRegisterSubmit);
+  el('forgot-form')?.addEventListener('submit', onForgotSubmit);
+  el('reset-form')?.addEventListener('submit', onResetSubmit);
+  el('auth-tab-login')?.addEventListener('click', () => setAuthMode('login'));
+  el('auth-tab-register')?.addEventListener('click', () => setAuthMode('register'));
+  el('show-forgot-btn')?.addEventListener('click', () => setAuthMode('forgot'));
+  el('back-to-login-from-forgot')?.addEventListener('click', () => setAuthMode('login'));
+  el('back-to-login-from-reset')?.addEventListener('click', () => {
+    state.resetToken = '';
+    cleanQueryParams(['reset_token']);
+    setAuthMode('login');
+  });
+  el('resend-verify-link')?.addEventListener('click', async () => {
+    const email = state.lastUnverifiedEmail || el('login-identifier').value.trim();
+    if (!email) return;
+    try {
+      const res = await apiRequest('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        body: { email },
+      });
+      showAuthInfo(res.message || 'Novo link de confirmação enviado.');
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  });
+
+  el('org-switcher')?.addEventListener('change', (e) => {
+    if (e.target.value) setActiveOrg(e.target.value);
+  });
+  el('new-org-btn')?.addEventListener('click', () => {
+    openCreateOrgModal({
+      openModal,
+      closeModal,
+      onCreated: async (org) => {
+        await refreshOrgs();
+        await setActiveOrg(org.id);
+      },
+    });
+  });
+
+  el('banner-resend-verify-btn')?.addEventListener('click', async () => {
+    try {
+      const res = await apiRequest('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        body: { email: state.user?.email || '' },
+      });
+      showToast(res.message || 'Link de confirmação reenviado');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  el('banner-dismiss-verify-btn')?.addEventListener('click', () => {
+    state.verifyBannerDismissed = true;
+    el('email-verify-banner')?.classList.add('hidden');
+  });
+
   el('logout-btn').addEventListener('click', onLogout);
   el('theme-toggle-btn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
@@ -150,6 +218,76 @@ function init() {
   bootstrapSession();
 }
 
+function cleanQueryParams(names) {
+  const url = new URL(window.location.href);
+  let changed = false;
+  names.forEach((n) => {
+    if (url.searchParams.has(n)) {
+      url.searchParams.delete(n);
+      changed = true;
+    }
+  });
+  if (changed) {
+    window.history.replaceState({}, '', url.pathname + (url.search ? url.search : '') + url.hash);
+  }
+}
+
+function showAuthError(msg) {
+  const errBox = el('login-error');
+  const infoBox = el('login-info');
+  if (infoBox) infoBox.classList.add('hidden');
+  if (errBox) {
+    errBox.textContent = msg;
+    errBox.classList.remove('hidden');
+  }
+}
+
+function showAuthInfo(msg) {
+  const errBox = el('login-error');
+  const infoBox = el('login-info');
+  if (errBox) errBox.classList.add('hidden');
+  if (infoBox) {
+    infoBox.textContent = msg;
+    infoBox.classList.remove('hidden');
+  }
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  el('login-error')?.classList.add('hidden');
+  el('login-info')?.classList.add('hidden');
+  el('resend-verify-link')?.classList.add('hidden');
+
+  const showTabs = state.signupEnabled && (mode === 'login' || mode === 'register');
+  el('auth-tabs')?.classList.toggle('hidden', !showTabs);
+  el('auth-tab-login')?.classList.toggle('active', mode === 'login');
+  el('auth-tab-register')?.classList.toggle('active', mode === 'register');
+
+  el('login-form')?.classList.toggle('hidden', mode !== 'login');
+  el('register-form')?.classList.toggle('hidden', mode !== 'register');
+  el('forgot-form')?.classList.toggle('hidden', mode !== 'forgot');
+  el('reset-form')?.classList.toggle('hidden', mode !== 'reset');
+  el('login-sso-wrap')?.classList.toggle('hidden', mode !== 'login' || !el('login-sso-btn')?.dataset.enabled);
+
+  const heading = el('login-heading');
+  const sub = el('login-subtitle');
+  if (heading && sub) {
+    if (mode === 'register') {
+      heading.textContent = 'Criar sua conta';
+      sub.textContent = 'Provisione buckets compatíveis com S3 em segundos no plano gratuito.';
+    } else if (mode === 'forgot') {
+      heading.textContent = 'Recuperar senha';
+      sub.textContent = 'Informe seu e-mail cadastrado para receber um link seguro de redefinição.';
+    } else if (mode === 'reset') {
+      heading.textContent = 'Definir nova senha';
+      sub.textContent = 'Escolha uma nova senha com pelo menos 8 caracteres para acessar o console.';
+    } else {
+      heading.textContent = 'Entrar no Console';
+      sub.textContent = 'Gerencie buckets, objetos, versões e chaves de acesso da sua nuvem S3.';
+    }
+  }
+}
+
 function clearUploadAutoClose() {
   if (state.uploadAutoCloseTimer) {
     clearTimeout(state.uploadAutoCloseTimer);
@@ -175,15 +313,125 @@ function closeMobileSidebar() {
   el('sidebar').classList.remove('open');
 }
 
+async function acceptPendingInviteIfAny() {
+  if (!state.pendingInviteToken) return;
+  const token = state.pendingInviteToken;
+  state.pendingInviteToken = '';
+  cleanQueryParams(['invite_token']);
+  try {
+    const res = await apiRequest('/api/v1/orgs/invites/accept', {
+      method: 'POST',
+      body: { token },
+    });
+    const orgId = res.org?.id || res.org_id || '';
+    showToast(`Convite aceito! Você entrou em ${res.org?.name || 'nova organização'}.`);
+    await refreshOrgs();
+    if (orgId) {
+      state.activeOrgId = orgId;
+      localStorage.setItem('kloud-org-id', orgId);
+      setActiveOrgId(orgId);
+      populateOrgSwitcher();
+    }
+  } catch (err) {
+    showToast(err.message || 'Falha ao aceitar convite', 'error');
+  }
+}
+
 async function bootstrapSession() {
+  const params = new URLSearchParams(window.location.search);
+  const verifyToken = params.get('verify_token');
+  const resetToken = params.get('reset_token');
+  const inviteToken = params.get('invite_token');
+  const requestedView = params.get('view');
+
+  if (inviteToken) {
+    state.pendingInviteToken = inviteToken;
+  }
+
+  let verifyMessage = '';
+  let verifyErr = '';
+  if (verifyToken) {
+    cleanQueryParams(['verify_token']);
+    try {
+      await apiRequest('/api/v1/auth/verify-email', { method: 'POST', body: { token: verifyToken } });
+      verifyMessage = 'E-mail confirmado com sucesso!';
+    } catch (err) {
+      verifyErr = err.message || 'Link de confirmação inválido ou expirado.';
+    }
+  }
+
+  if (resetToken) {
+    state.resetToken = resetToken;
+    await showLogin('reset');
+    return;
+  }
+
   try {
     const data = await apiRequest('/api/v1/auth/me');
     applySession(data);
+    await acceptPendingInviteIfAny();
     showApp();
-    navigate('buckets');
+    if (verifyMessage) showToast(verifyMessage);
+    if (verifyErr) showToast(verifyErr, 'error');
+    const initialView = ['buckets', 'migrations', 'org', 'billing', 'shares', 'keys', 'users', 'monitoring', 'guide'].includes(requestedView)
+      ? requestedView
+      : 'buckets';
+    navigate(initialView);
   } catch {
-    showLogin();
+    await showLogin('login');
+    if (verifyMessage) showAuthInfo(verifyMessage);
+    else if (verifyErr) showAuthError(verifyErr);
+    else if (state.pendingInviteToken) {
+      showAuthInfo('Entre ou crie sua conta para aceitar o convite da organização.');
+    }
   }
+}
+
+function populateOrgSwitcher() {
+  const sel = el('org-switcher');
+  if (!sel) return;
+  const orgs = state.orgs || [];
+  if (orgs.length === 0 && state.user) {
+    sel.innerHTML = `<option value="${escapeHtml(state.user.id)}">${escapeHtml(state.user.username)} (Pessoal)</option>`;
+    sel.value = state.user.id;
+    return;
+  }
+  sel.innerHTML = orgs.map((o) =>
+    `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)} (${o.is_personal ? 'Pessoal' : 'Equipe'})</option>`
+  ).join('');
+  if (state.activeOrgId) {
+    sel.value = state.activeOrgId;
+  }
+}
+
+async function refreshOrgs() {
+  try {
+    const res = await apiRequest('/api/v1/orgs');
+    state.orgs = res.orgs || [];
+    if (!state.orgs.some((o) => o.id === state.activeOrgId)) {
+      state.activeOrgId = state.orgs[0]?.id || state.user?.id || '';
+      setActiveOrgId(state.activeOrgId);
+      if (state.activeOrgId) localStorage.setItem('kloud-org-id', state.activeOrgId);
+    }
+    populateOrgSwitcher();
+  } catch {}
+}
+
+async function setActiveOrg(orgId) {
+  state.activeOrgId = orgId || state.user?.id || '';
+  setActiveOrgId(state.activeOrgId);
+  if (state.activeOrgId) {
+    localStorage.setItem('kloud-org-id', state.activeOrgId);
+  } else {
+    localStorage.removeItem('kloud-org-id');
+  }
+  populateOrgSwitcher();
+  state.currentBucket = null;
+  state.prefix = '';
+  state.selectedKeys.clear();
+  closeDrawer();
+  const nextView = state.view === 'explorer' ? 'buckets' : state.view;
+  navigate(nextView);
 }
 
 function applySession(data) {
@@ -192,6 +440,21 @@ function applySession(data) {
   state.consolePublicURL = data.console_public_url || window.location.origin;
   state.region = data.region || 'us-east-1';
   state.websiteDomain = data.website_domain || '';
+  state.paymentProvider = data.payment_provider || state.paymentProvider || 'simulated';
+  if (data.signup_enabled !== undefined) {
+    state.signupEnabled = !!data.signup_enabled;
+  }
+
+  state.orgs = data.orgs || [];
+  const stored = localStorage.getItem('kloud-org-id') || state.activeOrgId;
+  if (stored && state.orgs.some((o) => o.id === stored)) {
+    state.activeOrgId = stored;
+  } else {
+    state.activeOrgId = data.active_org_id || state.orgs[0]?.id || state.user.id;
+  }
+  setActiveOrgId(state.activeOrgId);
+  if (state.activeOrgId) localStorage.setItem('kloud-org-id', state.activeOrgId);
+  populateOrgSwitcher();
 
   el('sidebar-endpoint').textContent = state.s3PublicURL;
   el('user-name').textContent = state.user.username;
@@ -201,33 +464,40 @@ function applySession(data) {
   const isAdmin = state.user.role === 'admin';
   el('nav-users').classList.toggle('hidden', !isAdmin);
   el('nav-monitoring').classList.toggle('hidden', !isAdmin);
+
+  const showVerifyBanner = !state.user.email_verified && !state.verifyBannerDismissed;
+  el('email-verify-banner')?.classList.toggle('hidden', !showVerifyBanner);
 }
 
-async function showLogin() {
+async function showLogin(initialMode = 'login') {
   el('app-shell').classList.add('hidden');
   el('login-view').classList.remove('hidden');
-  el('login-error').classList.add('hidden');
   el('login-totp-wrap').classList.add('hidden');
   el('login-totp').value = '';
   el('login-submit').textContent = 'Acessar console';
 
+  const ssoBtn = el('login-sso-btn');
+  try {
+    const prov = await apiRequest('/api/v1/auth/providers');
+    state.signupEnabled = prov.signup_enabled !== false;
+    state.paymentProvider = prov.payment_provider || 'simulated';
+    if (prov.oidc_enabled) {
+      ssoBtn.dataset.enabled = '1';
+      ssoBtn.textContent = `Entrar com ${prov.oidc_provider_name || 'SSO'}`;
+    } else {
+      ssoBtn.dataset.enabled = '';
+    }
+  } catch {
+    ssoBtn.dataset.enabled = '';
+  }
+
+  const mode = (initialMode === 'register' && !state.signupEnabled) ? 'login' : initialMode;
+  setAuthMode(mode);
+
   const params = new URLSearchParams(window.location.search);
   const ssoErr = params.get('sso_error');
   if (ssoErr) {
-    el('login-error').textContent = `Falha no login SSO (${ssoErr}).`;
-    el('login-error').classList.remove('hidden');
-  }
-
-  try {
-    const prov = await apiRequest('/api/v1/auth/providers');
-    if (prov.oidc_enabled) {
-      el('login-sso-wrap').classList.remove('hidden');
-      el('login-sso-btn').textContent = `Entrar com ${prov.oidc_provider_name || 'SSO'}`;
-    } else {
-      el('login-sso-wrap').classList.add('hidden');
-    }
-  } catch {
-    el('login-sso-wrap').classList.add('hidden');
+    showAuthError(`Falha no login SSO (${ssoErr}).`);
   }
 }
 
@@ -244,6 +514,8 @@ async function onLoginSubmit(e) {
   const errBox = el('login-error');
   const btn = el('login-submit');
   errBox.classList.add('hidden');
+  el('login-info')?.classList.add('hidden');
+  el('resend-verify-link')?.classList.add('hidden');
   btn.disabled = true;
   btn.textContent = 'Entrando...';
 
@@ -263,14 +535,102 @@ async function onLoginSubmit(e) {
     el('login-totp').value = '';
     el('login-totp-wrap').classList.add('hidden');
     applySession(data);
+    await acceptPendingInviteIfAny();
     showApp();
     navigate('buckets');
   } catch (err) {
-    errBox.textContent = err.message || 'Falha ao autenticar';
-    errBox.classList.remove('hidden');
+    if (err.data?.code === 'email_not_verified') {
+      state.lastUnverifiedEmail = err.data.email || identifier;
+      el('resend-verify-link')?.classList.remove('hidden');
+    }
+    showAuthError(err.message || 'Falha ao autenticar');
     btn.textContent = el('login-totp-wrap').classList.contains('hidden') ? 'Acessar console' : 'Validar código 2FA';
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function onRegisterSubmit(e) {
+  e.preventDefault();
+  const btn = el('register-submit');
+  el('login-error')?.classList.add('hidden');
+  el('login-info')?.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Criando conta...';
+  try {
+    const data = await apiRequest('/api/v1/auth/register', {
+      method: 'POST',
+      body: {
+        username: el('register-username').value.trim(),
+        email: el('register-email').value.trim(),
+        password: el('register-password').value,
+      },
+    });
+    el('register-password').value = '';
+    if (data.verification_required) {
+      setAuthMode('login');
+      showAuthInfo('Conta criada! Enviamos um link de confirmação para o seu e-mail.');
+      return;
+    }
+    applySession(data);
+    await acceptPendingInviteIfAny();
+    showApp();
+    showToast('Conta criada com sucesso! Bem-vindo ao Kloud.');
+    navigate('buckets');
+  } catch (err) {
+    showAuthError(err.message || 'Falha ao criar conta');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Criar conta gratuita';
+  }
+}
+
+async function onForgotSubmit(e) {
+  e.preventDefault();
+  const btn = el('forgot-submit');
+  el('login-error')?.classList.add('hidden');
+  el('login-info')?.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Enviando...';
+  try {
+    const res = await apiRequest('/api/v1/auth/forgot-password', {
+      method: 'POST',
+      body: { email: el('forgot-email').value.trim() },
+    });
+    showAuthInfo(res.message || 'Se o e-mail existir, enviamos um link de redefinição.');
+  } catch (err) {
+    showAuthError(err.message || 'Falha ao solicitar recuperação');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Enviar link de redefinição';
+  }
+}
+
+async function onResetSubmit(e) {
+  e.preventDefault();
+  const btn = el('reset-submit');
+  el('login-error')?.classList.add('hidden');
+  el('login-info')?.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Salvando...';
+  try {
+    const res = await apiRequest('/api/v1/auth/reset-password', {
+      method: 'POST',
+      body: {
+        token: state.resetToken,
+        new_password: el('reset-password').value,
+      },
+    });
+    el('reset-password').value = '';
+    state.resetToken = '';
+    cleanQueryParams(['reset_token']);
+    setAuthMode('login');
+    showAuthInfo(res.message || 'Senha redefinida com sucesso. Faça login novamente.');
+  } catch (err) {
+    showAuthError(err.message || 'Falha ao redefinir senha');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Salvar nova senha';
   }
 }
 
@@ -278,11 +638,17 @@ async function onLogout() {
   try {
     await apiRequest('/api/v1/auth/logout', { method: 'POST' });
   } catch {}
+  stopMigrationsPolling();
+  setActiveOrgId('');
+  localStorage.removeItem('kloud-org-id');
   state.user = null;
+  state.orgs = [];
+  state.activeOrgId = '';
   state.currentBucket = null;
+  state.verifyBannerDismissed = false;
   closeDrawer();
   closeModal();
-  showLogin();
+  showLogin('login');
 }
 
 function open2FAModal() {
@@ -397,6 +763,9 @@ function open2FAModal() {
 }
 
 function navigate(view, opts = {}) {
+  if (view !== 'migrations') {
+    stopMigrationsPolling();
+  }
   state.view = view;
   document.querySelectorAll('.nav-item').forEach((btn) => {
     const active = btn.dataset.view === (view === 'explorer' ? 'buckets' : view);
@@ -415,6 +784,12 @@ function navigate(view, opts = {}) {
     if (opts.prefix !== undefined) state.prefix = opts.prefix;
     state.selectedKeys.clear();
     renderExplorerView();
+  } else if (view === 'migrations') {
+    setTopbar('Migrações');
+    renderMigrationsView(el('main-content'), { openModal, closeModal });
+  } else if (view === 'org') {
+    setTopbar('Equipe & Organização');
+    renderOrgView(el('main-content'), { state, refreshOrgs, setActiveOrg, openModal, closeModal });
   } else if (view === 'billing') {
     renderBillingView();
   } else if (view === 'shares') {
@@ -3521,7 +3896,7 @@ async function renderBillingOverviewTab(container) {
         <span class="badge badge-accent">${escapeHtml(plan.name || '—')} · ${escapeHtml(overagePolicyLabel(est.effective_policy || plan.overage_policy))}</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/usage.csv${monthParam}">Exportar uso CSV</a>
+        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/usage.csv${monthParam ? `${monthParam}&` : '?'}org_id=${encodeURIComponent(getActiveOrgId() || state.activeOrgId || '')}">Exportar uso CSV</a>
       </div>
     </div>
 
@@ -3691,7 +4066,7 @@ async function renderBillingInvoicesTab(container) {
     <section class="panel" style="margin-bottom:16px;">
       <div class="panel-toolbar">
         <strong class="billing-section-title">Minhas Faturas</strong>
-        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/invoices.csv">Exportar CSV</a>
+        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/invoices.csv?org_id=${encodeURIComponent(getActiveOrgId() || state.activeOrgId || '')}">Exportar CSV</a>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -3716,7 +4091,10 @@ async function renderBillingInvoicesTab(container) {
                 <td>${renderStatusPill(inv.status)}</td>
                 <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(inv.total_cents))}</td>
                 <td>${escapeHtml(formatDate(inv.due_at))}</td>
-                <td style="text-align:right;">
+                <td style="text-align:right;white-space:nowrap;">
+                  ${(inv.status === 'open' || inv.status === 'overdue') && Number(inv.total_cents) > 0
+                    ? `<button type="button" class="btn btn-primary btn-sm" data-pay-gateway="${escapeHtml(inv.id)}">Pagar (Pix / Cartão)</button>`
+                    : ''}
                   <a class="btn btn-secondary btn-sm" style="text-decoration:none;" target="_blank" rel="noopener" href="/api/v1/billing/invoices/${encodeURIComponent(inv.id)}/html">Ver HTML</a>
                 </td>
               </tr>`).join('')}
@@ -3753,6 +4131,20 @@ async function renderBillingInvoicesTab(container) {
       </div>
     </section>
   `;
+
+  container.querySelectorAll('[data-pay-gateway]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inv = invoices.find((x) => x.id === btn.dataset.payGateway);
+      if (!inv) return;
+      openInvoicePaymentModal({
+        invoice: inv,
+        provider: state.paymentProvider,
+        openModal,
+        closeModal,
+        onPaid: () => renderBillingView(),
+      });
+    });
+  });
 }
 
 async function renderBillingPlansTab(container, isAdmin) {
@@ -3795,14 +4187,36 @@ async function renderBillingPlansTab(container, isAdmin) {
             <li><span>Política de excedente</span><strong>${escapeHtml(overagePolicyLabel(p.overage_policy))}</strong></li>
             <li><span>Carência inadimplência</span><strong>${p.grace_period_days}d (${p.block_on_overdue ? 'bloqueia' : 'não bloqueia'})</strong></li>
           </ul>
-          ${isAdmin ? `<div class="plan-card-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-edit-plan="${escapeHtml(p.id)}">Editar</button>
-            <button type="button" class="btn btn-danger btn-sm" data-delete-plan="${escapeHtml(p.id)}">Excluir</button>
-          </div>` : ''}
+          <div class="plan-card-actions">
+            ${p.is_active && p.id !== currentPlanID ? `<button type="button" class="btn btn-primary btn-sm" data-select-plan="${escapeHtml(p.id)}">Selecionar plano</button>` : ''}
+            ${isAdmin ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-edit-plan="${escapeHtml(p.id)}">Editar</button>
+              <button type="button" class="btn btn-danger btn-sm" data-delete-plan="${escapeHtml(p.id)}">Excluir</button>
+            ` : ''}
+          </div>
         </article>
       `).join('')}
     </div>
   `;
+
+  container.querySelectorAll('[data-select-plan]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const p = plans.find((x) => x.id === btn.dataset.selectPlan);
+      if (!p) return;
+      btn.disabled = true;
+      try {
+        await apiRequest('/api/v1/billing/plan', {
+          method: 'POST',
+          body: { plan_id: p.id },
+        });
+        showToast(`Plano alterado para ${p.name}`);
+        renderBillingView();
+      } catch (err) {
+        showToast(err.message || 'Falha ao alterar plano', 'error');
+        btn.disabled = false;
+      }
+    });
+  });
 
   if (!isAdmin) return;
   el('btn-new-plan').addEventListener('click', () => openPlanModal(null));
@@ -3963,20 +4377,29 @@ async function renderBillingAdminTab(container) {
       <div class="table-wrap">
         <table class="data-table">
           <thead>
-            <tr><th>Usuário</th><th>Plano</th><th>Status</th><th>Política</th><th style="text-align:right;">Créditos</th><th style="text-align:right;">Ações</th></tr>
+            <tr><th>Organização / Conta</th><th>Plano</th><th>Status</th><th>Política</th><th style="text-align:right;">Créditos</th><th style="text-align:right;">Ações</th></tr>
           </thead>
           <tbody>
-            ${accounts.map((a) => `<tr>
-              <td><strong>${escapeHtml(a.username)}</strong><div class="mono-subtle">${escapeHtml(a.email)}</div></td>
+            ${accounts.map((a) => {
+              const acctKey = a.org_id || a.user_id;
+              return `<tr>
+              <td>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong>${escapeHtml(a.org_name || a.username)}</strong>
+                  <span class="badge badge-neutral">${a.is_personal === false ? 'Equipe' : 'Pessoal'}</span>
+                </div>
+                <div class="mono-subtle">${escapeHtml(a.username)} · ${escapeHtml(a.email)}</div>
+              </td>
               <td>${escapeHtml(a.plan?.name || '—')}</td>
               <td>${renderStatusPill(a.status)}</td>
               <td>${escapeHtml(overagePolicyLabel(a.custom_overage_policy || ''))}</td>
               <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(a.credit_balance_cents || 0))}</td>
               <td style="text-align:right;white-space:nowrap;">
-                <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${escapeHtml(a.user_id)}">Editar</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-credit-acct="${escapeHtml(a.user_id)}">Crédito</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${escapeHtml(acctKey)}">Editar</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-credit-acct="${escapeHtml(acctKey)}">Crédito</button>
               </td>
-            </tr>`).join('')}
+            </tr>`;
+            }).join('')}
           </tbody>
         </table>
       </div>
@@ -3990,14 +4413,14 @@ async function renderBillingAdminTab(container) {
       <div class="table-wrap">
         <table class="data-table">
           <thead>
-            <tr><th>Número</th><th>Usuário</th><th>Período</th><th>Status</th><th style="text-align:right;">Total</th><th style="text-align:right;">Ações</th></tr>
+            <tr><th>Número</th><th>Organização</th><th>Período</th><th>Status</th><th style="text-align:right;">Total</th><th style="text-align:right;">Ações</th></tr>
           </thead>
           <tbody>
             ${invoices.length === 0
               ? `<tr><td colspan="6" class="mono-subtle" style="text-align:center;padding:18px;">Nenhuma fatura gerada.</td></tr>`
               : invoices.map((inv) => `<tr>
                 <td><code>${escapeHtml(inv.invoice_number)}</code></td>
-                <td>${escapeHtml(inv.username)}</td>
+                <td>${inv.is_personal === false ? `<strong>${escapeHtml(inv.org_name || inv.username)}</strong><div class="mono-subtle">${escapeHtml(inv.username)}</div>` : escapeHtml(inv.org_name || inv.username)}</td>
                 <td>${escapeHtml(inv.period_start.slice(0, 7))}</td>
                 <td>${renderStatusPill(inv.status)}</td>
                 <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(inv.total_cents))}</td>
@@ -4072,9 +4495,11 @@ async function renderBillingAdminTab(container) {
   });
   container.querySelectorAll('[data-edit-acct]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const acct = accounts.find((a) => a.user_id === btn.dataset.editAcct);
+      const acct = accounts.find((a) => (a.org_id || a.user_id) === btn.dataset.editAcct);
       if (!acct) return;
-      openModal(`Editar Conta — ${acct.username}`, `
+      const acctKey = acct.org_id || acct.user_id;
+      const acctLabel = acct.org_name || acct.username;
+      openModal(`Editar Conta — ${acctLabel}`, `
         <form id="acct-form" class="form-stack">
           <label class="field"><span class="field-label">Plano</span>
             <select id="ac-plan" class="select">${plans.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === acct.plan_id ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(formatBRL(p.monthly_price_cents))})</option>`).join('')}</select>
@@ -4106,7 +4531,7 @@ async function renderBillingAdminTab(container) {
       el('acct-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         try {
-          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acct.user_id)}`, {
+          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acctKey)}`, {
             method: 'PATCH',
             body: {
               plan_id: el('ac-plan').value,
@@ -4126,9 +4551,11 @@ async function renderBillingAdminTab(container) {
   });
   container.querySelectorAll('[data-credit-acct]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const acct = accounts.find((a) => a.user_id === btn.dataset.creditAcct);
+      const acct = accounts.find((a) => (a.org_id || a.user_id) === btn.dataset.creditAcct);
       if (!acct) return;
-      openModal(`Ajustar Créditos — ${acct.username}`, `
+      const acctKey = acct.org_id || acct.user_id;
+      const acctLabel = acct.org_name || acct.username;
+      openModal(`Ajustar Créditos — ${acctLabel}`, `
         <form id="credit-form" class="form-stack">
           <div class="inline-alert inline-alert-info">Saldo atual: <strong>${escapeHtml(formatBRL(acct.credit_balance_cents || 0))}</strong></div>
           <label class="field"><span class="field-label">Valor em centavos (positivo = crédito, negativo = débito)</span><input id="cr-cents" type="number" class="input" required placeholder="2500" /></label>
@@ -4143,7 +4570,7 @@ async function renderBillingAdminTab(container) {
       el('credit-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         try {
-          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acct.user_id)}/credits`, {
+          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acctKey)}/credits`, {
             method: 'POST',
             body: { amount_cents: Number(el('cr-cents').value), reason: el('cr-reason').value.trim() },
           });

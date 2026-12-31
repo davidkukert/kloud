@@ -25,11 +25,33 @@ func nowUTC() time.Time { return time.Now().UTC() }
 
 func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	var ownerFilter *uuid.UUID
-	if user.Role != model.RoleAdmin {
-		ownerFilter = &user.ID
+	if rawOrg := strings.TrimSpace(r.Header.Get("X-Kloud-Org")); rawOrg != "" {
+		orgID, role, err := s.resolveActiveOrg(r)
+		if err != nil {
+			writeJSONError(w, http.StatusForbidden, "acesso negado a esta organização")
+			return
+		}
+		if !model.OrgRoleCanReadBuckets(role) {
+			writeJSON(w, http.StatusOK, map[string]any{"buckets": []model.Bucket{}})
+			return
+		}
+		buckets, err := s.svc.Buckets.ListBucketsByOrg(r.Context(), orgID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao listar buckets")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"buckets": buckets})
+		return
 	}
-	buckets, err := s.svc.Buckets.ListBuckets(r.Context(), ownerFilter)
+	var (
+		buckets []model.Bucket
+		err     error
+	)
+	if user.Role == model.RoleAdmin {
+		buckets, err = s.svc.Buckets.ListBuckets(r.Context(), nil)
+	} else {
+		buckets, err = s.svc.Buckets.ListBucketsForUser(r.Context(), user.ID)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao listar buckets")
 		return
@@ -39,6 +61,15 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	orgID, role, err := s.resolveActiveOrg(r)
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, "acesso negado a esta organização")
+		return
+	}
+	if !model.OrgRoleCanCreateBucket(role) {
+		writeJSONError(w, http.StatusForbidden, "seu papel nesta organização não permite criar buckets")
+		return
+	}
 	var req struct {
 		Name              string `json:"name"`
 		Region            string `json:"region"`
@@ -59,7 +90,7 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
-	b, err := s.svc.CreateBucketWithOptions(r.Context(), name, user.ID, strings.TrimSpace(req.Region), req.IsPublic, req.ObjectLockEnabled, comp, req.QuotaBytes)
+	b, err := s.svc.CreateBucketInOrg(r.Context(), name, user.ID, orgID, strings.TrimSpace(req.Region), req.IsPublic, req.ObjectLockEnabled, comp, req.QuotaBytes)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidBucketName):
@@ -98,7 +129,7 @@ func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar bucket")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado a este bucket")
 		return
 	}
@@ -180,12 +211,22 @@ func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
-	b, ok := s.loadManagedBucket(w, r)
-	if !ok {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		} else {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao buscar bucket")
+		}
+		return
+	}
+	if !s.svc.CanDeleteBucketCtx(r.Context(), user, b) {
+		writeJSONError(w, http.StatusForbidden, "seu papel nesta organização não permite excluir buckets")
 		return
 	}
 	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
-	var err error
 	if force {
 		err = s.svc.ForceDeleteBucket(r.Context(), b)
 	} else {
@@ -212,7 +253,7 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -258,7 +299,7 @@ func (s *Server) handleListVersions(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -309,7 +350,7 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão para enviar arquivos")
 		return
 	}
@@ -325,7 +366,7 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", header.Size) {
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", header.Size) {
 		return
 	}
 
@@ -357,7 +398,7 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.svc.Billing != nil {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, obj.Size, 1, 0)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, 0, obj.Size, 1, 0)
 	}
 	s.recordConsoleAudit(r, "PutObject", b.Name, key, http.StatusCreated)
 	writeJSON(w, http.StatusCreated, obj)
@@ -371,7 +412,7 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -406,11 +447,11 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
-	if !s.checkConsoleBilling(w, r, b.OwnerID, "read", 0) {
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "read", 0) {
 		return
 	}
 	key := r.URL.Query().Get("key")
@@ -467,7 +508,7 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusPartialContent)
 		n, _ := io.CopyN(w, rc, length)
 		if s.svc.Billing != nil {
-			s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+			s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, n, 0, 0, 1)
 		}
 		return
 	}
@@ -476,7 +517,7 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	n, _ := io.Copy(w, rc)
 	if s.svc.Billing != nil {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, n, 0, 0, 1)
 	}
 }
 
@@ -531,7 +572,7 @@ func (s *Server) handleObjectThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -582,7 +623,7 @@ func (s *Server) handleUpdateObjectMetadata(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -628,7 +669,7 @@ func (s *Server) handleUpdateObjectLegalHold(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -662,7 +703,7 @@ func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -734,7 +775,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -744,7 +785,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	versionID := r.URL.Query().Get("versionId")
-	bypass := r.URL.Query().Get("bypass") == "1" && (user.Role == model.RoleAdmin || b.OwnerID == user.ID)
+	bypass := r.URL.Query().Get("bypass") == "1" && s.svc.CanManageBucketCtx(r.Context(), user, b)
 	res, err := s.svc.DeleteObjectWithBypass(r.Context(), b, key, versionID, bypass)
 	if err != nil {
 		if errors.Is(err, service.ErrObjectLocked) {
@@ -770,7 +811,7 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket de origem não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, srcBucket) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, srcBucket) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão no bucket de origem")
 		return
 	}
@@ -790,7 +831,7 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "bucket de destino não encontrado")
 			return
 		}
-		if !service.CanWriteBucket(user, dstBucket) {
+		if !s.svc.CanWriteBucketCtx(r.Context(), user, dstBucket) {
 			writeJSONError(w, http.StatusForbidden, "sem permissão no bucket de destino")
 			return
 		}
@@ -822,7 +863,7 @@ func (s *Server) handleBatchDeleteObjects(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -854,11 +895,11 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
-	if !s.checkConsoleBilling(w, r, b.OwnerID, "read", 0) {
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "read", 0) {
 		return
 	}
 	var req struct {
@@ -896,7 +937,7 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		_ = rc.Close()
 	}
 	if s.svc.Billing != nil && filesCount > 0 {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, totalBytes, 0, 0, filesCount)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, totalBytes, 0, 0, filesCount)
 	}
 }
 
@@ -908,7 +949,7 @@ func (s *Server) handleGetObjectTags(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanReadBucket(user, b) {
+	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -935,7 +976,7 @@ func (s *Server) handlePutObjectTags(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -969,7 +1010,7 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -1026,11 +1067,11 @@ func (s *Server) handlePresignObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "método deve ser GET ou PUT")
 		return
 	}
-	if method == http.MethodGet && !service.CanReadBucket(user, b) {
+	if method == http.MethodGet && !s.svc.CanReadBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
-	if method == http.MethodPut && !service.CanWriteBucket(user, b) {
+	if method == http.MethodPut && !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão de escrita")
 		return
 	}
@@ -1090,7 +1131,7 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -1136,7 +1177,7 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -1149,7 +1190,7 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 	if incoming < 0 {
 		incoming = 0
 	}
-	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", incoming) {
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", incoming) {
 		return
 	}
 	part, err := s.svc.UploadPart(r.Context(), b, key, uploadID, partNum, r.Body)
@@ -1158,7 +1199,7 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.svc.Billing != nil {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, part.Size, 1, 0)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, 0, part.Size, 1, 0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"part_number": part.PartNumber,
@@ -1176,11 +1217,11 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
-	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", 0) {
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", 0) {
 		return
 	}
 	var req struct {
@@ -1208,7 +1249,7 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if s.svc.Billing != nil {
-		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, 0, 1, 0)
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, 0, 0, 1, 0)
 	}
 	s.recordConsoleAudit(r, "CompleteMultipartUpload", b.Name, ver.Key, http.StatusOK)
 	writeJSON(w, http.StatusOK, ver)
@@ -1223,7 +1264,7 @@ func (s *Server) handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !service.CanWriteBucket(user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}

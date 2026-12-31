@@ -100,7 +100,7 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 		return
 	}
 	if svc.Billing != nil {
-		if err := svc.Billing.CheckAccess(r.Context(), bucket.OwnerID, "read", 0); err != nil {
+		if err := svc.Billing.CheckAccess(r.Context(), bucket.BillingOrgID(), "read", 0); err != nil {
 			http.Error(w, "payment required or plan limit exceeded", http.StatusPaymentRequired)
 			return
 		}
@@ -157,6 +157,6 @@ func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w ht
 	w.WriteHeader(status)
 	n, _ := io.Copy(w, rc)
 	if svc.Billing != nil {
-		svc.Billing.RecordUsage(bucket.OwnerID, bucket.ID, bucket.Name, n, 0, 0, 1)
+		svc.Billing.RecordUsage(bucket.BillingOrgID(), bucket.ID, bucket.Name, n, 0, 0, 1)
 	}
 }

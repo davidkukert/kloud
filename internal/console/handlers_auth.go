@@ -25,9 +25,21 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, rawToken string, expire
 }
 
 func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {
+	mailDriver := "log"
+	if s.svc.Mailer != nil {
+		mailDriver = s.svc.Mailer.Driver()
+	}
+	payProvider := s.svc.Cfg.PaymentProvider
+	if s.payments != nil {
+		payProvider = s.payments.ActiveProvider()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"oidc_enabled":       s.svc.Cfg.OIDCEnabled(),
-		"oidc_provider_name": s.svc.Cfg.OIDCProviderName,
+		"oidc_enabled":               s.svc.Cfg.OIDCEnabled(),
+		"oidc_provider_name":         s.svc.Cfg.OIDCProviderName,
+		"signup_enabled":             s.svc.Cfg.SignupEnabled,
+		"require_email_verification": s.svc.Cfg.RequireEmailVerification,
+		"payment_provider":           payProvider,
+		"mail_driver":                mailDriver,
 	})
 }
 
@@ -66,6 +78,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.svc.Cfg.RequireEmailVerification && !user.EmailVerified {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "confirme seu endereço de e-mail antes de acessar o console",
+			"code":  "email_not_verified",
+			"email": user.Email,
+		})
+		return
+	}
+
 	if user.TOTPEnabled {
 		code := strings.TrimSpace(req.TOTPCode)
 		if code == "" {
@@ -84,6 +105,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loginLimiter.Reset(limitKey)
+	s.ensurePersonalOrg(r.Context(), user)
 
 	rawToken, expiresAt, err := s.svc.CreateSession(r.Context(), user.ID, sessionDuration)
 	if err != nil {
@@ -93,11 +115,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	s.setSessionCookie(w, rawToken, expiresAt)
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user":          user,
-		"s3_public_url": s.svc.Cfg.S3PublicURL,
-		"region":        s.svc.Cfg.Region,
-	})
+	payProvider := s.svc.Cfg.PaymentProvider
+	if s.payments != nil {
+		payProvider = s.payments.ActiveProvider()
+	}
+	resp := map[string]any{
+		"user":               user,
+		"s3_public_url":      s.svc.Cfg.S3PublicURL,
+		"console_public_url": s.svc.Cfg.ConsolePublicURL,
+		"region":             s.svc.Cfg.Region,
+		"website_domain":     s.svc.Cfg.WebsiteDomain,
+		"signup_enabled":     s.svc.Cfg.SignupEnabled,
+		"payment_provider":   payProvider,
+		"active_org_id":      user.ID.String(),
+	}
+	if s.svc.Orgs != nil {
+		if orgs, oerr := s.svc.Orgs.ListOrgsForUser(r.Context(), user.ID); oerr == nil {
+			resp["orgs"] = orgs
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
@@ -210,18 +247,46 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	writeJSON(w, http.StatusOK, map[string]any{
+	s.ensurePersonalOrg(r.Context(), user)
+	payProvider := s.svc.Cfg.PaymentProvider
+	if s.payments != nil {
+		payProvider = s.payments.ActiveProvider()
+	}
+	resp := map[string]any{
 		"user":               user,
 		"s3_public_url":      s.svc.Cfg.S3PublicURL,
 		"console_public_url": s.svc.Cfg.ConsolePublicURL,
 		"region":             s.svc.Cfg.Region,
 		"s3_domain":          s.svc.Cfg.S3Domain,
 		"website_domain":     s.svc.Cfg.WebsiteDomain,
-	})
+		"signup_enabled":     s.svc.Cfg.SignupEnabled,
+		"payment_provider":   payProvider,
+		"active_org_id":      user.ID.String(),
+	}
+	if s.svc.Orgs != nil {
+		if orgs, err := s.svc.Orgs.ListOrgsForUser(r.Context(), user.ID); err == nil {
+			resp["orgs"] = orgs
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	if rawOrg := strings.TrimSpace(r.Header.Get("X-Kloud-Org")); rawOrg != "" {
+		orgID, _, err := s.resolveActiveOrg(r)
+		if err != nil {
+			writeJSONError(w, http.StatusForbidden, "acesso negado à organização")
+			return
+		}
+		stats, err := s.svc.Buckets.GetStatsForOrg(r.Context(), orgID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao carregar estatísticas")
+			return
+		}
+		writeJSON(w, http.StatusOK, stats)
+		return
+	}
 	stats, err := s.svc.Buckets.GetStats(r.Context(), user)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar estatísticas")
