@@ -231,3 +231,76 @@ type listMultipartUploadsResultXML struct {
 	IsTruncated bool             `xml:"IsTruncated"`
 	Uploads     []uploadEntryXML `xml:"Upload"`
 }
+
+type tagXML struct {
+	Key   string `xml:"Key"`
+	Value string `xml:"Value"`
+}
+
+type taggingXML struct {
+	XMLName xml.Name `xml:"Tagging"`
+	XMLNS   string   `xml:"xmlns,attr,omitempty"`
+	TagSet  []tagXML `xml:"TagSet>Tag"`
+}
+
+type sseByDefaultXML struct {
+	SSEAlgorithm string `xml:"SSEAlgorithm"`
+}
+
+type sseRuleXML struct {
+	ApplyServerSideEncryptionByDefault sseByDefaultXML `xml:"ApplyServerSideEncryptionByDefault"`
+}
+
+type serverSideEncryptionConfigurationXML struct {
+	XMLName xml.Name     `xml:"ServerSideEncryptionConfiguration"`
+	XMLNS   string       `xml:"xmlns,attr,omitempty"`
+	Rules   []sseRuleXML `xml:"Rule"`
+}
+
+type corsRuleXML struct {
+	ID             string   `xml:"ID,omitempty"`
+	AllowedOrigins []string `xml:"AllowedOrigin"`
+	AllowedMethods []string `xml:"AllowedMethod"`
+	AllowedHeaders []string `xml:"AllowedHeader,omitempty"`
+	ExposeHeaders  []string `xml:"ExposeHeader,omitempty"`
+	MaxAgeSeconds  int      `xml:"MaxAgeSeconds,omitempty"`
+}
+
+type corsConfigurationXML struct {
+	XMLName xml.Name      `xml:"CORSConfiguration"`
+	XMLNS   string        `xml:"xmlns,attr,omitempty"`
+	Rules   []corsRuleXML `xml:"CORSRule"`
+}
+
+type lifecycleFilterXML struct {
+	Prefix string `xml:"Prefix,omitempty"`
+}
+
+type lifecycleExpirationXML struct {
+	Days                      int  `xml:"Days,omitempty"`
+	ExpiredObjectDeleteMarker bool `xml:"ExpiredObjectDeleteMarker,omitempty"`
+}
+
+type noncurrentVersionExpirationXML struct {
+	NoncurrentDays int `xml:"NoncurrentDays,omitempty"`
+}
+
+type abortIncompleteMultipartXML struct {
+	DaysAfterInitiation int `xml:"DaysAfterInitiation,omitempty"`
+}
+
+type lifecycleRuleXML struct {
+	ID                             string                          `xml:"ID,omitempty"`
+	Prefix                         string                          `xml:"Prefix,omitempty"`
+	Filter                         *lifecycleFilterXML             `xml:"Filter,omitempty"`
+	Status                         string                          `xml:"Status"`
+	Expiration                     *lifecycleExpirationXML         `xml:"Expiration,omitempty"`
+	NoncurrentVersionExpiration    *noncurrentVersionExpirationXML `xml:"NoncurrentVersionExpiration,omitempty"`
+	AbortIncompleteMultipartUpload *abortIncompleteMultipartXML    `xml:"AbortIncompleteMultipartUpload,omitempty"`
+}
+
+type lifecycleConfigurationXML struct {
+	XMLName xml.Name           `xml:"LifecycleConfiguration"`
+	XMLNS   string             `xml:"xmlns,attr,omitempty"`
+	Rules   []lifecycleRuleXML `xml:"Rule"`
+}

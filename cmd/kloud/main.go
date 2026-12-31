@@ -14,6 +14,9 @@ import (
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/metrics"
+	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
@@ -57,20 +60,30 @@ func main() {
 		os.Exit(1)
 	}
 
+	bucketRepo := repo.NewBucketRepo(pool)
 	svc := service.NewStorageService(
 		cfg,
 		cipher,
 		store,
 		repo.NewUserRepo(pool),
-		repo.NewBucketRepo(pool),
+		bucketRepo,
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
+	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
+		st, _ := bucketRepo.GetStats(mctx, nil)
+		dk, _ := store.DiskUsage()
+		return st, dk, nil
+	})
 
 	if err := svc.Bootstrap(ctx); err != nil {
 		slog.Error("falha no bootstrap inicial", "err", err)
 		os.Exit(1)
 	}
+
+	lcWorker := lifecycle.NewWorker(svc)
+	lcWorker.Start(ctx)
 
 	s3Server := &http.Server{
 		Addr:              cfg.S3Addr,
@@ -80,7 +93,7 @@ func main() {
 	}
 	consoleServer := &http.Server{
 		Addr:              cfg.ConsoleAddr,
-		Handler:           console.NewServer(svc, pool),
+		Handler:           console.NewServer(svc, pool, lcWorker),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -93,7 +106,7 @@ func main() {
 		}
 	}()
 	go func() {
-		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr)
+		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr, "metrics", cfg.MetricsEnabled)
 		if err := consoleServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

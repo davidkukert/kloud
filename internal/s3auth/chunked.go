@@ -2,6 +2,9 @@ package s3auth
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +12,18 @@ import (
 	"strconv"
 	"strings"
 )
+
+// ErrChunkSignatureMismatch is returned when a signed aws-chunked payload chunk fails SigV4 verification.
+var ErrChunkSignatureMismatch = errors.New("chunk signature does not match")
+
+// ChunkVerifyConfig holds SigV4 state required to validate STREAMING-AWS4-HMAC-SHA256-PAYLOAD chunks.
+type ChunkVerifyConfig struct {
+	VerifySignatures bool
+	SigningKey       []byte
+	AmzDate          string
+	Scope            string
+	SeedSignature    string
+}
 
 // IsAWSChunked reports whether the request body uses AWS SigV4/unsigned streaming chunk encoding.
 func IsAWSChunked(r *http.Request) bool {
@@ -26,6 +41,12 @@ func IsAWSChunked(r *http.Request) bool {
 	return false
 }
 
+// RequiresChunkSignatureVerification reports whether the request uses signed AWS streaming chunks.
+func RequiresChunkSignatureVerification(r *http.Request) bool {
+	sha := r.Header.Get("X-Amz-Content-Sha256")
+	return sha == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" || sha == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+}
+
 // AWSChunkedReader decodes aws-chunked streams including:
 //   - STREAMING-UNSIGNED-PAYLOAD-TRAILER
 //   - STREAMING-AWS4-HMAC-SHA256-PAYLOAD
@@ -35,14 +56,34 @@ type AWSChunkedReader struct {
 	remaining int64
 	done      bool
 	trailers  http.Header
+
+	verifyCfg       ChunkVerifyConfig
+	prevSignature   string
+	currentChunkSig string
+	chunkHash       interface {
+		io.Writer
+		Sum([]byte) []byte
+		Reset()
+	}
 }
 
-// NewAWSChunkedReader wraps r to yield only the decoded object payload bytes.
+// NewAWSChunkedReader wraps r to yield only the decoded object payload bytes without chunk signature validation.
 func NewAWSChunkedReader(r io.Reader) *AWSChunkedReader {
-	return &AWSChunkedReader{
-		br:       bufio.NewReaderSize(r, 64*1024),
-		trailers: make(http.Header),
+	return NewAWSChunkedReaderWithVerify(r, ChunkVerifyConfig{})
+}
+
+// NewAWSChunkedReaderWithVerify wraps r and validates per-chunk SigV4 signatures when cfg.VerifySignatures is true.
+func NewAWSChunkedReaderWithVerify(r io.Reader, cfg ChunkVerifyConfig) *AWSChunkedReader {
+	cr := &AWSChunkedReader{
+		br:            bufio.NewReaderSize(r, 64*1024),
+		trailers:      make(http.Header),
+		verifyCfg:     cfg,
+		prevSignature: strings.ToLower(cfg.SeedSignature),
 	}
+	if cfg.VerifySignatures {
+		cr.chunkHash = sha256.New()
+	}
+	return cr
 }
 
 // Trailers returns any trailer headers parsed after the terminating 0-byte chunk.
@@ -58,6 +99,9 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 		line, err := c.readLine()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if c.verifyCfg.VerifySignatures {
+					return 0, ErrChunkSignatureMismatch
+				}
 				c.done = true
 				return 0, io.EOF
 			}
@@ -67,14 +111,34 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 			continue
 		}
 		sizeHex := line
+		chunkSig := ""
 		if semi := strings.IndexByte(line, ';'); semi >= 0 {
 			sizeHex = line[:semi]
+			ext := line[semi+1:]
+			for _, part := range strings.Split(ext, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+				if ok && strings.EqualFold(k, "chunk-signature") {
+					chunkSig = strings.ToLower(strings.TrimSpace(v))
+				}
+			}
 		}
 		chunkSize, err := strconv.ParseInt(strings.TrimSpace(sizeHex), 16, 64)
 		if err != nil || chunkSize < 0 {
 			return 0, fmt.Errorf("invalid aws-chunk size %q", line)
 		}
+		if c.verifyCfg.VerifySignatures {
+			if chunkSig == "" {
+				return 0, ErrChunkSignatureMismatch
+			}
+			c.currentChunkSig = chunkSig
+			c.chunkHash.Reset()
+		}
 		if chunkSize == 0 {
+			if c.verifyCfg.VerifySignatures {
+				if err := c.verifyChunkSignature(EmptyPayloadHash); err != nil {
+					return 0, err
+				}
+			}
 			if err := c.consumeTrailers(); err != nil {
 				return 0, err
 			}
@@ -89,8 +153,17 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 		toRead = int(c.remaining)
 	}
 	n, err := c.br.Read(p[:toRead])
+	if n > 0 && c.verifyCfg.VerifySignatures {
+		_, _ = c.chunkHash.Write(p[:n])
+	}
 	c.remaining -= int64(n)
 	if c.remaining == 0 && err == nil {
+		if c.verifyCfg.VerifySignatures {
+			chunkSum := hex.EncodeToString(c.chunkHash.Sum(nil))
+			if sigErr := c.verifyChunkSignature(chunkSum); sigErr != nil {
+				return 0, sigErr
+			}
+		}
 		if errCRLF := c.consumeCRLF(); errCRLF != nil {
 			return n, errCRLF
 		}
@@ -99,6 +172,25 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 		return n, io.ErrUnexpectedEOF
 	}
 	return n, err
+}
+
+func (c *AWSChunkedReader) verifyChunkSignature(chunkSHA256Hex string) error {
+	sts := strings.Join([]string{
+		"AWS4-HMAC-SHA256-PAYLOAD",
+		c.verifyCfg.AmzDate,
+		c.verifyCfg.Scope,
+		c.prevSignature,
+		EmptyPayloadHash,
+		chunkSHA256Hex,
+	}, "\n")
+	mac := hmac.New(sha256.New, c.verifyCfg.SigningKey)
+	mac.Write([]byte(sts))
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expected), []byte(c.currentChunkSig)) {
+		return ErrChunkSignatureMismatch
+	}
+	c.prevSignature = expected
+	return nil
 }
 
 func (c *AWSChunkedReader) consumeTrailers() error {

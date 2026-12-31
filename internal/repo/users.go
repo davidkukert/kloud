@@ -53,10 +53,10 @@ func (r *UserRepo) CreateUser(ctx context.Context, u *model.User) error {
 		u.ID = uuid.New()
 	}
 	err := r.pool.QueryRow(ctx, `
-		INSERT INTO users (id, username, email, password_hash, role, is_active)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO users (id, username, email, password_hash, role, is_active, quota_bytes)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING created_at, updated_at
-	`, u.ID, u.Username, u.Email, u.PasswordHash, u.Role, u.IsActive).Scan(&u.CreatedAt, &u.UpdatedAt)
+	`, u.ID, u.Username, u.Email, u.PasswordHash, u.Role, u.IsActive, u.QuotaBytes).Scan(&u.CreatedAt, &u.UpdatedAt)
 	if isUniqueViolation(err) {
 		return ErrAlreadyExists
 	}
@@ -66,9 +66,17 @@ func (r *UserRepo) CreateUser(ctx context.Context, u *model.User) error {
 func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, username, email, password_hash, role, is_active, created_at, updated_at
-		FROM users WHERE id = $1
-	`, id).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		       COALESCE(agg.used_bytes, 0), u.created_at, u.updated_at
+		FROM users u
+		LEFT JOIN (
+			SELECT b.owner_id, COALESCE(SUM(o.size), 0) AS used_bytes
+			FROM buckets b
+			LEFT JOIN objects o ON o.bucket_id = b.id AND o.is_delete_marker = false
+			GROUP BY b.owner_id
+		) agg ON agg.owner_id = u.id
+		WHERE u.id = $1
+	`, id).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -78,10 +86,10 @@ func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, 
 func (r *UserRepo) GetUserByUsernameOrEmail(ctx context.Context, identifier string) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, username, email, password_hash, role, is_active, created_at, updated_at
+		SELECT id, username, email, password_hash, role, is_active, quota_bytes, created_at, updated_at
 		FROM users
 		WHERE lower(username) = lower($1) OR lower(email) = lower($1)
-	`, identifier).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	`, identifier).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -90,8 +98,16 @@ func (r *UserRepo) GetUserByUsernameOrEmail(ctx context.Context, identifier stri
 
 func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, username, email, password_hash, role, is_active, created_at, updated_at
-		FROM users ORDER BY created_at ASC
+		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		       COALESCE(agg.used_bytes, 0), u.created_at, u.updated_at
+		FROM users u
+		LEFT JOIN (
+			SELECT b.owner_id, COALESCE(SUM(o.size), 0) AS used_bytes
+			FROM buckets b
+			LEFT JOIN objects o ON o.bucket_id = b.id AND o.is_delete_marker = false
+			GROUP BY b.owner_id
+		) agg ON agg.owner_id = u.id
+		ORDER BY u.created_at ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -101,7 +117,7 @@ func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 	var users []model.User
 	for rows.Next() {
 		var u model.User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		users = append(users, u)
@@ -109,7 +125,7 @@ func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 	return users, rows.Err()
 }
 
-func (r *UserRepo) UpdateUser(ctx context.Context, id uuid.UUID, role *string, isActive *bool, passwordHash *string) (*model.User, error) {
+func (r *UserRepo) UpdateUser(ctx context.Context, id uuid.UUID, role *string, isActive *bool, passwordHash *string, quotaBytes *int64) (*model.User, error) {
 	u, err := r.GetUserByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -123,12 +139,15 @@ func (r *UserRepo) UpdateUser(ctx context.Context, id uuid.UUID, role *string, i
 	if passwordHash != nil {
 		u.PasswordHash = *passwordHash
 	}
+	if quotaBytes != nil {
+		u.QuotaBytes = *quotaBytes
+	}
 	err = r.pool.QueryRow(ctx, `
 		UPDATE users
-		SET role = $2, is_active = $3, password_hash = $4, updated_at = NOW()
+		SET role = $2, is_active = $3, password_hash = $4, quota_bytes = $5, updated_at = NOW()
 		WHERE id = $1
 		RETURNING updated_at
-	`, u.ID, u.Role, u.IsActive, u.PasswordHash).Scan(&u.UpdatedAt)
+	`, u.ID, u.Role, u.IsActive, u.PasswordHash, u.QuotaBytes).Scan(&u.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -170,13 +189,13 @@ func (r *UserRepo) GetAccessKeyByKeyID(ctx context.Context, accessKeyID string) 
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
 		SELECT ak.id, ak.user_id, ak.access_key_id, ak.secret_key_enc, ak.name, ak.is_active, ak.last_used_at, ak.created_at,
-		       u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.created_at, u.updated_at
+		       u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.quota_bytes, u.created_at, u.updated_at
 		FROM access_keys ak
 		JOIN users u ON u.id = ak.user_id
 		WHERE ak.access_key_id = $1
 	`, accessKeyID).Scan(
 		&k.ID, &k.UserID, &k.AccessKeyID, &k.SecretKeyEnc, &k.Name, &k.IsActive, &k.LastUsedAt, &k.CreatedAt,
-		&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, ErrNotFound
@@ -279,11 +298,11 @@ func (r *UserRepo) CreateSession(ctx context.Context, tokenHash string, userID u
 func (r *UserRepo) GetSessionUser(ctx context.Context, tokenHash string) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.created_at, u.updated_at
+		SELECT u.id, u.username, u.email, u.password_hash, u.role, u.is_active, u.quota_bytes, u.created_at, u.updated_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.expires_at > NOW() AND u.is_active = true
-	`, tokenHash).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	`, tokenHash).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -298,7 +317,10 @@ func (r *UserRepo) DeleteSession(ctx context.Context, tokenHash string) error {
 	return err
 }
 
-func (r *UserRepo) DeleteExpiredSessions(ctx context.Context) error {
-	_, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= NOW()`)
-	return err
+func (r *UserRepo) DeleteExpiredSessions(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= NOW()`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

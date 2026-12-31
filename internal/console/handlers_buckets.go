@@ -1,6 +1,7 @@
 package console
 
 import (
+	"archive/zip"
 	"bytes"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"github.com/google/uuid"
 )
 
+func nowUTC() time.Time { return time.Now().UTC() }
+
 func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var ownerFilter *uuid.UUID
@@ -36,10 +39,12 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var req struct {
-		Name             string `json:"name"`
-		Region           string `json:"region"`
-		IsPublic         bool   `json:"is_public"`
-		VersioningStatus string `json:"versioning_status"`
+		Name              string `json:"name"`
+		Region            string `json:"region"`
+		IsPublic          bool   `json:"is_public"`
+		VersioningStatus  string `json:"versioning_status"`
+		DefaultEncryption string `json:"default_encryption"`
+		QuotaBytes        int64  `json:"quota_bytes"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -63,7 +68,18 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 			b.VersioningStatus = model.VersioningEnabled
 		}
 	}
+	if req.DefaultEncryption == model.SSEAES256 {
+		if err := s.svc.Buckets.UpdateBucketEncryption(r.Context(), b.ID, model.SSEAES256); err == nil {
+			b.DefaultEncryption = model.SSEAES256
+		}
+	}
+	if req.QuotaBytes > 0 {
+		if err := s.svc.Buckets.UpdateBucketQuota(r.Context(), b.ID, req.QuotaBytes); err == nil {
+			b.QuotaBytes = req.QuotaBytes
+		}
+	}
 	b.OwnerUsername = user.Username
+	s.recordConsoleAudit(r, "CreateBucket", b.Name, "", http.StatusCreated)
 	writeJSON(w, http.StatusCreated, b)
 }
 
@@ -87,24 +103,15 @@ func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	name := r.PathValue("name")
-	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
-	if err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar bucket")
-		return
-	}
-	if !service.CanManageBucket(user, b) {
-		writeJSONError(w, http.StatusForbidden, "sem permissão para alterar este bucket")
+	b, ok := s.loadManagedBucket(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
-		IsPublic         *bool   `json:"is_public"`
-		VersioningStatus *string `json:"versioning_status"`
+		IsPublic          *bool   `json:"is_public"`
+		VersioningStatus  *string `json:"versioning_status"`
+		QuotaBytes        *int64  `json:"quota_bytes"`
+		DefaultEncryption *string `json:"default_encryption"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -127,31 +134,43 @@ func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	updated, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if req.QuotaBytes != nil {
+		if *req.QuotaBytes < 0 {
+			writeJSONError(w, http.StatusBadRequest, "cota não pode ser negativa")
+			return
+		}
+		if err := s.svc.Buckets.UpdateBucketQuota(r.Context(), b.ID, *req.QuotaBytes); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar cota")
+			return
+		}
+	}
+	if req.DefaultEncryption != nil {
+		enc := *req.DefaultEncryption
+		if enc != "" && enc != model.SSEAES256 {
+			writeJSONError(w, http.StatusBadRequest, "criptografia inválida (use '' ou 'AES256')")
+			return
+		}
+		if err := s.svc.Buckets.UpdateBucketEncryption(r.Context(), b.ID, enc); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar criptografia")
+			return
+		}
+	}
+	updated, err := s.svc.Buckets.GetBucketByName(r.Context(), b.Name)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao recarregar bucket")
 		return
 	}
+	s.recordConsoleAudit(r, "UpdateBucket", b.Name, "", http.StatusOK)
 	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	name := r.PathValue("name")
-	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
-	if err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar bucket")
-		return
-	}
-	if !service.CanManageBucket(user, b) {
-		writeJSONError(w, http.StatusForbidden, "sem permissão para excluir este bucket")
+	b, ok := s.loadManagedBucket(w, r)
+	if !ok {
 		return
 	}
 	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+	var err error
 	if force {
 		err = s.svc.ForceDeleteBucket(r.Context(), b)
 	} else {
@@ -165,6 +184,7 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir bucket")
 		return
 	}
+	s.recordConsoleAudit(r, "DeleteBucket", b.Name, "", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -186,6 +206,15 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 1000 {
 			maxKeys = v
 		}
+	}
+	if search := strings.TrimSpace(q.Get("search")); search != "" {
+		out, err := s.svc.Objects.SearchObjects(r.Context(), b.ID, q.Get("prefix"), search, maxKeys)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
 	}
 	delimiter := "/"
 	if q.Has("delimiter") {
@@ -283,9 +312,14 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 
 	obj, _, err := s.svc.PutObject(r.Context(), b, key, file, contentType, map[string]string{})
 	if err != nil {
+		if errors.Is(err, service.ErrQuotaExceeded) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gravar objeto: "+err.Error())
 		return
 	}
+	s.recordConsoleAudit(r, "PutObject", b.Name, key, http.StatusCreated)
 	writeJSON(w, http.StatusCreated, obj)
 }
 
@@ -352,12 +386,12 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
 		return
 	}
-	f, err := s.svc.Store.Open(obj.StorageKey)
+	rc, err := s.svc.OpenObject(obj)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao abrir arquivo")
 		return
 	}
-	defer f.Close()
+	defer rc.Close()
 
 	filename := filepath.Base(obj.Key)
 	disposition := "attachment"
@@ -369,8 +403,11 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.Header().Set("x-amz-version-id", obj.VersionID)
+	if obj.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	_, _ = io.Copy(w, rc)
 }
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
@@ -396,11 +433,201 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir objeto")
 		return
 	}
+	s.recordConsoleAudit(r, "DeleteObject", b.Name, key, http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":               res.Found,
 		"delete_marker_created": res.DeleteMarkerCreated,
 		"version_id":            res.VersionID,
 	})
+}
+
+func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	srcName := r.PathValue("name")
+	srcBucket, err := s.svc.Buckets.GetBucketByName(r.Context(), srcName)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket de origem não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, srcBucket) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão no bucket de origem")
+		return
+	}
+	var req struct {
+		SourceKey  string `json:"source_key"`
+		DestBucket string `json:"dest_bucket"`
+		DestKey    string `json:"dest_key"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.SourceKey == "" || strings.TrimPrefix(req.DestKey, "/") == "" {
+		writeJSONError(w, http.StatusBadRequest, "source_key e dest_key são obrigatórios")
+		return
+	}
+	dstBucket := srcBucket
+	if req.DestBucket != "" && req.DestBucket != srcBucket.Name {
+		dstBucket, err = s.svc.Buckets.GetBucketByName(r.Context(), req.DestBucket)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "bucket de destino não encontrado")
+			return
+		}
+		if !service.CanWriteBucket(user, dstBucket) {
+			writeJSONError(w, http.StatusForbidden, "sem permissão no bucket de destino")
+			return
+		}
+	}
+	dstKey := strings.TrimPrefix(strings.TrimSpace(req.DestKey), "/")
+	moved, err := s.svc.MoveObject(r.Context(), srcBucket, req.SourceKey, dstBucket, dstKey)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, "origem e destino são iguais")
+		case errors.Is(err, service.ErrQuotaExceeded):
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida no destino")
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "objeto de origem não encontrado")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "falha ao mover objeto: "+err.Error())
+		}
+		return
+	}
+	s.recordConsoleAudit(r, "MoveObject", dstBucket.Name, dstKey, http.StatusOK)
+	writeJSON(w, http.StatusOK, moved)
+}
+
+func (s *Server) handleBatchDeleteObjects(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if err := decodeJSON(r, &req); err != nil || len(req.Keys) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "informe ao menos uma chave")
+		return
+	}
+	deleted := 0
+	for _, k := range req.Keys {
+		if k == "" {
+			continue
+		}
+		if _, err := s.svc.DeleteObject(r.Context(), b, k, ""); err == nil {
+			deleted++
+		}
+	}
+	s.recordConsoleAudit(r, "BatchDeleteObjects", b.Name, "", http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+}
+
+func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanReadBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if err := decodeJSON(r, &req); err != nil || len(req.Keys) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "informe ao menos uma chave")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-arquivos.zip"`, b.Name))
+	w.WriteHeader(http.StatusOK)
+
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+
+	for _, key := range req.Keys {
+		obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
+		if err != nil || obj.IsDeleteMarker {
+			continue
+		}
+		rc, err := s.svc.OpenObject(obj)
+		if err != nil {
+			continue
+		}
+		entry, err := zw.Create(strings.TrimPrefix(obj.Key, "/"))
+		if err == nil {
+			_, _ = io.Copy(entry, rc)
+		}
+		_ = rc.Close()
+	}
+}
+
+func (s *Server) handleGetObjectTags(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanReadBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	key := r.URL.Query().Get("key")
+	versionID := r.URL.Query().Get("versionId")
+	var obj *model.ObjectVersion
+	if versionID != "" {
+		obj, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, key, versionID)
+	} else {
+		obj, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
+	}
+	if err != nil || obj.IsDeleteMarker {
+		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": obj.Tags})
+}
+
+func (s *Server) handlePutObjectTags(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		Key       string            `json:"key"`
+		VersionID string            `json:"version_id"`
+		Tags      map[string]string `json:"tags"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Key == "" {
+		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
+		return
+	}
+	if err := service.ValidateTags(req.Tags); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := s.svc.Objects.UpdateObjectTags(r.Context(), b.ID, req.Key, req.VersionID, req.Tags)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+		return
+	}
+	s.recordConsoleAudit(r, "PutObjectTagging", b.Name, req.Key, http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"tags": updated.Tags})
 }
 
 func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
@@ -430,6 +657,10 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	restored, err := s.svc.CopyObject(r.Context(), src, b, req.Key, src.ContentType, src.UserMetadata)
 	if err != nil {
+		if errors.Is(err, service.ErrQuotaExceeded) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao restaurar versão")
 		return
 	}
@@ -625,9 +856,14 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 	}
 	ver, err := s.svc.CompleteMultipart(r.Context(), b, strings.TrimPrefix(req.Key, "/"), uploadID, refs)
 	if err != nil {
+		if errors.Is(err, service.ErrQuotaExceeded) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "falha ao finalizar upload: "+err.Error())
 		return
 	}
+	s.recordConsoleAudit(r, "CompleteMultipartUpload", b.Name, ver.Key, http.StatusOK)
 	writeJSON(w, http.StatusOK, ver)
 }
 

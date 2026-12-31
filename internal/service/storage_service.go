@@ -2,17 +2,22 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/metrics"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/policy"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/storage"
 	"github.com/google/uuid"
@@ -23,6 +28,8 @@ var (
 	ErrForbidden         = errors.New("forbidden")
 	ErrInvalidBucketName = errors.New("invalid bucket name")
 	ErrInvalidInput      = errors.New("invalid input")
+	ErrInvalidTags       = errors.New("invalid tags")
+	ErrQuotaExceeded     = errors.New("quota exceeded")
 	ErrPartNotFound      = errors.New("invalid part")
 	ErrInvalidPartOrder  = errors.New("invalid part order")
 	ErrInvalidPartETag   = errors.New("invalid part etag")
@@ -32,7 +39,7 @@ var (
 	ipv4Re       = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
 )
 
-// StorageService coordinates repositories, disk storage, encryption, and authorization rules.
+// StorageService coordinates repositories, disk storage, encryption, policies, quotas, metrics, and audit logs.
 type StorageService struct {
 	Cfg       *config.Config
 	Cipher    *crypto.Cipher
@@ -41,6 +48,8 @@ type StorageService struct {
 	Buckets   *repo.BucketRepo
 	Objects   *repo.ObjectRepo
 	Multipart *repo.MultipartRepo
+	Audit     *repo.AuditRepo
+	Metrics   *metrics.Registry
 }
 
 func NewStorageService(
@@ -75,6 +84,46 @@ func ValidateBucketName(name string) error {
 		return ErrInvalidBucketName
 	}
 	return nil
+}
+
+// ValidateTags validates S3 object tagging constraints (max 10 tags, key 1..128 chars, value 0..256 chars).
+func ValidateTags(tags map[string]string) error {
+	if len(tags) > 10 {
+		return fmt.Errorf("%w: máximo de 10 tags por objeto", ErrInvalidTags)
+	}
+	for k, v := range tags {
+		if len(k) < 1 || len(k) > 128 {
+			return fmt.Errorf("%w: chave da tag deve ter entre 1 e 128 caracteres", ErrInvalidTags)
+		}
+		if len(v) > 256 {
+			return fmt.Errorf("%w: valor da tag deve ter no máximo 256 caracteres", ErrInvalidTags)
+		}
+	}
+	return nil
+}
+
+// ParseTagHeader parses URL-encoded S3 x-amz-tagging header ("key1=val1&key2=val2").
+func ParseTagHeader(raw string) (map[string]string, error) {
+	tags := map[string]string{}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return tags, nil
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, ErrInvalidTags
+	}
+	for k, vals := range q {
+		if len(vals) > 0 {
+			tags[k] = vals[0]
+		} else {
+			tags[k] = ""
+		}
+	}
+	if err := ValidateTags(tags); err != nil {
+		return nil, err
+	}
+	return tags, nil
 }
 
 // Bootstrap creates the initial admin user (when users table is empty) and optional root access key.
@@ -126,6 +175,16 @@ func (s *StorageService) Bootstrap(ctx context.Context) error {
 	return nil
 }
 
+// RecordAudit writes an audit log entry without failing the calling operation.
+func (s *StorageService) RecordAudit(ctx context.Context, entry *model.AuditLog) {
+	if s.Audit == nil || entry == nil {
+		return
+	}
+	if err := s.Audit.InsertAuditLog(ctx, entry); err != nil {
+		slog.Debug("falha ao registrar log de auditoria", "action", entry.Action, "err", err)
+	}
+}
+
 // Authorization helpers.
 func CanReadBucket(user *model.User, bucket *model.Bucket) bool {
 	if bucket.IsPublic {
@@ -146,6 +205,154 @@ func CanWriteBucket(user *model.User, bucket *model.Bucket) bool {
 
 func CanManageBucket(user *model.User, bucket *model.Bucket) bool {
 	return CanWriteBucket(user, bucket)
+}
+
+// AuthorizeS3Action checks admin/owner rights, public-read flag, and bucket policy JSON.
+// Explicit Deny in a bucket policy always wins over Allow and public-read (except administrative
+// bucket policy management by the owner/admin to prevent self-lockout).
+func (s *StorageService) AuthorizeS3Action(user *model.User, bucket *model.Bucket, action, key, remoteIP, prefix string) bool {
+	isAdminOrOwner := user != nil && user.IsActive && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
+	isPolicyAdmin := action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy" || action == "s3:GetBucketPolicy" || action == "s3:DeleteBucket"
+	if isAdminOrOwner && isPolicyAdmin {
+		return true
+	}
+
+	if len(bucket.PolicyJSON) > 0 {
+		var doc policy.Document
+		if err := json.Unmarshal(bucket.PolicyJSON, &doc); err == nil {
+			dec := policy.Evaluate(&doc, policy.EvalRequest{
+				User:       user,
+				Action:     action,
+				BucketName: bucket.Name,
+				ObjectKey:  key,
+				RemoteIP:   remoteIP,
+				Prefix:     prefix,
+			})
+			if dec == policy.DecisionDeny {
+				return false
+			}
+			if dec == policy.DecisionAllow {
+				return true
+			}
+		}
+	}
+
+	if isAdminOrOwner {
+		return true
+	}
+	if bucket.IsPublic && isReadOnlyAction(action) {
+		return true
+	}
+	return false
+}
+
+func isReadOnlyAction(action string) bool {
+	switch action {
+	case "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation":
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveSSEAlgorithm determines whether a new object should be encrypted with AES256.
+func (s *StorageService) ResolveSSEAlgorithm(bucket *model.Bucket, requested string) string {
+	if strings.EqualFold(requested, model.SSEAES256) {
+		return model.SSEAES256
+	}
+	if bucket != nil && bucket.DefaultEncryption == model.SSEAES256 {
+		return model.SSEAES256
+	}
+	if s.Cfg.DefaultSSE == model.SSEAES256 {
+		return model.SSEAES256
+	}
+	return ""
+}
+
+// PrepareDataKey generates a per-object AES-256 data key and encrypts it with the master Cipher.
+func (s *StorageService) PrepareDataKey(sseAlgo string) (plainKey []byte, encKey string, err error) {
+	if sseAlgo != model.SSEAES256 {
+		return nil, "", nil
+	}
+	plainKey, err = storage.GenerateDataKey()
+	if err != nil {
+		return nil, "", err
+	}
+	encKey, err = s.Cipher.Encrypt(base64.StdEncoding.EncodeToString(plainKey))
+	if err != nil {
+		return nil, "", err
+	}
+	return plainKey, encKey, nil
+}
+
+// DecryptObjectDataKey recovers an object's plaintext data key if SSE-S3 encrypted.
+func (s *StorageService) DecryptObjectDataKey(obj *model.ObjectVersion) ([]byte, error) {
+	if obj == nil || obj.SSEAlgorithm != model.SSEAES256 || obj.SSEKeyEnc == "" {
+		return nil, nil
+	}
+	b64, err := s.Cipher.Decrypt(obj.SSEKeyEnc)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt object data key: %w", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) != 32 {
+		return nil, errors.New("corrupt object data key")
+	}
+	return raw, nil
+}
+
+// OpenObject opens an object blob for reading/seeking, transparently decrypting SSE-S3 objects.
+func (s *StorageService) OpenObject(obj *model.ObjectVersion) (io.ReadSeekCloser, error) {
+	dataKey, err := s.DecryptObjectDataKey(obj)
+	if err != nil {
+		return nil, err
+	}
+	return s.Store.OpenObject(obj.StorageKey, dataKey, obj.Size)
+}
+
+// CheckQuota validates bucket and owner storage quotas prior to committing a new object size.
+func (s *StorageService) CheckQuota(ctx context.Context, bucket *model.Bucket, incomingSize, replacingSize int64) error {
+	delta := incomingSize - replacingSize
+	if delta <= 0 {
+		return nil
+	}
+	if bucket.QuotaBytes > 0 {
+		used, err := s.Buckets.GetBucketTotalStoredBytes(ctx, bucket.ID)
+		if err != nil {
+			return err
+		}
+		if used+delta > bucket.QuotaBytes {
+			return ErrQuotaExceeded
+		}
+	}
+	owner, err := s.Users.GetUserByID(ctx, bucket.OwnerID)
+	if err == nil && owner.QuotaBytes > 0 {
+		used, err := s.Buckets.GetUserTotalStoredBytes(ctx, owner.ID)
+		if err != nil {
+			return err
+		}
+		if used+delta > owner.QuotaBytes {
+			return ErrQuotaExceeded
+		}
+	}
+	return nil
+}
+
+// ReplacingSize returns the size freed if key is overwritten under the bucket's current versioning mode.
+func (s *StorageService) ReplacingSize(ctx context.Context, bucket *model.Bucket, key string) int64 {
+	if bucket.VersioningStatus == model.VersioningEnabled {
+		return 0
+	}
+	if bucket.VersioningStatus == model.VersioningSuspended {
+		if existing, err := s.Objects.GetObjectByVersion(ctx, bucket.ID, key, model.NullVersionID); err == nil && !existing.IsDeleteMarker {
+			return existing.Size
+		}
+		return 0
+	}
+	if existing, err := s.Objects.GetLatestObject(ctx, bucket.ID, key); err == nil && !existing.IsDeleteMarker {
+		return existing.Size
+	}
+	return 0
 }
 
 // LookupAccessKeySecret verifies an access key is active and returns its decrypted secret + owning user.
@@ -192,7 +399,7 @@ func (s *StorageService) CreateAccessKey(ctx context.Context, userID uuid.UUID, 
 	return k, secretKey, nil
 }
 
-// GetFirstActiveCredential returns a decrypted credential pair owned by user (for presign URLs from console).
+// GetPresignCredential returns a decrypted credential pair owned by user (for presign URLs from console).
 func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.User, accessKeyID string) (string, string, error) {
 	if accessKeyID != "" {
 		ak, owner, err := s.Users.GetAccessKeyByKeyID(ctx, accessKeyID)
@@ -233,12 +440,13 @@ func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID 
 		region = s.Cfg.Region
 	}
 	b := &model.Bucket{
-		ID:               uuid.New(),
-		Name:             name,
-		OwnerID:          ownerID,
-		Region:           region,
-		IsPublic:         isPublic,
-		VersioningStatus: model.VersioningUnversioned,
+		ID:                uuid.New(),
+		Name:              name,
+		OwnerID:           ownerID,
+		Region:            region,
+		IsPublic:          isPublic,
+		VersioningStatus:  model.VersioningUnversioned,
+		DefaultEncryption: s.Cfg.DefaultSSE,
 	}
 	if err := s.Buckets.CreateBucket(ctx, b); err != nil {
 		return nil, err
@@ -246,16 +454,34 @@ func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID 
 	return b, nil
 }
 
-// PutObject writes stream r to disk and records a new object version in PostgreSQL.
+// PutObject writes stream r to disk (encrypting if SSE applies), enforces quota, and commits a new version.
 func (s *StorageService) PutObject(ctx context.Context, bucket *model.Bucket, key string, r io.Reader, contentType string, userMeta map[string]string) (*model.ObjectVersion, *storage.WriteResult, error) {
-	wr, err := s.Store.PutWithLimit(r, s.Cfg.MaxUploadSize)
+	return s.PutObjectWithOptions(ctx, bucket, key, r, contentType, userMeta, nil, "")
+}
+
+// PutObjectWithOptions writes stream r with explicit tags and SSE algorithm override.
+func (s *StorageService) PutObjectWithOptions(ctx context.Context, bucket *model.Bucket, key string, r io.Reader, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.ObjectVersion, *storage.WriteResult, error) {
+	if err := ValidateTags(tags); err != nil {
+		return nil, nil, err
+	}
+	sseAlgo := s.ResolveSSEAlgorithm(bucket, requestedSSE)
+	dataKey, encKey, err := s.PrepareDataKey(sseAlgo)
 	if err != nil {
 		return nil, nil, err
 	}
-	return s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta)
+	wr, err := s.Store.PutEncrypted(r, s.Cfg.MaxUploadSize, dataKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	replacing := s.ReplacingSize(ctx, bucket, key)
+	if err := s.CheckQuota(ctx, bucket, wr.Size, replacing); err != nil {
+		_ = s.Store.Delete(wr.StorageKey)
+		return nil, nil, err
+	}
+	return s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta, tags, sseAlgo, encKey)
 }
 
-func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta map[string]string) (*model.ObjectVersion, *storage.WriteResult, error) {
+func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey string) (*model.ObjectVersion, *storage.WriteResult, error) {
 	res, err := s.Objects.PutObjectVersion(ctx, repo.PutObjectParams{
 		BucketID:         bucket.ID,
 		Key:              key,
@@ -266,6 +492,9 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 		StorageKey:       wr.StorageKey,
 		UserMetadata:     userMeta,
 		ChecksumSHA256:   wr.SHA256Hex,
+		SSEAlgorithm:     sseAlgo,
+		SSEKeyEnc:        encKey,
+		Tags:             tags,
 	})
 	if err != nil {
 		_ = s.Store.Delete(wr.StorageKey)
@@ -277,12 +506,34 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 	return res.Version, wr, nil
 }
 
-// CopyObject duplicates an existing object blob and commits it under dstBucket/dstKey.
+// CopyObject duplicates an existing object blob (re-encrypting as needed) and commits it under dstBucket/dstKey.
 func (s *StorageService) CopyObject(ctx context.Context, src *model.ObjectVersion, dstBucket *model.Bucket, dstKey, contentType string, userMeta map[string]string) (*model.ObjectVersion, error) {
+	return s.CopyObjectWithOptions(ctx, src, dstBucket, dstKey, contentType, userMeta, src.Tags, "")
+}
+
+func (s *StorageService) CopyObjectWithOptions(ctx context.Context, src *model.ObjectVersion, dstBucket *model.Bucket, dstKey, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.ObjectVersion, error) {
 	if src.IsDeleteMarker {
 		return nil, ErrDeleteMarker
 	}
-	wr, err := s.Store.Copy(src.StorageKey)
+	if err := ValidateTags(tags); err != nil {
+		return nil, err
+	}
+	replacing := s.ReplacingSize(ctx, dstBucket, dstKey)
+	if err := s.CheckQuota(ctx, dstBucket, src.Size, replacing); err != nil {
+		return nil, err
+	}
+
+	srcKey, err := s.DecryptObjectDataKey(src)
+	if err != nil {
+		return nil, err
+	}
+	sseAlgo := s.ResolveSSEAlgorithm(dstBucket, requestedSSE)
+	dstKeyPlain, dstKeyEnc, err := s.PrepareDataKey(sseAlgo)
+	if err != nil {
+		return nil, err
+	}
+
+	wr, err := s.Store.CopyReencrypted(src.StorageKey, srcKey, src.Size, dstKeyPlain)
 	if err != nil {
 		return nil, err
 	}
@@ -292,8 +543,30 @@ func (s *StorageService) CopyObject(ctx context.Context, src *model.ObjectVersio
 	if userMeta == nil {
 		userMeta = src.UserMetadata
 	}
-	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta)
+	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta, tags, sseAlgo, dstKeyEnc)
 	return ver, err
+}
+
+// MoveObject copies an object to a destination bucket/key and deletes the source object.
+func (s *StorageService) MoveObject(ctx context.Context, srcBucket *model.Bucket, srcKey string, dstBucket *model.Bucket, dstKey string) (*model.ObjectVersion, error) {
+	if srcBucket.ID == dstBucket.ID && srcKey == dstKey {
+		return nil, ErrInvalidInput
+	}
+	srcObj, err := s.Objects.GetLatestObject(ctx, srcBucket.ID, srcKey)
+	if err != nil {
+		return nil, err
+	}
+	if srcObj.IsDeleteMarker {
+		return nil, repo.ErrNotFound
+	}
+	copied, err := s.CopyObjectWithOptions(ctx, srcObj, dstBucket, dstKey, srcObj.ContentType, srcObj.UserMetadata, srcObj.Tags, srcObj.SSEAlgorithm)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.DeleteObject(ctx, srcBucket, srcKey, ""); err != nil {
+		return copied, err
+	}
+	return copied, nil
 }
 
 // DeleteObject deletes an object or specific version and cleans up obsolete blobs after commit.
@@ -325,6 +598,13 @@ func (s *StorageService) ForceDeleteBucket(ctx context.Context, bucket *model.Bu
 
 // InitMultipart creates a new multipart upload record.
 func (s *StorageService) InitMultipart(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta map[string]string) (*model.MultipartUpload, error) {
+	return s.InitMultipartWithOptions(ctx, bucket, key, initiatorID, contentType, userMeta, nil, "")
+}
+
+func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.MultipartUpload, error) {
+	if err := ValidateTags(tags); err != nil {
+		return nil, err
+	}
 	uid, err := crypto.GenerateUploadID()
 	if err != nil {
 		return nil, err
@@ -336,6 +616,8 @@ func (s *StorageService) InitMultipart(ctx context.Context, bucket *model.Bucket
 		InitiatorID:  initiatorID,
 		ContentType:  contentType,
 		UserMetadata: userMeta,
+		SSEAlgorithm: s.ResolveSSEAlgorithm(bucket, requestedSSE),
+		Tags:         tags,
 	}
 	if err := s.Multipart.CreateMultipartUpload(ctx, m); err != nil {
 		return nil, err
@@ -379,7 +661,7 @@ type CompletedPartRef struct {
 	ETag       string
 }
 
-// CompleteMultipart verifies ordered parts and ETags, assembles the final blob, commits the version, and cleans up temp parts.
+// CompleteMultipart verifies ordered parts and ETags, enforces quotas, assembles/encrypts the final blob, and commits the version.
 func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bucket, key, uploadID string, requested []CompletedPartRef) (*model.ObjectVersion, error) {
 	upload, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID)
 	if err != nil {
@@ -399,6 +681,7 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 	}
 
 	sources := make([]storage.PartSource, 0, len(requested))
+	var totalSize int64
 	prevNum := 0
 	for _, req := range requested {
 		if req.PartNumber <= prevNum {
@@ -412,6 +695,7 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 		if req.ETag != "" && strings.Trim(req.ETag, `"`) != strings.Trim(sp.ETag, `"`) {
 			return nil, ErrInvalidPartETag
 		}
+		totalSize += sp.Size
 		sources = append(sources, storage.PartSource{
 			PartNumber: sp.PartNumber,
 			StorageKey: sp.StorageKey,
@@ -420,12 +704,22 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 		})
 	}
 
-	wr, err := s.Store.AssembleParts(uploadID, sources)
+	replacing := s.ReplacingSize(ctx, bucket, key)
+	if err := s.CheckQuota(ctx, bucket, totalSize, replacing); err != nil {
+		return nil, err
+	}
+
+	dataKey, encKey, err := s.PrepareDataKey(upload.SSEAlgorithm)
 	if err != nil {
 		return nil, err
 	}
 
-	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata)
+	wr, err := s.Store.AssemblePartsEncrypted(uploadID, sources, dataKey)
+	if err != nil {
+		return nil, err
+	}
+
+	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata, upload.Tags, upload.SSEAlgorithm, encKey)
 	if err != nil {
 		return nil, err
 	}

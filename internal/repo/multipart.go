@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/google/uuid"
@@ -31,24 +32,32 @@ func (r *MultipartRepo) CreateMultipartUpload(ctx context.Context, m *model.Mult
 	if err != nil {
 		return fmt.Errorf("marshal metadata: %w", err)
 	}
+	tags := m.Tags
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	tagsJSON, err := json.Marshal(tags)
+	if err != nil {
+		return fmt.Errorf("marshal tags: %w", err)
+	}
 	if m.ContentType == "" {
 		m.ContentType = "application/octet-stream"
 	}
 	return r.pool.QueryRow(ctx, `
-		INSERT INTO multipart_uploads (upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO multipart_uploads (upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, sse_algorithm, tags)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING created_at
-	`, m.UploadID, m.BucketID, m.Key, m.InitiatorID, m.ContentType, metaJSON).Scan(&m.CreatedAt)
+	`, m.UploadID, m.BucketID, m.Key, m.InitiatorID, m.ContentType, metaJSON, m.SSEAlgorithm, tagsJSON).Scan(&m.CreatedAt)
 }
 
 func (r *MultipartRepo) GetMultipartUpload(ctx context.Context, bucketID uuid.UUID, key, uploadID string) (*model.MultipartUpload, error) {
 	m := &model.MultipartUpload{}
-	var metaJSON []byte
+	var metaJSON, tagsJSON []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, created_at
+		SELECT upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, sse_algorithm, tags, created_at
 		FROM multipart_uploads
 		WHERE upload_id = $1 AND bucket_id = $2 AND object_key = $3
-	`, uploadID, bucketID, key).Scan(&m.UploadID, &m.BucketID, &m.Key, &m.InitiatorID, &m.ContentType, &metaJSON, &m.CreatedAt)
+	`, uploadID, bucketID, key).Scan(&m.UploadID, &m.BucketID, &m.Key, &m.InitiatorID, &m.ContentType, &metaJSON, &m.SSEAlgorithm, &tagsJSON, &m.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -61,6 +70,12 @@ func (r *MultipartRepo) GetMultipartUpload(ctx context.Context, bucketID uuid.UU
 	if m.UserMetadata == nil {
 		m.UserMetadata = map[string]string{}
 	}
+	if len(tagsJSON) > 0 {
+		_ = json.Unmarshal(tagsJSON, &m.Tags)
+	}
+	if m.Tags == nil {
+		m.Tags = map[string]string{}
+	}
 	return m, nil
 }
 
@@ -69,7 +84,7 @@ func (r *MultipartRepo) ListMultipartUploads(ctx context.Context, bucketID uuid.
 		maxUploads = 1000
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, created_at
+		SELECT upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, sse_algorithm, tags, created_at
 		FROM multipart_uploads
 		WHERE bucket_id = $1 AND ($2 = '' OR starts_with(object_key, $2))
 		ORDER BY object_key COLLATE "C" ASC, created_at ASC
@@ -83,12 +98,15 @@ func (r *MultipartRepo) ListMultipartUploads(ctx context.Context, bucketID uuid.
 	uploads := make([]model.MultipartUpload, 0)
 	for rows.Next() {
 		var m model.MultipartUpload
-		var metaJSON []byte
-		if err := rows.Scan(&m.UploadID, &m.BucketID, &m.Key, &m.InitiatorID, &m.ContentType, &metaJSON, &m.CreatedAt); err != nil {
+		var metaJSON, tagsJSON []byte
+		if err := rows.Scan(&m.UploadID, &m.BucketID, &m.Key, &m.InitiatorID, &m.ContentType, &metaJSON, &m.SSEAlgorithm, &tagsJSON, &m.CreatedAt); err != nil {
 			return nil, false, err
 		}
 		if len(metaJSON) > 0 {
 			_ = json.Unmarshal(metaJSON, &m.UserMetadata)
+		}
+		if len(tagsJSON) > 0 {
+			_ = json.Unmarshal(tagsJSON, &m.Tags)
 		}
 		uploads = append(uploads, m)
 	}
@@ -102,6 +120,47 @@ func (r *MultipartRepo) ListMultipartUploads(ctx context.Context, bucketID uuid.
 		uploads = uploads[:maxUploads]
 	}
 	return uploads, truncated, nil
+}
+
+func (r *MultipartRepo) ListExpiredMultipartUploads(ctx context.Context, bucketID uuid.UUID, prefix string, cutoff time.Time) ([]model.MultipartUpload, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT upload_id, bucket_id, object_key, initiator_id, content_type, user_metadata, sse_algorithm, tags, created_at
+		FROM multipart_uploads
+		WHERE bucket_id = $1 AND ($2 = '' OR starts_with(object_key, $2)) AND created_at <= $3
+		ORDER BY created_at ASC
+		LIMIT 500
+	`, bucketID, prefix, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]model.MultipartUpload, 0)
+	for rows.Next() {
+		var m model.MultipartUpload
+		var metaJSON, tagsJSON []byte
+		if err := rows.Scan(&m.UploadID, &m.BucketID, &m.Key, &m.InitiatorID, &m.ContentType, &metaJSON, &m.SSEAlgorithm, &tagsJSON, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *MultipartRepo) ListActiveMultipartIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := r.pool.Query(ctx, `SELECT upload_id FROM multipart_uploads`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string]struct{})
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		ids[uid] = struct{}{}
+	}
+	return ids, rows.Err()
 }
 
 func (r *MultipartRepo) UpsertMultipartPart(ctx context.Context, p *model.MultipartPart) (oldStorageKey string, err error) {

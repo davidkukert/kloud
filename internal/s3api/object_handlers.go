@@ -29,24 +29,52 @@ func extractUserMetadata(h http.Header) map[string]string {
 	return meta
 }
 
-func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+func makeChunkReader(r *http.Request, authRes *s3auth.AuthResult) io.Reader {
+	if !s3auth.IsAWSChunked(r) {
+		return r.Body
+	}
+	if s3auth.RequiresChunkSignatureVerification(r) && authRes != nil && len(authRes.SigningKey) > 0 {
+		return s3auth.NewAWSChunkedReaderWithVerify(r.Body, s3auth.ChunkVerifyConfig{
+			VerifySignatures: true,
+			SigningKey:       authRes.SigningKey,
+			AmzDate:          authRes.AmzDate,
+			Scope:            authRes.Scope,
+			SeedSignature:    authRes.SeedSignature,
+		})
+	}
+	return s3auth.NewAWSChunkedReader(r.Body)
+}
+
+func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *model.User, authRes *s3auth.AuthResult, bucketName, key string) {
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
 
-	var body io.Reader = r.Body
-	if s3auth.IsAWSChunked(r) {
-		body = s3auth.NewAWSChunkedReader(r.Body)
+	tags, err := service.ParseTagHeader(r.Header.Get("X-Amz-Tagging"))
+	if err != nil {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidTag", err.Error(), "/"+bucketName+"/"+key)
+		return
 	}
 
-	wr, err := s.svc.Store.PutWithLimit(body, s.svc.Cfg.MaxUploadSize)
+	sseAlgo := s.svc.ResolveSSEAlgorithm(bucket, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	dataKey, encKey, err := s.svc.PrepareDataKey(sseAlgo)
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
 
-	// Validate Content-MD5 if supplied by client.
+	body := makeChunkReader(r, authRes)
+	wr, err := s.svc.Store.PutEncrypted(body, s.svc.Cfg.MaxUploadSize, dataKey)
+	if err != nil {
+		if errors.Is(err, s3auth.ErrChunkSignatureMismatch) {
+			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
+			return
+		}
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
+		return
+	}
+
 	if md5Header := strings.TrimSpace(r.Header.Get("Content-MD5")); md5Header != "" {
 		expectedRaw, decErr := base64.StdEncoding.DecodeString(md5Header)
 		if decErr != nil || hex.EncodeToString(expectedRaw) != wr.ETag {
@@ -56,7 +84,6 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
-	// Validate literal X-Amz-Content-Sha256 payload digest when provided.
 	if shaHeader := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256")); shaHeader != "" &&
 		shaHeader != s3auth.UnsignedPayload && !strings.HasPrefix(shaHeader, "STREAMING-") {
 		if !strings.EqualFold(shaHeader, wr.SHA256Hex) {
@@ -64,6 +91,17 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 			writeS3Error(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", "/"+bucketName+"/"+key)
 			return
 		}
+	}
+
+	replacing := s.svc.ReplacingSize(r.Context(), bucket, key)
+	if err := s.svc.CheckQuota(r.Context(), bucket, wr.Size, replacing); err != nil {
+		_ = s.svc.Store.Delete(wr.StorageKey)
+		if errors.Is(err, service.ErrQuotaExceeded) {
+			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+bucketName+"/"+key)
+			return
+		}
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
+		return
 	}
 
 	contentType := r.Header.Get("Content-Type")
@@ -82,6 +120,9 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		StorageKey:       wr.StorageKey,
 		UserMetadata:     userMeta,
 		ChecksumSHA256:   wr.SHA256Hex,
+		SSEAlgorithm:     sseAlgo,
+		SSEKeyEnc:        encKey,
+		Tags:             tags,
 	})
 	if err != nil {
 		_ = s.svc.Store.Delete(wr.StorageKey)
@@ -93,6 +134,9 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 	}
 
 	w.Header().Set("ETag", model.QuotedETag(res.Version.ETag))
+	if sseAlgo != "" {
+		w.Header().Set("x-amz-server-side-encryption", sseAlgo)
+	}
 	if bucket.VersioningStatus != model.VersioningUnversioned {
 		w.Header().Set("x-amz-version-id", res.Version.VersionID)
 	}
@@ -100,12 +144,16 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 }
 
 func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string, headOnly bool) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+	action := "s3:GetObject"
+	versionID := r.URL.Query().Get("versionId")
+	if versionID != "" {
+		action = "s3:GetObjectVersion"
+	}
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, action, key, "")
 	if err != nil {
 		return
 	}
 
-	versionID := r.URL.Query().Get("versionId")
 	var obj *model.ObjectVersion
 	if versionID != "" {
 		obj, err = s.svc.Objects.GetObjectByVersion(r.Context(), bucket.ID, key, versionID)
@@ -139,7 +187,6 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	quotedETag := model.QuotedETag(obj.ETag)
 	lastMod := obj.CreatedAt.UTC().Truncate(1e9)
 
-	// Conditional headers
 	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" {
 		if !etagMatches(ifMatch, quotedETag) {
 			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", "/"+bucketName+"/"+key)
@@ -175,6 +222,12 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	w.Header().Set("ETag", quotedETag)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
+	if obj.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
+	}
+	if len(obj.Tags) > 0 {
+		w.Header().Set("x-amz-tagging-count", strconv.Itoa(len(obj.Tags)))
+	}
 	if bucket.VersioningStatus != model.VersioningUnversioned || obj.VersionID != model.NullVersionID {
 		w.Header().Set("x-amz-version-id", obj.VersionID)
 	}
@@ -214,33 +267,33 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 
-	f, err := s.svc.Store.Open(obj.StorageKey)
+	rc, err := s.svc.OpenObject(obj)
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", "Failed to open stored object.", "/"+bucketName+"/"+key)
 		return
 	}
-	defer f.Close()
+	defer rc.Close()
 
 	if isPartial {
 		length := end - start + 1
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
+		if _, err := rc.Seek(start, io.SeekStart); err != nil {
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 			return
 		}
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, obj.Size))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = io.CopyN(w, f, length)
+		_, _ = io.CopyN(w, rc, length)
 		return
 	}
 
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	_, _ = io.Copy(w, rc)
 }
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:DeleteObject", key, "")
 	if err != nil {
 		return
 	}
@@ -263,7 +316,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user
 }
 
 func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *model.User, dstBucketName, dstKey string) {
-	dstBucket, err := s.loadBucketForWrite(w, r, user, dstBucketName)
+	dstBucket, err := s.loadBucketForAction(w, r, user, dstBucketName, "s3:PutObject", dstKey, "")
 	if err != nil {
 		return
 	}
@@ -274,7 +327,7 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
-	srcBucket, err := s.loadBucketForRead(w, r, user, srcBucketName)
+	srcBucket, err := s.loadBucketForAction(w, r, user, srcBucketName, "s3:GetObject", srcKey, "")
 	if err != nil {
 		return
 	}
@@ -299,16 +352,32 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		userMeta = extractUserMetadata(r.Header)
 	}
 
-	copied, err := s.svc.CopyObject(r.Context(), srcObj, dstBucket, dstKey, contentType, userMeta)
-	if err != nil {
-		if errors.Is(err, service.ErrDeleteMarker) {
-			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
+	tags := srcObj.Tags
+	if strings.EqualFold(r.Header.Get("X-Amz-Tagging-Directive"), "REPLACE") {
+		parsedTags, err := service.ParseTagHeader(r.Header.Get("X-Amz-Tagging"))
+		if err != nil {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidTag", err.Error(), "/"+dstBucketName+"/"+dstKey)
 			return
 		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
+		tags = parsedTags
+	}
+
+	copied, err := s.svc.CopyObjectWithOptions(r.Context(), srcObj, dstBucket, dstKey, contentType, userMeta, tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrDeleteMarker):
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
+		case errors.Is(err, service.ErrQuotaExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+dstBucketName+"/"+dstKey)
+		default:
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
+		}
 		return
 	}
 
+	if copied.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", copied.SSEAlgorithm)
+	}
 	if srcBucket.VersioningStatus != model.VersioningUnversioned || srcObj.VersionID != model.NullVersionID {
 		w.Header().Set("x-amz-copy-source-version-id", srcObj.VersionID)
 	}

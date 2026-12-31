@@ -569,3 +569,193 @@ func TestS3PresignedPublicAccessIsolationAndRevocation(t *testing.T) {
 	_, err = bobClient.ListBuckets(ctx, &s3.ListBucketsInput{})
 	assertAPIErrorCode(t, err, "InvalidAccessKeyId")
 }
+
+func TestS3SSEAndTagging(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "sec-bucket"
+	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+
+	// Enable default bucket encryption AES256.
+	_, err := client.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{
+		Bucket: aws.String(bucket),
+		ServerSideEncryptionConfiguration: &types.ServerSideEncryptionConfiguration{
+			Rules: []types.ServerSideEncryptionRule{{
+				ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{
+					SSEAlgorithm: types.ServerSideEncryptionAes256,
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutBucketEncryption: %v", err)
+	}
+	encOut, err := client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: aws.String(bucket)})
+	if err != nil || len(encOut.ServerSideEncryptionConfiguration.Rules) != 1 {
+		t.Fatalf("GetBucketEncryption failed: %v", err)
+	}
+
+	// PutObject with tags (encrypted automatically).
+	payload := bytes.Repeat([]byte("SecretKloudData!"), 6000) // > 64 KiB (multi-chunk)
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:  aws.String(bucket),
+		Key:     aws.String("secret.dat"),
+		Body:    bytes.NewReader(payload),
+		Tagging: aws.String("env=prod&team=infra"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject SSE: %v", err)
+	}
+
+	// Verify SSE header & cross-chunk Range decrypt.
+	getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("secret.dat"),
+		Range:  aws.String("bytes=65500-65600"),
+	})
+	if err != nil {
+		t.Fatalf("GetObject SSE range: %v", err)
+	}
+	rngBytes, _ := io.ReadAll(getOut.Body)
+	_ = getOut.Body.Close()
+	if getOut.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("expected SSE AES256 header, got %q", getOut.ServerSideEncryption)
+	}
+	if !bytes.Equal(rngBytes, payload[65500:65601]) {
+		t.Fatalf("SSE range decrypt mismatch")
+	}
+
+	// Verify tags & Put/DeleteObjectTagging.
+	tagsOut, err := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("secret.dat")})
+	if err != nil || len(tagsOut.TagSet) != 2 {
+		t.Fatalf("GetObjectTagging unexpected: %+v err=%v", tagsOut, err)
+	}
+	_, err = client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("secret.dat"),
+		Tagging: &types.Tagging{
+			TagSet: []types.Tag{{Key: aws.String("tier"), Value: aws.String("gold")}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutObjectTagging: %v", err)
+	}
+	headOut, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String("secret.dat")})
+	if err != nil || aws.ToInt32(headOut.TagCount) != 1 {
+		t.Fatalf("expected TagCount=1, got %v err=%v", headOut.TagCount, err)
+	}
+	if _, err := client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("secret.dat")}); err != nil {
+		t.Fatalf("DeleteObjectTagging: %v", err)
+	}
+	tagsEmpty, _ := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("secret.dat")})
+	if len(tagsEmpty.TagSet) != 0 {
+		t.Fatalf("expected 0 tags after delete, got %d", len(tagsEmpty.TagSet))
+	}
+}
+
+func TestS3PolicyCORSLifecycleQuotaAndAudit(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	env.svc.Audit = repo.NewAuditRepo(env.pool)
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "gov-bucket"
+	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("public/ok.txt"), Body: strings.NewReader("public")})
+	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("public/deny.txt"), Body: strings.NewReader("secret")})
+
+	// Bucket Policy: allow anonymous GET on public/*, explicitly deny public/deny.txt.
+	policyJSON := `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::gov-bucket/public/*"},
+			{"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::gov-bucket/public/deny.txt"}
+		]
+	}`
+	if _, err := client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policyJSON)}); err != nil {
+		t.Fatalf("PutBucketPolicy: %v", err)
+	}
+	rOK, _ := http.Get(env.server.URL + "/" + bucket + "/public/ok.txt")
+	if rOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on policy-allowed path, got %d", rOK.StatusCode)
+	}
+	_ = rOK.Body.Close()
+	rDeny, _ := http.Get(env.server.URL + "/" + bucket + "/public/deny.txt")
+	if rDeny.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on policy-denied path, got %d", rDeny.StatusCode)
+	}
+	_ = rDeny.Body.Close()
+
+	// CORS config & OPTIONS preflight check.
+	_, err := client.PutBucketCors(ctx, &s3.PutBucketCorsInput{
+		Bucket: aws.String(bucket),
+		CORSConfiguration: &types.CORSConfiguration{
+			CORSRules: []types.CORSRule{{
+				AllowedOrigins: []string{"https://app.kloud.test"},
+				AllowedMethods: []string{"GET", "PUT"},
+				AllowedHeaders: []string{"*"},
+				MaxAgeSeconds:  aws.Int32(600),
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutBucketCors: %v", err)
+	}
+	optReq, _ := http.NewRequest(http.MethodOptions, env.server.URL+"/"+bucket+"/public/ok.txt", nil)
+	optReq.Header.Set("Origin", "https://app.kloud.test")
+	optReq.Header.Set("Access-Control-Request-Method", "GET")
+	optResp, _ := http.DefaultClient.Do(optReq)
+	if optResp.StatusCode != http.StatusOK || optResp.Header.Get("Access-Control-Allow-Origin") != "https://app.kloud.test" {
+		t.Fatalf("CORS preflight allowed failed: status=%d allow=%q", optResp.StatusCode, optResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	_ = optResp.Body.Close()
+
+	badOptReq, _ := http.NewRequest(http.MethodOptions, env.server.URL+"/"+bucket+"/public/ok.txt", nil)
+	badOptReq.Header.Set("Origin", "https://evil.example")
+	badOptReq.Header.Set("Access-Control-Request-Method", "GET")
+	badOptResp, _ := http.DefaultClient.Do(badOptReq)
+	if badOptResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CORS preflight disallowed expected 403, got %d", badOptResp.StatusCode)
+	}
+	_ = badOptResp.Body.Close()
+
+	// Lifecycle config round-trip.
+	_, err = client.PutBucketLifecycleConfiguration(ctx, &s3.PutBucketLifecycleConfigurationInput{
+		Bucket: aws.String(bucket),
+		LifecycleConfiguration: &types.BucketLifecycleConfiguration{
+			Rules: []types.LifecycleRule{{
+				ID:     aws.String("expire-tmp"),
+				Status: types.ExpirationStatusEnabled,
+				Filter: &types.LifecycleRuleFilter{Prefix: aws.String("tmp/")},
+				Expiration: &types.LifecycleExpiration{
+					Days: aws.Int32(7),
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutBucketLifecycleConfiguration: %v", err)
+	}
+	lcOut, err := client.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(bucket)})
+	if err != nil || len(lcOut.Rules) != 1 {
+		t.Fatalf("GetBucketLifecycleConfiguration unexpected: %+v err=%v", lcOut, err)
+	}
+
+	// Quota enforcement -> HTTP 400 QuotaExceeded.
+	bMeta, _ := env.svc.Buckets.GetBucketByName(ctx, bucket)
+	_ = env.svc.Buckets.UpdateBucketQuota(ctx, bMeta.ID, 20)
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("too-big.txt"),
+		Body:   strings.NewReader("this payload definitely exceeds 20 bytes quota"),
+	})
+	assertAPIErrorCode(t, err, "QuotaExceeded")
+
+	// Verify audit logs recorded.
+	logs, err := env.svc.Audit.ListAuditLogs(ctx, model.AuditFilter{BucketName: bucket, Limit: 50})
+	if err != nil || len(logs) < 3 {
+		t.Fatalf("expected audit logs for %s, got %d err=%v", bucket, len(logs), err)
+	}
+}

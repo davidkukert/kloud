@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const DefaultDevEncryptionKey = "kloud-dev-insecure-encryption-key-change-in-production"
@@ -28,6 +29,12 @@ type Config struct {
 	RootPassword       string
 	RootAccessKey      string
 	RootSecretKey      string
+	LifecycleInterval  time.Duration
+	GCInterval         time.Duration
+	GCGracePeriod      time.Duration
+	AuditRetentionDays int
+	DefaultSSE         string
+	MetricsEnabled     bool
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -39,6 +46,30 @@ func Load() (*Config, error) {
 	cookieSecure, err := getEnvBool("KLOUD_COOKIE_SECURE", false)
 	if err != nil {
 		return nil, err
+	}
+	lifecycleInterval, err := getEnvDuration("KLOUD_LIFECYCLE_INTERVAL", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	gcInterval, err := getEnvDuration("KLOUD_GC_INTERVAL", 1*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	gcGracePeriod, err := getEnvDuration("KLOUD_GC_GRACE_PERIOD", 1*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	auditRetentionDays, err := getEnvInt64("KLOUD_AUDIT_RETENTION_DAYS", 90)
+	if err != nil {
+		return nil, err
+	}
+	metricsEnabled, err := getEnvBool("KLOUD_METRICS_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	defaultSSE := strings.TrimSpace(os.Getenv("KLOUD_DEFAULT_SSE"))
+	if defaultSSE != "" && defaultSSE != "AES256" {
+		return nil, fmt.Errorf("variável KLOUD_DEFAULT_SSE inválida: %q (use '' ou 'AES256')", defaultSSE)
 	}
 
 	encKey := strings.TrimSpace(os.Getenv("KLOUD_ENCRYPTION_KEY"))
@@ -64,6 +95,12 @@ func Load() (*Config, error) {
 		RootPassword:       getEnv("KLOUD_ROOT_PASSWORD", "kloudadmin123"),
 		RootAccessKey:      strings.TrimSpace(os.Getenv("KLOUD_ROOT_ACCESS_KEY")),
 		RootSecretKey:      strings.TrimSpace(os.Getenv("KLOUD_ROOT_SECRET_KEY")),
+		LifecycleInterval:  lifecycleInterval,
+		GCInterval:         gcInterval,
+		GCGracePeriod:      gcGracePeriod,
+		AuditRetentionDays: int(auditRetentionDays),
+		DefaultSSE:         defaultSSE,
+		MetricsEnabled:     metricsEnabled,
 	}
 
 	if (cfg.RootAccessKey == "") != (cfg.RootSecretKey == "") {
@@ -100,6 +137,18 @@ func getEnvBool(key string, fallback bool) (bool, error) {
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
 		return false, fmt.Errorf("variável %s inválida: %q", key, raw)
+	}
+	return v, nil
+}
+
+func getEnvDuration(key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("variável %s inválida: %q", key, raw)
 	}
 	return v, nil
 }

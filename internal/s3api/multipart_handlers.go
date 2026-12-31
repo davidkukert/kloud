@@ -15,7 +15,7 @@ import (
 )
 
 func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -23,10 +23,18 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	upload, err := s.svc.InitMultipart(r.Context(), bucket, key, user.ID, contentType, extractUserMetadata(r.Header))
+	tags, err := service.ParseTagHeader(r.Header.Get("X-Amz-Tagging"))
+	if err != nil {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidTag", err.Error(), "/"+bucketName+"/"+key)
+		return
+	}
+	upload, err := s.svc.InitMultipartWithOptions(r.Context(), bucket, key, user.ID, contentType, extractUserMetadata(r.Header), tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
+	}
+	if upload.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", upload.SSEAlgorithm)
 	}
 	writeXML(w, http.StatusOK, initiateMultipartUploadResultXML{
 		XMLNS:    s3XMLNS,
@@ -36,8 +44,8 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *model.User, authRes *s3auth.AuthResult, bucketName, key string) {
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -49,18 +57,17 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
-	var body io.Reader = r.Body
-	if s3auth.IsAWSChunked(r) {
-		body = s3auth.NewAWSChunkedReader(r.Body)
-	}
-
+	body := makeChunkReader(r, authRes)
 	part, err := s.svc.UploadPart(r.Context(), bucket, key, uploadID, partNum, body)
 	if err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
+		switch {
+		case errors.Is(err, s3auth.ErrChunkSignatureMismatch):
+			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
+		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+bucketName+"/"+key)
-			return
+		default:
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
 
@@ -69,7 +76,7 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 }
 
 func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -99,12 +106,17 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 			writeS3Error(w, r, http.StatusBadRequest, "InvalidPartOrder", "The list of parts was not in ascending order.", "/"+bucketName+"/"+key)
 		case errors.Is(err, service.ErrPartNotFound), errors.Is(err, service.ErrInvalidPartETag):
 			writeS3Error(w, r, http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found or did not match ETag.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrQuotaExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+bucketName+"/"+key)
 		default:
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}
 		return
 	}
 
+	if ver.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", ver.SSEAlgorithm)
+	}
 	if bucket.VersioningStatus != model.VersioningUnversioned {
 		w.Header().Set("x-amz-version-id", ver.VersionID)
 	}
@@ -119,7 +131,7 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:AbortMultipartUpload", key, "")
 	if err != nil {
 		return
 	}
@@ -136,7 +148,7 @@ func (s *Server) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:ListMultipartUploadParts", key, "")
 	if err != nil {
 		return
 	}
@@ -176,7 +188,7 @@ func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, user *m
 }
 
 func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:ListBucketMultipartUploads", "", r.URL.Query().Get("prefix"))
 	if err != nil {
 		return
 	}

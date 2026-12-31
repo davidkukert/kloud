@@ -39,12 +39,16 @@ type SecretLookupFunc func(accessKeyID string) (secret string, meta any, err err
 
 // AuthResult describes the authentication outcome for an S3 HTTP request.
 type AuthResult struct {
-	Anonymous   bool
-	Presigned   bool
-	AccessKeyID string
-	Region      string
-	PayloadHash string
-	Caller      any
+	Anonymous     bool
+	Presigned     bool
+	AccessKeyID   string
+	Region        string
+	PayloadHash   string
+	SigningKey    []byte
+	AmzDate       string
+	Scope         string
+	SeedSignature string
+	Caller        any
 }
 
 // NowFunc allows tests to override wall-clock time deterministically.
@@ -175,16 +179,21 @@ func verifyHeaderAuth(r *http.Request, header string, lookup SecretLookupFunc) (
 		sha256Hex([]byte(canonReq)),
 	}, "\n")
 
-	expectedSig := computeSignature(secret, cred.Date, cred.Region, ServiceS3, stringToSign)
+	signingKey := DeriveSigningKey(secret, cred.Date, cred.Region, ServiceS3)
+	expectedSig := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 	if !hmac.Equal([]byte(expectedSig), []byte(providedSig)) {
 		return nil, ErrSignatureMismatch
 	}
 
 	return &AuthResult{
-		AccessKeyID: cred.AccessKeyID,
-		Region:      cred.Region,
-		PayloadHash: payloadHash,
-		Caller:      caller,
+		AccessKeyID:   cred.AccessKeyID,
+		Region:        cred.Region,
+		PayloadHash:   payloadHash,
+		SigningKey:    signingKey,
+		AmzDate:       amzDate,
+		Scope:         scope,
+		SeedSignature: expectedSig,
+		Caller:        caller,
 	}, nil
 }
 
@@ -571,12 +580,16 @@ func CanonicalQueryStringFromValues(values url.Values, excludeSignature bool) st
 	return b.String()
 }
 
-func computeSignature(secret, dateStr, region, service, stringToSign string) string {
+// DeriveSigningKey computes the AWS SigV4 signing key for a given secret, date, region, and service.
+func DeriveSigningKey(secret, dateStr, region, service string) []byte {
 	kDate := hmacSHA256([]byte("AWS4"+secret), dateStr)
 	kRegion := hmacSHA256(kDate, region)
 	kService := hmacSHA256(kRegion, service)
-	kSigning := hmacSHA256(kService, Terminator)
-	return hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	return hmacSHA256(kService, Terminator)
+}
+
+func computeSignature(secret, dateStr, region, service, stringToSign string) string {
+	return hex.EncodeToString(hmacSHA256(DeriveSigningKey(secret, dateStr, region, service), stringToSign))
 }
 
 func hmacSHA256(key []byte, data string) []byte {

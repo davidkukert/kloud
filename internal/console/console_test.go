@@ -1,6 +1,7 @@
 package console_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -17,6 +18,9 @@ import (
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/metrics"
+	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
@@ -39,7 +43,7 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	_, _ = pool.Exec(ctx, `TRUNCATE TABLE multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
+	_, _ = pool.Exec(ctx, `TRUNCATE TABLE audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
 
 	cipher, _ := crypto.NewCipher("console-test-key-32-bytes-long!!")
 	store, _ := storage.NewLocalStore(t.TempDir())
@@ -48,17 +52,26 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 		S3PublicURL:        "http://localhost:9000",
 		CORSAllowedOrigins: "*",
 		MaxUploadSize:      50 * 1024 * 1024,
+		MetricsEnabled:     true,
+		AuditRetentionDays: 30,
 		RootUser:           "admin",
 		RootEmail:          "admin@kloud.local",
 		RootPassword:       "kloudadmin123",
 	}
+	bucketRepo := repo.NewBucketRepo(pool)
 	svc := service.NewStorageService(
 		cfg, cipher, store,
 		repo.NewUserRepo(pool),
-		repo.NewBucketRepo(pool),
+		bucketRepo,
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
+	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
+		st, _ := bucketRepo.GetStats(mctx, nil)
+		dk, _ := store.DiskUsage()
+		return st, dk, nil
+	})
 	if err := svc.Bootstrap(ctx); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
@@ -67,7 +80,8 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 	defer s3Srv.Close()
 	cfg.S3PublicURL = s3Srv.URL
 
-	consoleSrv := httptest.NewServer(console.NewServer(svc, pool))
+	lcWorker := lifecycle.NewWorker(svc)
+	consoleSrv := httptest.NewServer(console.NewServer(svc, pool, lcWorker))
 	defer consoleSrv.Close()
 
 	jar, _ := cookiejar.New(nil)
@@ -105,28 +119,78 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 		t.Fatalf("expected plaintext secret returned once")
 	}
 
-	// Create bucket.
-	bResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets", "application/json", strings.NewReader(`{"name":"web-files","is_public":false,"versioning_status":"Enabled"}`))
+	// Create encrypted bucket.
+	bResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets", "application/json", strings.NewReader(`{"name":"web-files","is_public":false,"versioning_status":"Enabled","default_encryption":"AES256"}`))
 	if err != nil || bResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create bucket failed: status=%v err=%v", bResp, err)
 	}
 	_ = bResp.Body.Close()
 
-	// Upload object via multipart form.
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("key", "hello.txt")
-	fw, _ := mw.CreateFormFile("file", "hello.txt")
-	_, _ = fw.Write([]byte("console upload ok"))
-	_ = mw.Close()
-
-	upResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/upload", mw.FormDataContentType(), &buf)
-	if err != nil || upResp.StatusCode != http.StatusCreated {
-		t.Fatalf("upload failed: status=%v err=%v", upResp, err)
+	uploadFile := func(key, body string) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("key", key)
+		fw, _ := mw.CreateFormFile("file", key)
+		_, _ = fw.Write([]byte(body))
+		_ = mw.Close()
+		upResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/upload", mw.FormDataContentType(), &buf)
+		if err != nil || upResp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload %s failed: status=%v err=%v", key, upResp, err)
+		}
+		_ = upResp.Body.Close()
 	}
-	_ = upResp.Body.Close()
 
-	// Generate presigned GET URL and fetch it directly against S3 server.
+	uploadFile("hello.txt", "console upload ok")
+	uploadFile("docs/report.txt", "quarterly report")
+
+	// Search objects.
+	sResp, err := client.Get(consoleSrv.URL + "/api/v1/buckets/web-files/objects?search=report")
+	if err != nil || sResp.StatusCode != http.StatusOK {
+		t.Fatalf("search failed: %v", err)
+	}
+	var sData model.ListObjectsOutput
+	_ = json.NewDecoder(sResp.Body).Decode(&sData)
+	_ = sResp.Body.Close()
+	if len(sData.Objects) != 1 || sData.Objects[0].Key != "docs/report.txt" {
+		t.Fatalf("unexpected search results: %+v", sData.Objects)
+	}
+
+	// Update & read tags via console API.
+	tagReq, _ := http.NewRequest(http.MethodPut, consoleSrv.URL+"/api/v1/buckets/web-files/objects/tags", strings.NewReader(`{"key":"hello.txt","tags":{"owner":"david"}}`))
+	tagReq.Header.Set("Content-Type", "application/json")
+	tagResp, err := client.Do(tagReq)
+	if err != nil || tagResp.StatusCode != http.StatusOK {
+		t.Fatalf("put tags failed: status=%v err=%v", tagResp, err)
+	}
+	_ = tagResp.Body.Close()
+
+	// Move/rename object.
+	mvResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/move", "application/json", strings.NewReader(`{"source_key":"docs/report.txt","dest_bucket":"web-files","dest_key":"archive/report.txt"}`))
+	if err != nil || mvResp.StatusCode != http.StatusOK {
+		t.Fatalf("move failed: status=%v err=%v", mvResp, err)
+	}
+	_ = mvResp.Body.Close()
+
+	// Batch ZIP download.
+	zipResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/batch-download", "application/json", strings.NewReader(`{"keys":["hello.txt","archive/report.txt"]}`))
+	if err != nil || zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-download failed: status=%v err=%v", zipResp, err)
+	}
+	zipBytes, _ := io.ReadAll(zipResp.Body)
+	_ = zipResp.Body.Close()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil || len(zr.File) != 2 {
+		t.Fatalf("expected valid zip with 2 entries, got err=%v count=%d", err, len(zr.File))
+	}
+
+	// Batch delete.
+	bdResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/batch-delete", "application/json", strings.NewReader(`{"keys":["archive/report.txt"]}`))
+	if err != nil || bdResp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-delete failed: status=%v err=%v", bdResp, err)
+	}
+	_ = bdResp.Body.Close()
+
+	// Generate presigned GET URL and fetch encrypted object directly from S3 server.
 	pResp, err := client.Post(consoleSrv.URL+"/api/v1/buckets/web-files/objects/presign", "application/json", strings.NewReader(`{"key":"hello.txt","method":"GET","expires_seconds":300}`))
 	if err != nil || pResp.StatusCode != http.StatusOK {
 		t.Fatalf("presign failed: status=%v err=%v", pResp, err)
@@ -147,8 +211,51 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 		t.Fatalf("unexpected presigned payload: %q", string(dlBytes))
 	}
 
-	// Admin creates regular user and verifies SPA index serves cleanly.
-	uResp, err := client.Post(consoleSrv.URL+"/api/v1/users", "application/json", strings.NewReader(`{"username":"maria","email":"maria@kloud.local","password":"password123","role":"user"}`))
+	// Prometheus /metrics endpoint.
+	mResp, err := client.Get(consoleSrv.URL + "/metrics")
+	if err != nil || mResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics failed: status=%v err=%v", mResp, err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if !strings.Contains(string(mBody), "kloud_storage_buckets_total") {
+		t.Fatalf("missing prometheus gauge in /metrics")
+	}
+
+	// System health, maintenance triggers, and audit logs.
+	hResp, err := client.Get(consoleSrv.URL + "/api/v1/admin/system/health")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("system health failed: status=%v err=%v", hResp, err)
+	}
+	_ = hResp.Body.Close()
+
+	lcResp, err := client.Post(consoleSrv.URL+"/api/v1/admin/maintenance/lifecycle", "application/json", nil)
+	if err != nil || lcResp.StatusCode != http.StatusOK {
+		t.Fatalf("run lifecycle failed: status=%v err=%v", lcResp, err)
+	}
+	_ = lcResp.Body.Close()
+
+	gcResp, err := client.Post(consoleSrv.URL+"/api/v1/admin/maintenance/gc", "application/json", nil)
+	if err != nil || gcResp.StatusCode != http.StatusOK {
+		t.Fatalf("run gc failed: status=%v err=%v", gcResp, err)
+	}
+	_ = gcResp.Body.Close()
+
+	alResp, err := client.Get(consoleSrv.URL + "/api/v1/audit-logs?bucket=web-files")
+	if err != nil || alResp.StatusCode != http.StatusOK {
+		t.Fatalf("audit logs failed: status=%v err=%v", alResp, err)
+	}
+	var alData struct {
+		Logs []model.AuditLog `json:"logs"`
+	}
+	_ = json.NewDecoder(alResp.Body).Decode(&alData)
+	_ = alResp.Body.Close()
+	if len(alData.Logs) < 3 {
+		t.Fatalf("expected audit logs >= 3, got %d", len(alData.Logs))
+	}
+
+	// Admin creates regular user with quota.
+	uResp, err := client.Post(consoleSrv.URL+"/api/v1/users", "application/json", strings.NewReader(`{"username":"maria","email":"maria@kloud.local","password":"password123","role":"user","quota_bytes":1048576}`))
 	if err != nil || uResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create user failed: status=%v err=%v", uResp, err)
 	}

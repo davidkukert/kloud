@@ -174,3 +174,62 @@ func TestAWSChunkedReader(t *testing.T) {
 		})
 	}
 }
+
+func TestAWSChunkedSignatureVerification(t *testing.T) {
+	signingKey := DeriveSigningKey("secretKey123", "20261231", "us-east-1", ServiceS3)
+	amzDate := "20261231T000000Z"
+	scope := "20261231/us-east-1/s3/aws4_request"
+	seedSig := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	signChunk := func(prevSig, data string) string {
+		sts := strings.Join([]string{
+			"AWS4-HMAC-SHA256-PAYLOAD",
+			amzDate,
+			scope,
+			prevSig,
+			EmptyPayloadHash,
+			sha256Hex([]byte(data)),
+		}, "\n")
+		return fmt.Sprintf("%x", hmacSHA256(signingKey, sts))
+	}
+
+	c1 := "hello "
+	c2 := "signed kloud!"
+	s1 := signChunk(seedSig, c1)
+	s2 := signChunk(s1, c2)
+	s3 := signChunk(s2, "")
+
+	stream := fmt.Sprintf("%x;chunk-signature=%s\r\n%s\r\n%x;chunk-signature=%s\r\n%s\r\n0;chunk-signature=%s\r\n\r\n",
+		len(c1), s1, c1,
+		len(c2), s2, c2,
+		s3,
+	)
+
+	cfg := ChunkVerifyConfig{
+		VerifySignatures: true,
+		SigningKey:       signingKey,
+		AmzDate:          amzDate,
+		Scope:            scope,
+		SeedSignature:    seedSig,
+	}
+
+	got, err := io.ReadAll(NewAWSChunkedReaderWithVerify(strings.NewReader(stream), cfg))
+	if err != nil {
+		t.Fatalf("expected valid signed chunks, got error: %v", err)
+	}
+	if string(got) != c1+c2 {
+		t.Fatalf("decoded mismatch: got %q want %q", string(got), c1+c2)
+	}
+
+	// Tamper chunk payload byte -> must fail with ErrChunkSignatureMismatch.
+	tampered := strings.Replace(stream, "signed kloud!", "signed Xloud!", 1)
+	if _, err := io.ReadAll(NewAWSChunkedReaderWithVerify(strings.NewReader(tampered), cfg)); err != ErrChunkSignatureMismatch {
+		t.Fatalf("expected ErrChunkSignatureMismatch for tampered payload, got %v", err)
+	}
+
+	// Tamper terminating 0-chunk signature -> must fail with ErrChunkSignatureMismatch.
+	badEnd := strings.Replace(stream, s3, strings.Repeat("a", len(s3)), 1)
+	if _, err := io.ReadAll(NewAWSChunkedReaderWithVerify(strings.NewReader(badEnd), cfg)); err != ErrChunkSignatureMismatch {
+		t.Fatalf("expected ErrChunkSignatureMismatch for bad end chunk sig, got %v", err)
+	}
+}

@@ -22,10 +22,11 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Username string `json:"username"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		Role     string `json:"role"`
+		Username   string `json:"username"`
+		Email      string `json:"email"`
+		Password   string `json:"password"`
+		Role       string `json:"role"`
+		QuotaBytes int64  `json:"quota_bytes"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -45,6 +46,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "perfil deve ser admin ou user")
 		return
 	}
+	if req.QuotaBytes < 0 {
+		writeJSONError(w, http.StatusBadRequest, "cota não pode ser negativa")
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar hash da senha")
@@ -57,6 +62,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		PasswordHash: string(hash),
 		Role:         role,
 		IsActive:     true,
+		QuotaBytes:   req.QuotaBytes,
 	}
 	if err := s.svc.Users.CreateUser(r.Context(), u); err != nil {
 		if errors.Is(err, repo.ErrAlreadyExists) {
@@ -77,9 +83,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role     *string `json:"role"`
-		IsActive *bool   `json:"is_active"`
-		Password *string `json:"password"`
+		Role       *string `json:"role"`
+		IsActive   *bool   `json:"is_active"`
+		Password   *string `json:"password"`
+		QuotaBytes *int64  `json:"quota_bytes"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -91,6 +98,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Role != nil && *req.Role != model.RoleAdmin && *req.Role != model.RoleUser {
 		writeJSONError(w, http.StatusBadRequest, "perfil inválido")
+		return
+	}
+	if req.QuotaBytes != nil && *req.QuotaBytes < 0 {
+		writeJSONError(w, http.StatusBadRequest, "cota não pode ser negativa")
 		return
 	}
 	var pwHash *string
@@ -107,7 +118,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		h := string(hash)
 		pwHash = &h
 	}
-	updated, err := s.svc.Users.UpdateUser(r.Context(), id, req.Role, req.IsActive, pwHash)
+	updated, err := s.svc.Users.UpdateUser(r.Context(), id, req.Role, req.IsActive, pwHash, req.QuotaBytes)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "usuário não encontrado")

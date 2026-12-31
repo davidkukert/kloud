@@ -457,8 +457,13 @@ func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.", "/"+bucketName)
+			return
+		}
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
@@ -474,6 +479,15 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 	result := deleteResultXML{XMLNS: s3XMLNS}
 	for _, obj := range req.Objects {
 		if obj.Key == "" {
+			continue
+		}
+		if !s.svc.AuthorizeS3Action(user, bucket, "s3:DeleteObject", obj.Key, clientIP(r), "") {
+			result.Errors = append(result.Errors, deleteErrorXML{
+				Key:       obj.Key,
+				VersionId: obj.VersionId,
+				Code:      "AccessDenied",
+				Message:   "Access Denied",
+			})
 			continue
 		}
 		delRes, err := s.svc.DeleteObject(r.Context(), bucket, obj.Key, obj.VersionId)
@@ -504,7 +518,7 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 	writeXML(w, http.StatusOK, result)
 }
 
-func (s *Server) loadBucketForRead(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) (*model.Bucket, error) {
+func (s *Server) loadBucketForAction(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, action, key, prefix string) (*model.Bucket, error) {
 	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
@@ -514,32 +528,19 @@ func (s *Server) loadBucketForRead(w http.ResponseWriter, r *http.Request, user 
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return nil, err
 	}
-	if !service.CanReadBucket(user, bucket) {
+	if !s.svc.AuthorizeS3Action(user, bucket, action, key, clientIP(r), prefix) {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return nil, service.ErrForbidden
 	}
 	return bucket, nil
 }
 
+func (s *Server) loadBucketForRead(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) (*model.Bucket, error) {
+	return s.loadBucketForAction(w, r, user, bucketName, "s3:ListBucket", "", r.URL.Query().Get("prefix"))
+}
+
 func (s *Server) loadBucketForWrite(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) (*model.Bucket, error) {
-	if user == nil {
-		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
-		return nil, service.ErrForbidden
-	}
-	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
-	if err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
-			writeS3Error(w, r, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.", "/"+bucketName)
-			return nil, err
-		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
-		return nil, err
-	}
-	if !service.CanWriteBucket(user, bucket) {
-		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
-		return nil, service.ErrForbidden
-	}
-	return bucket, nil
+	return s.loadBucketForAction(w, r, user, bucketName, "s3:PutBucketPolicy", "", "")
 }
 
 func parseMaxKeys(raw string, fallback int) int {
