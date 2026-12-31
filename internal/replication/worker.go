@@ -22,10 +22,26 @@ import (
 // Worker replicates objects asynchronously to local buckets or remote S3-compatible providers.
 type Worker struct {
 	svc *service.StorageService
+	sem chan struct{}
 }
 
 func NewWorker(svc *service.StorageService) *Worker {
-	return &Worker{svc: svc}
+	return &Worker{
+		svc: svc,
+		sem: make(chan struct{}, 16),
+	}
+}
+
+func (w *Worker) acquireSlot() (func(), bool) {
+	if w.sem == nil {
+		return func() {}, true
+	}
+	select {
+	case w.sem <- struct{}{}:
+		return func() { <-w.sem }, true
+	default:
+		return nil, false
+	}
 }
 
 // NotifyPut triggers async replication for all matching active rules on srcBucket.
@@ -33,7 +49,13 @@ func (w *Worker) NotifyPut(srcBucket *model.Bucket, key string) {
 	if w == nil || srcBucket == nil || w.svc.Replication == nil {
 		return
 	}
+	release, ok := w.acquireSlot()
+	if !ok {
+		slog.Warn("replication queue saturated, dropping async put task", "bucket", srcBucket.Name, "key", key)
+		return
+	}
 	go func() {
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		rules, err := w.svc.Replication.ListRulesByBucket(ctx, srcBucket.ID)
@@ -63,7 +85,13 @@ func (w *Worker) NotifyDelete(srcBucket *model.Bucket, key string) {
 	if w == nil || srcBucket == nil || w.svc.Replication == nil {
 		return
 	}
+	release, ok := w.acquireSlot()
+	if !ok {
+		slog.Warn("replication queue saturated, dropping async delete task", "bucket", srcBucket.Name, "key", key)
+		return
+	}
 	go func() {
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 		defer cancel()
 		rules, err := w.svc.Replication.ListRulesByBucket(ctx, srcBucket.ID)
@@ -128,10 +156,13 @@ func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, r
 		if err != nil {
 			return fmt.Errorf("destination bucket %q: %w", rule.DestBucket, err)
 		}
+		if dstBucket.ID == srcBucket.ID {
+			return nil
+		}
 		if dstBucket.BillingOrgID() != srcBucket.BillingOrgID() {
 			return service.ErrForbidden
 		}
-		_, err = w.svc.CopyObjectWithOptions(ctx, obj, dstBucket, obj.Key, obj.ContentType, obj.UserMetadata, obj.Tags, dstBucket.DefaultEncryption)
+		_, err = w.svc.CopyObjectWithOptions(service.WithSkipReplication(ctx), obj, dstBucket, obj.Key, obj.ContentType, obj.UserMetadata, obj.Tags, dstBucket.DefaultEncryption)
 		return err
 	}
 
@@ -162,10 +193,13 @@ func (w *Worker) replicateOneDelete(ctx context.Context, srcBucket *model.Bucket
 		if err != nil {
 			return err
 		}
+		if dstBucket.ID == srcBucket.ID {
+			return nil
+		}
 		if dstBucket.BillingOrgID() != srcBucket.BillingOrgID() {
 			return service.ErrForbidden
 		}
-		_, err = w.svc.DeleteObject(ctx, dstBucket, key, "")
+		_, err = w.svc.DeleteObject(service.WithSkipReplication(ctx), dstBucket, key, "")
 		return err
 	}
 	client, err := w.buildRemoteClient(ctx, rule)

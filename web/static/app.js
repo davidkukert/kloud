@@ -2640,7 +2640,7 @@ async function renderDrawerDetails() {
   } else if (canPreviewAudio(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><audio class="audio-player" controls preload="metadata" src="${inlineUrl}"></audio></div>`;
   } else if (canPreviewPDF(obj.content_type)) {
-    previewHtml = `<div class="preview-box"><iframe src="${inlineUrl}" sandbox="" referrerpolicy="no-referrer" title="${escapeHtml(obj.key)}"></iframe></div>`;
+    previewHtml = `<div class="preview-box"><iframe src="${inlineUrl}" referrerpolicy="no-referrer" title="${escapeHtml(obj.key)}"></iframe></div>`;
   } else if (canPreviewText(obj.content_type, obj.key) && obj.size <= 512 * 1024) {
     previewHtml = `<div class="preview-box"><pre id="text-preview-slot">Carregando prévia...</pre></div>`;
   }

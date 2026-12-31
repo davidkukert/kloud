@@ -419,7 +419,8 @@ func TestConsole2FAAndLoginRateLimit(t *testing.T) {
 	}
 
 	// Enable 2FA with computed TOTP code.
-	code, err := crypto.ComputeTOTP(setupData.Secret, time.Now())
+	totpNow := time.Now()
+	code, err := crypto.ComputeTOTP(setupData.Secret, totpNow)
 	if err != nil {
 		t.Fatalf("ComputeTOTP: %v", err)
 	}
@@ -447,8 +448,8 @@ func TestConsole2FAAndLoginRateLimit(t *testing.T) {
 		t.Fatalf("expected mfa_required=true")
 	}
 
-	// Login with valid TOTP -> authenticated.
-	code, err = crypto.ComputeTOTP(setupData.Secret, time.Now())
+	// Login with valid TOTP from the next step (enable consumed current step) -> authenticated.
+	code, err = crypto.ComputeTOTP(setupData.Secret, totpNow.Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("ComputeTOTP: %v", err)
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,10 +23,24 @@ import (
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/policy"
 	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/storage"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
+
+type skipReplicationCtxKey struct{}
+
+// WithSkipReplication returns a context that suppresses async replication notifications.
+func WithSkipReplication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipReplicationCtxKey{}, true)
+}
+
+// SkipReplication reports whether async replication should be skipped for ctx.
+func SkipReplication(ctx context.Context) bool {
+	v, _ := ctx.Value(skipReplicationCtxKey{}).(bool)
+	return v
+}
 
 var (
 	ErrForbidden          = errors.New("forbidden")
@@ -40,6 +55,8 @@ var (
 	ErrInvalidPartOrder   = errors.New("invalid part order")
 	ErrInvalidPartETag    = errors.New("invalid part etag")
 	ErrDeleteMarker       = errors.New("object is delete marker")
+	ErrBadDigest          = errors.New("content-md5 mismatch")
+	ErrSHA256Mismatch     = errors.New("x-amz-content-sha256 mismatch")
 
 	bucketNameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	ipv4Re          = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
@@ -314,8 +331,8 @@ func CheckAccessKeyScope(ak *model.AccessKey, action, bucketName, key, prefix st
 			if !strings.HasPrefix(prefix, ak.AllowedPrefix) {
 				return false
 			}
-		case "s3:GetBucketLocation":
-			// Allowed so SDK clients can resolve bucket region.
+		case "s3:GetBucketLocation", "s3:HeadBucket":
+			// Allowed so SDK clients can resolve bucket region and existence.
 		default:
 			if key == "" || !strings.HasPrefix(key, ak.AllowedPrefix) {
 				return false
@@ -329,7 +346,7 @@ func CheckAccessKeyScope(ak *model.AccessKey, action, bucketName, key, prefix st
 	if perm == model.KeyPermRead && !isReadOnlyAction(action) {
 		return false
 	}
-	if perm == model.KeyPermWrite && isReadOnlyAction(action) && action != "s3:ListBucket" && action != "s3:GetBucketLocation" {
+	if perm == model.KeyPermWrite && isReadOnlyAction(action) && action != "s3:ListBucket" && action != "s3:GetBucketLocation" && action != "s3:HeadBucket" {
 		return false
 	}
 	return true
@@ -343,13 +360,17 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 	if ak != nil && !CheckAccessKeyScope(ak, action, bucket.Name, key, prefix) {
 		return false
 	}
+	effectiveAction := action
+	if effectiveAction == "s3:HeadBucket" {
+		effectiveAction = "s3:ListBucket"
+	}
 	isPlatformAdmin := user != nil && user.IsActive && user.Role == model.RoleAdmin
 	if !isPlatformAdmin && ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil && bucket.OrgID != uuid.Nil && *ak.OrgID != bucket.OrgID {
 		return false
 	}
 	memberRole := s.BucketMemberRole(context.Background(), user, bucket)
 	isBucketAdmin := isPlatformAdmin || memberRole == model.OrgRoleOwner || memberRole == model.OrgRoleAdmin
-	isPolicyAdmin := action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy" || action == "s3:GetBucketPolicy" || action == "s3:DeleteBucket"
+	isPolicyAdmin := effectiveAction == "s3:PutBucketPolicy" || effectiveAction == "s3:DeleteBucketPolicy" || effectiveAction == "s3:GetBucketPolicy" || effectiveAction == "s3:DeleteBucket"
 	if isBucketAdmin && isPolicyAdmin {
 		return true
 	}
@@ -359,7 +380,7 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 		if err := json.Unmarshal(bucket.PolicyJSON, &doc); err == nil {
 			dec := policy.Evaluate(&doc, policy.EvalRequest{
 				User:       user,
-				Action:     action,
+				Action:     effectiveAction,
 				BucketName: bucket.Name,
 				ObjectKey:  key,
 				RemoteIP:   remoteIP,
@@ -377,13 +398,13 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 	if isBucketAdmin {
 		return true
 	}
-	if memberRole == model.OrgRoleDeveloper && isDeveloperS3Action(action) {
+	if memberRole == model.OrgRoleDeveloper && isDeveloperS3Action(effectiveAction) {
 		return true
 	}
-	if memberRole == model.OrgRoleViewer && isReadOnlyAction(action) {
+	if memberRole == model.OrgRoleViewer && isReadOnlyAction(effectiveAction) {
 		return true
 	}
-	if bucket.IsPublic && isReadOnlyAction(action) {
+	if bucket.IsPublic && isReadOnlyAction(effectiveAction) {
 		return true
 	}
 	return false
@@ -407,7 +428,7 @@ func isDeveloperS3Action(action string) bool {
 func isReadOnlyAction(action string) bool {
 	switch action {
 	case "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging",
-		"s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation",
+		"s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:HeadBucket",
 		"s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:GetBucketObjectLockConfiguration":
 		return true
 	default:
@@ -622,7 +643,7 @@ func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.U
 		if user.Role != model.RoleAdmin && owner.ID != user.ID {
 			return "", "", ErrForbidden
 		}
-		if !ak.IsActive || !owner.IsActive {
+		if !ak.IsActive || !owner.IsActive || (ak.ExpiresAt != nil && time.Now().UTC().After(*ak.ExpiresAt)) {
 			return "", "", ErrForbidden
 		}
 		sec, err := s.Cipher.Decrypt(ak.SecretKeyEnc)
@@ -731,17 +752,17 @@ func (s *StorageService) PutObjectFull(ctx context.Context, bucket *model.Bucket
 	if err != nil {
 		return nil, nil, err
 	}
-	s.emitObjectCreated(bucket, ver, "s3:ObjectCreated:Put")
+	s.emitObjectCreated(ctx, bucket, ver, "s3:ObjectCreated:Put")
 	return ver, wr, nil
 }
 
 func (s *StorageService) isSharedBlob(ctx context.Context, storageKey string) bool {
-	refs, err := s.Objects.ListReferencedStorageKeys(ctx)
+	exists, err := s.Objects.HasStorageKeyReference(ctx, storageKey)
 	if err != nil {
-		return false
+		// Fail safe: never delete a blob when reference status cannot be verified.
+		return true
 	}
-	_, ok := refs[storageKey]
-	return ok
+	return exists
 }
 
 func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey, comp, retMode string, retainUntil *time.Time, legalHold bool) (*model.ObjectVersion, *storage.WriteResult, error) {
@@ -767,6 +788,9 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 	if err != nil {
 		if !s.isSharedBlob(ctx, wr.StorageKey) {
 			_ = s.Store.Delete(wr.StorageKey)
+		}
+		if errors.Is(err, repo.ErrObjectLocked) {
+			return nil, nil, ErrObjectLocked
 		}
 		return nil, nil, err
 	}
@@ -818,7 +842,7 @@ func (s *StorageService) CopyObjectWithOptions(ctx context.Context, src *model.O
 	if err != nil {
 		return nil, err
 	}
-	s.emitObjectCreated(dstBucket, ver, "s3:ObjectCreated:Copy")
+	s.emitObjectCreated(ctx, dstBucket, ver, "s3:ObjectCreated:Copy")
 	return ver, nil
 }
 
@@ -848,23 +872,11 @@ func (s *StorageService) DeleteObject(ctx context.Context, bucket *model.Bucket,
 }
 
 func (s *StorageService) DeleteObjectWithBypass(ctx context.Context, bucket *model.Bucket, key, versionID string, bypassGovernance bool) (*repo.DeleteObjectResult, error) {
-	if versionID != "" {
-		if existing, err := s.Objects.GetObjectByVersion(ctx, bucket.ID, key, versionID); err == nil && !existing.IsDeleteMarker {
-			if existing.LegalHold {
-				return nil, ErrObjectLocked
-			}
-			if existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
-				if existing.RetentionMode == model.RetentionCompliance {
-					return nil, ErrObjectLocked
-				}
-				if existing.RetentionMode == model.RetentionGovernance && !bypassGovernance {
-					return nil, ErrObjectLocked
-				}
-			}
-		}
-	}
-	res, err := s.Objects.DeleteObjectVersion(ctx, bucket.ID, key, versionID)
+	res, err := s.Objects.DeleteObjectVersionWithBypass(ctx, bucket.ID, key, versionID, bypassGovernance)
 	if err != nil {
+		if errors.Is(err, repo.ErrObjectLocked) {
+			return nil, ErrObjectLocked
+		}
 		return nil, err
 	}
 	if res.ObsoleteStorageKey != "" {
@@ -878,7 +890,7 @@ func (s *StorageService) DeleteObjectWithBypass(ctx context.Context, bucket *mod
 			VersionID: res.VersionID,
 		})
 	}
-	if s.Replicator != nil && res.Found {
+	if s.Replicator != nil && res.Found && !SkipReplication(ctx) {
 		s.Replicator.NotifyDelete(bucket, key)
 	}
 	return res, nil
@@ -931,6 +943,10 @@ func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *m
 }
 
 func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader) (*model.MultipartPart, error) {
+	return s.UploadPartWithChecksum(ctx, bucket, key, uploadID, partNumber, r, "", "")
+}
+
+func (s *StorageService) UploadPartWithChecksum(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader, contentMD5, contentSHA256 string) (*model.MultipartPart, error) {
 	if partNumber < 1 || partNumber > 10000 {
 		return nil, ErrInvalidInput
 	}
@@ -941,10 +957,39 @@ func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, k
 	if err != nil {
 		return nil, err
 	}
+	if md5Header := strings.TrimSpace(contentMD5); md5Header != "" {
+		expectedRaw, decErr := base64.StdEncoding.DecodeString(md5Header)
+		if decErr != nil || hex.EncodeToString(expectedRaw) != wr.ETag {
+			_ = s.Store.Delete(wr.StorageKey)
+			return nil, ErrBadDigest
+		}
+	}
+	if shaHeader := strings.TrimSpace(contentSHA256); shaHeader != "" &&
+		shaHeader != s3auth.UnsignedPayload && !strings.HasPrefix(shaHeader, "STREAMING-") {
+		if !strings.EqualFold(shaHeader, wr.SHA256Hex) {
+			_ = s.Store.Delete(wr.StorageKey)
+			return nil, ErrSHA256Mismatch
+		}
+	}
+	existingSize, _ := s.Multipart.GetMultipartPartSize(ctx, uploadID, partNumber)
 	pending, _ := s.Multipart.TotalPendingPartBytesForBucket(ctx, bucket.ID)
-	if err := s.CheckQuota(ctx, bucket, pending+wr.Size, 0); err != nil {
+	netPending := pending - existingSize + wr.Size
+	if netPending < 0 {
+		netPending = 0
+	}
+	if err := s.CheckQuota(ctx, bucket, netPending, 0); err != nil {
 		_ = s.Store.Delete(wr.StorageKey)
 		return nil, err
+	}
+	if s.Billing != nil {
+		netDelta := wr.Size - existingSize
+		if netDelta < 0 {
+			netDelta = 0
+		}
+		if err := s.Billing.CheckAccess(ctx, bucket.BillingOrgID(), "write", netDelta); err != nil {
+			_ = s.Store.Delete(wr.StorageKey)
+			return nil, err
+		}
 	}
 	part := &model.MultipartPart{
 		UploadID:   uploadID,
@@ -1032,7 +1077,7 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 
 	_ = s.Multipart.DeleteMultipartUpload(ctx, uploadID)
 	_ = s.Store.CleanupMultipart(uploadID)
-	s.emitObjectCreated(bucket, ver, "s3:ObjectCreated:CompleteMultipartUpload")
+	s.emitObjectCreated(ctx, bucket, ver, "s3:ObjectCreated:CompleteMultipartUpload")
 	return ver, nil
 }
 
@@ -1047,7 +1092,7 @@ func (s *StorageService) AbortMultipart(ctx context.Context, bucket *model.Bucke
 	return nil
 }
 
-func (s *StorageService) emitObjectCreated(bucket *model.Bucket, ver *model.ObjectVersion, eventName string) {
+func (s *StorageService) emitObjectCreated(ctx context.Context, bucket *model.Bucket, ver *model.ObjectVersion, eventName string) {
 	if ver == nil {
 		return
 	}
@@ -1062,7 +1107,7 @@ func (s *StorageService) emitObjectCreated(bucket *model.Bucket, ver *model.Obje
 			Metadata:  ver.UserMetadata,
 		})
 	}
-	if s.Replicator != nil {
+	if s.Replicator != nil && !SkipReplication(ctx) {
 		s.Replicator.NotifyPut(bucket, ver.Key)
 	}
 }

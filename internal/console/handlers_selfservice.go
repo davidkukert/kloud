@@ -21,8 +21,25 @@ import (
 var signupUsernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,40}$`)
 
 func isValidEmail(raw string) bool {
-	addr, err := mail.ParseAddress(strings.TrimSpace(raw))
-	return err == nil && strings.Contains(addr.Address, "@")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 254 {
+		return false
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n<>,;") {
+		return false
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil || addr.Name != "" || !strings.EqualFold(addr.Address, trimmed) {
+		return false
+	}
+	local, domain, ok := strings.Cut(trimmed, "@")
+	if !ok || local == "" || len(local) > 64 || domain == "" {
+		return false
+	}
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	return true
 }
 
 func (s *Server) issueAuthToken(ctx context.Context, userID uuid.UUID, purpose string, ttl time.Duration) (string, error) {
@@ -76,7 +93,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	limitKey := "reg:" + s.realIP(r)
-	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+	if allowed, retryAfter := s.regLimiter.Allow(limitKey, now); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de cadastro; aguarde alguns minutos")
 		return
@@ -105,6 +122,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.regLimiter.RecordFailure(limitKey, now)
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao processar senha")
@@ -120,7 +139,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		IsActive:      true,
 	}
 	if err := s.svc.Users.CreateUser(r.Context(), u); err != nil {
-		s.loginLimiter.RecordFailure(limitKey, now)
 		if errors.Is(err, repo.ErrAlreadyExists) {
 			writeJSONError(w, http.StatusConflict, "usuário ou e-mail já cadastrado")
 			return
@@ -331,15 +349,24 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "a nova senha deve ter pelo menos 8 caracteres")
 		return
 	}
+	now := time.Now()
+	limitKey := "pwd:" + user.ID.String()
+	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas incorretas; aguarde alguns minutos")
+		return
+	}
 	fresh, err := s.svc.Users.GetUserByID(r.Context(), user.ID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar usuário")
 		return
 	}
 	if bcrypt.CompareHashAndPassword([]byte(fresh.PasswordHash), []byte(req.CurrentPassword)) != nil {
+		s.loginLimiter.RecordFailure(limitKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "senha atual incorreta")
 		return
 	}
+	s.loginLimiter.Reset(limitKey)
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao processar senha")

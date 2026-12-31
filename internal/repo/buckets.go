@@ -427,11 +427,20 @@ func (r *BucketRepo) GetStats(ctx context.Context, user *model.User) (*model.Sta
 		return st, err
 	}
 	err := r.pool.QueryRow(ctx, `
+		WITH accessible AS (
+			SELECT b.id FROM buckets b
+			WHERE (b.owner_id = $1 AND (b.org_id IS NULL OR b.org_id = b.owner_id))
+			   OR EXISTS (
+			       SELECT 1 FROM organization_members m
+			       WHERE m.org_id = b.org_id AND m.user_id = $1
+			         AND m.role IN ('owner', 'admin', 'developer', 'viewer')
+			   )
+		)
 		SELECT
-			(SELECT COUNT(*) FROM buckets WHERE owner_id = $1),
-			(SELECT COUNT(*) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.owner_id = $1 AND o.is_latest = true AND o.is_delete_marker = false),
-			(SELECT COUNT(*) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.owner_id = $1),
-			(SELECT COALESCE(SUM(o.size), 0) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.owner_id = $1 AND o.is_delete_marker = false),
+			(SELECT COUNT(*) FROM accessible),
+			(SELECT COUNT(*) FROM objects o WHERE o.bucket_id IN (SELECT id FROM accessible) AND o.is_latest = true AND o.is_delete_marker = false),
+			(SELECT COUNT(*) FROM objects o WHERE o.bucket_id IN (SELECT id FROM accessible)),
+			(SELECT COALESCE(SUM(o.size), 0) FROM objects o WHERE o.bucket_id IN (SELECT id FROM accessible) AND o.is_delete_marker = false),
 			(SELECT COUNT(*) FROM access_keys WHERE user_id = $1)
 	`, user.ID).Scan(&st.BucketCount, &st.ObjectCount, &st.VersionCount, &st.TotalSize, &st.AccessKeyCount)
 	return st, err

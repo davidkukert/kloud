@@ -55,6 +55,7 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSON(r, &req)
 
 	targetUserID := user.ID
+	targetUsername := user.Username
 	if req.UserID != "" && user.Role == model.RoleAdmin {
 		parsed, err := uuid.Parse(req.UserID)
 		if err != nil {
@@ -62,6 +63,14 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetUserID = parsed
+		if targetUserID != user.ID {
+			tu, err := s.svc.Users.GetUserByID(r.Context(), targetUserID)
+			if err != nil {
+				writeJSONError(w, http.StatusNotFound, "usuário alvo não encontrado")
+				return
+			}
+			targetUsername = tu.Username
+		}
 	}
 
 	targetOrgID := targetUserID
@@ -115,7 +124,7 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar chave de acesso")
 		return
 	}
-	key.Username = user.Username
+	key.Username = targetUsername
 	s.recordConsoleAudit(r, "CreateAccessKey", "", key.AccessKeyID, http.StatusCreated)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"access_key":        key,
@@ -145,6 +154,18 @@ func (s *Server) handleUpdateAccessKey(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
+	}
+	if req.IsActive && existing.OrgID != nil && *existing.OrgID != uuid.Nil && *existing.OrgID != existing.UserID {
+		canReactivate := user.Role == model.RoleAdmin
+		if !canReactivate && s.svc.Orgs != nil {
+			if role, rerr := s.svc.Orgs.GetMemberRole(r.Context(), *existing.OrgID, user.ID); rerr == nil && model.OrgRoleCanManageMembers(role) {
+				canReactivate = true
+			}
+		}
+		if !canReactivate {
+			writeJSONError(w, http.StatusForbidden, "apenas administradores da organização podem reativar esta chave")
+			return
+		}
 	}
 	updated, err := s.svc.Users.UpdateAccessKeyActive(r.Context(), id, req.IsActive)
 	if err != nil {

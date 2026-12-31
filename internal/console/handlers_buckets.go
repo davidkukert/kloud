@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"path"
@@ -276,7 +277,8 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 	if search := strings.TrimSpace(q.Get("search")); search != "" {
 		out, err := s.svc.Objects.SearchObjects(r.Context(), b.ID, q.Get("prefix"), search, maxKeys)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			slog.Error("falha ao pesquisar objetos", "bucket", b.Name, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao pesquisar objetos")
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -328,7 +330,8 @@ func (s *Server) handleListVersions(w http.ResponseWriter, r *http.Request) {
 		VersionIDMarker: q.Get("version_id_marker"),
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		slog.Error("falha ao listar versões", "bucket", b.Name, "err", err)
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar versões")
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -412,11 +415,17 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 
 	obj, _, err := s.svc.PutObject(r.Context(), b, key, file, contentType, map[string]string{})
 	if err != nil {
-		if errors.Is(err, service.ErrQuotaExceeded) {
+		switch {
+		case errors.Is(err, service.ErrQuotaExceeded):
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
-			return
+		case errors.Is(err, storage.ErrMaxUploadSizeExceeded):
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "arquivo excede o limite máximo de upload")
+		case errors.Is(err, service.ErrObjectLocked):
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+		default:
+			slog.Error("falha ao gravar objeto", "bucket", b.Name, "key", key, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao gravar objeto")
 		}
-		writeJSONError(w, http.StatusInternalServerError, "falha ao gravar objeto: "+err.Error())
 		return
 	}
 	if s.svc.Billing != nil {
@@ -438,6 +447,9 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", 0) {
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 	}
@@ -455,6 +467,11 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, _, err := s.svc.PutObject(r.Context(), b, folderKey, bytes.NewReader(nil), "application/x-directory", map[string]string{})
 	if err != nil {
+		if errors.Is(err, service.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+			return
+		}
+		slog.Error("falha ao criar pasta", "bucket", b.Name, "key", folderKey, "err", err)
 		writeJSONError(w, http.StatusInternalServerError, "falha ao criar pasta")
 		return
 	}
@@ -522,7 +539,12 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	if formattedDisp == "" {
 		formattedDisp = disposition
 	}
-	w.Header().Set("Content-Security-Policy", "sandbox")
+	baseCT, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(obj.ContentType)), ";")
+	if disposition == "inline" && strings.TrimSpace(baseCT) == "application/pdf" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; object-src 'self'; frame-ancestors 'self'")
+	} else {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
 	w.Header().Set("Content-Type", obj.ContentType)
 	w.Header().Set("Content-Disposition", formattedDisp)
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -617,6 +639,9 @@ func (s *Server) handleObjectThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "read", 0) {
+		return
+	}
 	key := r.URL.Query().Get("key")
 	if key == "" {
 		writeJSONError(w, http.StatusBadRequest, "parâmetro key obrigatório")
@@ -676,6 +701,20 @@ func (s *Server) handleUpdateObjectMetadata(w http.ResponseWriter, r *http.Reque
 	}
 	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
 		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
+		return
+	}
+	var existing *model.ObjectVersion
+	if req.VersionID != "" {
+		existing, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID)
+	} else {
+		existing, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key)
+	}
+	if err != nil || existing.IsDeleteMarker {
+		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+		return
+	}
+	if existing.LegalHold || (existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) && (existing.RetentionMode == model.RetentionCompliance || existing.RetentionMode == model.RetentionGovernance)) {
+		writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
 		return
 	}
 	ct := strings.TrimSpace(req.ContentType)
@@ -900,10 +939,13 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "origem e destino são iguais")
 		case errors.Is(err, service.ErrQuotaExceeded):
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida no destino")
+		case errors.Is(err, service.ErrObjectLocked):
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
 		case errors.Is(err, repo.ErrNotFound):
 			writeJSONError(w, http.StatusNotFound, "objeto de origem não encontrado")
 		default:
-			writeJSONError(w, http.StatusInternalServerError, "falha ao mover objeto: "+err.Error())
+			slog.Error("falha ao mover objeto", "src_bucket", srcBucket.Name, "dst_bucket", dstBucket.Name, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao mover objeto")
 		}
 		return
 	}
@@ -1247,6 +1289,9 @@ func (s *Server) handleMultipartInit(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", 0) {
+		return
+	}
 	var req struct {
 		Key         string `json:"key"`
 		ContentType string `json:"content_type"`
@@ -1313,11 +1358,19 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 	part, err := s.svc.UploadPart(r.Context(), b, key, uploadID, partNum, body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) || errors.Is(err, service.ErrQuotaExceeded) {
+		switch {
+		case errors.As(err, &maxErr), errors.Is(err, storage.ErrMaxUploadSizeExceeded), errors.Is(err, service.ErrQuotaExceeded):
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "parte excede o limite de upload ou cota de armazenamento")
-			return
+		case errors.Is(err, service.ErrPaymentRequired):
+			writeJSONError(w, http.StatusPaymentRequired, "conta suspensa por fatura vencida")
+		case errors.Is(err, service.ErrPlanLimitExceeded):
+			writeJSONError(w, http.StatusPaymentRequired, "limite do plano atingido")
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "upload não encontrado")
+		default:
+			slog.Error("falha ao enviar parte multipart", "bucket", b.Name, "key", key, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao enviar parte")
 		}
-		writeJSONError(w, http.StatusInternalServerError, "falha ao enviar parte")
 		return
 	}
 	if part.Size > incoming && !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", part.Size) {
@@ -1366,11 +1419,19 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 	}
 	ver, err := s.svc.CompleteMultipart(r.Context(), b, strings.TrimPrefix(req.Key, "/"), uploadID, refs)
 	if err != nil {
-		if errors.Is(err, service.ErrQuotaExceeded) {
+		switch {
+		case errors.Is(err, service.ErrQuotaExceeded):
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
-			return
+		case errors.Is(err, service.ErrObjectLocked):
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+		case errors.Is(err, service.ErrPartNotFound), errors.Is(err, service.ErrInvalidPartOrder), errors.Is(err, service.ErrInvalidPartETag):
+			writeJSONError(w, http.StatusBadRequest, "lista de partes inválida para finalizar o upload")
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "upload não encontrado")
+		default:
+			slog.Error("falha ao finalizar upload multipart", "bucket", b.Name, "upload_id", uploadID, "err", err)
+			writeJSONError(w, http.StatusBadRequest, "falha ao finalizar upload")
 		}
-		writeJSONError(w, http.StatusBadRequest, "falha ao finalizar upload: "+err.Error())
 		return
 	}
 	if s.svc.Billing != nil {

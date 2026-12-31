@@ -91,6 +91,13 @@ func (s *StorageService) ValidateDomainNotReserved(domain string) error {
 			}
 		}
 	}
+	if u, err := url.Parse(s.Cfg.S3PublicURL); err == nil {
+		if h := u.Hostname(); h != "" {
+			if err := checkReserved(h, "KLOUD_S3_PUBLIC_URL", false); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

@@ -3,6 +3,11 @@ package s3api_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"mime/multipart"
@@ -18,8 +23,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/replication"
+	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/google/uuid"
@@ -381,4 +389,340 @@ func TestS3Security_ResponseOverridesAndPostRedirectAndWormAndMultipartQuota(t *
 	}
 	// Ensure response body is cleanly readable/closed in case of unexpected non-nil error.
 	_ = io.Discard
+}
+
+func TestS3Security_Round2Regressions(t *testing.T) {
+	env := setupTestEnvWithConfig(t, func(c *config.Config) {
+		c.WebsiteDomain = "web.kloud.test"
+		c.MaxUploadSize = 512
+	})
+	ctx := context.Background()
+	adminCli := newClientForCreds(t, env.server.URL, env.adminAK, env.adminSK)
+
+	// 1. HeadBucket succeeds for both read and readwrite keys with AllowedPrefix.
+	for _, bName := range []string{"hb-allow", "hb-deny"} {
+		if _, err := adminCli.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bName)}); err != nil {
+			t.Fatalf("create %s: %v", bName, err)
+		}
+	}
+	for _, perm := range []string{model.KeyPermRead, model.KeyPermReadWrite} {
+		skObj, skPlain, err := env.svc.CreateScopedAccessKeyInOrg(ctx, env.admin.ID, env.admin.ID, "hb-"+perm, []string{"hb-allow"}, "allowed/", perm, nil)
+		if err != nil {
+			t.Fatalf("CreateScopedAccessKeyInOrg(%s): %v", perm, err)
+		}
+		scCli := newClientForCreds(t, env.server.URL, skObj.AccessKeyID, skPlain)
+		if _, err := scCli.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("hb-allow")}); err != nil {
+			t.Fatalf("perm=%s HeadBucket(hb-allow) failed: %v", perm, err)
+		}
+		if _, err := scCli.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("hb-deny")}); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Fatalf("perm=%s HeadBucket(hb-deny) expected 403, got %v", perm, err)
+		}
+		if _, err := scCli.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("hb-allow"), Prefix: aws.String("")}); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Fatalf("perm=%s ListObjectsV2(empty prefix) expected 403, got %v", perm, err)
+		}
+		if _, err := scCli.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("hb-allow"), Prefix: aws.String("allowed/")}); err != nil {
+			t.Fatalf("perm=%s ListObjectsV2(allowed/) failed: %v", perm, err)
+		}
+	}
+
+	// 2. PutBucketObjectLockConfiguration via S3 auto-enables versioning.
+	lockBkt := "s3-lock-auto"
+	if _, err := adminCli.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(lockBkt)}); err != nil {
+		t.Fatalf("create lockBkt: %v", err)
+	}
+	if _, err := adminCli.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
+		Bucket: aws.String(lockBkt),
+		ObjectLockConfiguration: &types.ObjectLockConfiguration{
+			ObjectLockEnabled: types.ObjectLockEnabledEnabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutObjectLockConfiguration: %v", err)
+	}
+	verOut, err := adminCli.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(lockBkt)})
+	if err != nil || verOut.Status != types.BucketVersioningStatusEnabled {
+		t.Fatalf("expected versioning auto-enabled after PutObjectLockConfiguration, got status=%q err=%v", verOut.Status, err)
+	}
+
+	// WORM lock blocks DeleteObject (without versionId) and PutObject overwrite in unversioned bucket.
+	unverBkt, err := env.svc.CreateBucket(ctx, "unver-worm", env.admin.ID, "us-east-1", false)
+	if err != nil {
+		t.Fatalf("create unverBkt: %v", err)
+	}
+	retainFuture := time.Now().UTC().Add(24 * time.Hour)
+	if _, _, err := env.svc.PutObjectFull(ctx, unverBkt, "keep.txt", strings.NewReader("immutable"), "text/plain", nil, nil, "", model.RetentionCompliance, &retainFuture, false); err != nil {
+		t.Fatalf("PutObjectFull compliance: %v", err)
+	}
+	if _, err := adminCli.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(unverBkt.Name), Key: aws.String("keep.txt")}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 deleting locked unversioned object without versionId, got %v", err)
+	}
+	if _, err := adminCli.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(unverBkt.Name), Key: aws.String("keep.txt"), Body: strings.NewReader("overwrite")}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 overwriting locked unversioned object, got %v", err)
+	}
+
+	// 3. Bucket Policy Deny on s3:DeleteObjectVersion blocks versioned deletes while allowing delete markers.
+	polBkt := "deny-delver"
+	if _, err := adminCli.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(polBkt)}); err != nil {
+		t.Fatalf("create polBkt: %v", err)
+	}
+	if _, err := adminCli.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket:                  aws.String(polBkt),
+		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled},
+	}); err != nil {
+		t.Fatalf("enable versioning on polBkt: %v", err)
+	}
+	putV, err := adminCli.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(polBkt), Key: aws.String("v.txt"), Body: strings.NewReader("v1")})
+	if err != nil {
+		t.Fatalf("put v.txt: %v", err)
+	}
+	polDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObjectVersion","Resource":"arn:aws:s3:::deny-delver/*"}]}`
+	if _, err := adminCli.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(polBkt), Policy: aws.String(polDoc)}); err != nil {
+		t.Fatalf("put policy: %v", err)
+	}
+	if _, err := adminCli.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(polBkt), Key: aws.String("v.txt"), VersionId: putV.VersionId}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on DeleteObject(versionId) denied by s3:DeleteObjectVersion, got %v", err)
+	}
+	bulkDel, err := adminCli.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: aws.String(polBkt),
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String("v.txt"), VersionId: putV.VersionId}}},
+	})
+	if err != nil || len(bulkDel.Errors) != 1 || aws.ToString(bulkDel.Errors[0].Code) != "AccessDenied" {
+		t.Fatalf("expected DeleteObjects(versionId) AccessDenied, got err=%v errors=%+v", err, bulkDel.Errors)
+	}
+	if _, err := adminCli.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(polBkt), Key: aws.String("v.txt")}); err != nil {
+		t.Fatalf("expected unversioned delete (delete marker) to succeed, got %v", err)
+	}
+
+	// 4. UploadPart rejects bad Content-MD5 and bad X-Amz-Content-Sha256; retry doesn't double-count quota.
+	mpBkt, err := env.svc.CreateBucketInOrg(ctx, "mp-round2", env.admin.ID, env.admin.ID, "us-east-1", false, false, "", 100)
+	if err != nil {
+		t.Fatalf("create mpBkt: %v", err)
+	}
+	mp, err := adminCli.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(mpBkt.Name), Key: aws.String("p.bin")})
+	if err != nil {
+		t.Fatalf("init mp: %v", err)
+	}
+	sendRawPart := func(body []byte, extraHeaders map[string]string) int {
+		u := env.server.URL + "/" + mpBkt.Name + "/p.bin?partNumber=1&uploadId=" + aws.ToString(mp.UploadId)
+		req, _ := http.NewRequest(http.MethodPut, u, bytes.NewReader(body))
+		sum := sha256.Sum256(body)
+		req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(sum[:]))
+		now := time.Now().UTC()
+		req.Header.Set("X-Amz-Date", now.Format(s3auth.TimeFormat))
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		if err := signSimpleV4(req, env.adminAK, env.adminSK, "us-east-1", now); err != nil {
+			t.Fatalf("sign raw part: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do raw part: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	badMD5 := base64.StdEncoding.EncodeToString(md5.New().Sum(nil))
+	if st := sendRawPart([]byte("hello world"), map[string]string{"Content-MD5": badMD5}); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 BadDigest for bad Content-MD5 on UploadPart, got %d", st)
+	}
+	if st := sendRawPart([]byte("hello world"), map[string]string{"X-Amz-Content-Sha256": strings.Repeat("0", 64)}); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 XAmzContentSHA256Mismatch on UploadPart, got %d", st)
+	}
+	// Retrying part 1 (60 bytes twice on a 100-byte quota bucket) must succeed.
+	for i := 0; i < 2; i++ {
+		if _, err := adminCli.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket: aws.String(mpBkt.Name), Key: aws.String("p.bin"), UploadId: mp.UploadId, PartNumber: aws.Int32(1),
+			Body: bytes.NewReader(bytes.Repeat([]byte("a"), 60)),
+		}); err != nil {
+			t.Fatalf("retry UploadPart attempt %d failed (quota double-counted?): %v", i+1, err)
+		}
+	}
+
+	// 5. PutObject exceeding MaxUploadSize returns 400 EntityTooLarge (not 500).
+	_, err = adminCli.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(polBkt), Key: aws.String("too-big.bin"),
+		Body: bytes.NewReader(bytes.Repeat([]byte("B"), 1024)),
+	})
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "EntityTooLarge" || !isHTTPStatus(err, http.StatusBadRequest) {
+		t.Fatalf("expected 400 EntityTooLarge, got %v", err)
+	}
+
+	// 6. Custom domain on private bucket (CDN model) returns 200 + nosniff, honors Deny, reserves S3PublicURL host.
+	cdnBkt, err := env.svc.CreateBucket(ctx, "cdn-priv", env.admin.ID, "us-east-1", false)
+	if err != nil {
+		t.Fatalf("create cdnBkt: %v", err)
+	}
+	if _, _, err := env.svc.PutObject(ctx, cdnBkt, "asset.txt", strings.NewReader("cdn-ok"), "text/plain", nil); err != nil {
+		t.Fatalf("put asset.txt: %v", err)
+	}
+	if _, _, err := env.svc.PutObject(ctx, cdnBkt, "secret.txt", strings.NewReader("denied"), "text/plain", nil); err != nil {
+		t.Fatalf("put secret.txt: %v", err)
+	}
+	denySecret := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cdn-priv/secret.txt"}]}`
+	if err := env.svc.Buckets.UpdateBucketPolicy(ctx, cdnBkt.ID, []byte(denySecret)); err != nil {
+		t.Fatalf("policy cdnBkt: %v", err)
+	}
+	dom := &model.BucketDomain{
+		ID: uuid.New(), BucketID: cdnBkt.ID, Domain: "assets.cdn-priv.test",
+		VerificationToken: "tok", VerifyRecordName: "_kloud-verify.assets.cdn-priv.test",
+		IsVerified: true, Mode: model.DomainModeObjects,
+	}
+	if err := env.svc.Domains.CreateDomain(ctx, dom); err != nil {
+		t.Fatalf("create domain: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `UPDATE bucket_domains SET is_verified = true, verified_at = NOW() WHERE id = $1`, dom.ID); err != nil {
+		t.Fatalf("verify domain: %v", err)
+	}
+	env.svc.InvalidateDomainCache()
+	cdnReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/asset.txt", nil)
+	cdnReq.Host = "assets.cdn-priv.test"
+	cdnResp, err := http.DefaultClient.Do(cdnReq)
+	if err != nil {
+		t.Fatalf("cdn get: %v", err)
+	}
+	cdnBody, _ := io.ReadAll(cdnResp.Body)
+	_ = cdnResp.Body.Close()
+	if cdnResp.StatusCode != http.StatusOK || string(cdnBody) != "cdn-ok" || cdnResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected CDN response: status=%d nosniff=%q body=%q", cdnResp.StatusCode, cdnResp.Header.Get("X-Content-Type-Options"), string(cdnBody))
+	}
+	denyReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/secret.txt", nil)
+	denyReq.Host = "assets.cdn-priv.test"
+	denyResp, _ := http.DefaultClient.Do(denyReq)
+	_ = denyResp.Body.Close()
+	if denyResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for policy-denied CDN object, got %d", denyResp.StatusCode)
+	}
+	env.svc.Cfg.S3PublicURL = "https://s3-public.kloud.test"
+	if err := env.svc.ValidateDomainNotReserved("s3-public.kloud.test"); err == nil {
+		t.Fatal("expected ValidateDomainNotReserved to reject KLOUD_S3_PUBLIC_URL hostname")
+	}
+
+	// 7. Static website HEAD returns 200, Content-Length, and empty body.
+	if err := env.svc.Buckets.UpdateBucketWebsite(ctx, cdnBkt.ID, []byte(`{"index_document":"asset.txt"}`)); err != nil {
+		t.Fatalf("update website: %v", err)
+	}
+	headReq, _ := http.NewRequest(http.MethodHead, env.server.URL+"/", nil)
+	headReq.Host = "cdn-priv.web.kloud.test"
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatalf("website HEAD: %v", err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("Content-Length") != "6" || len(headBody) != 0 {
+		t.Fatalf("unexpected website HEAD: status=%d cl=%q body=%q", headResp.StatusCode, headResp.Header.Get("Content-Length"), string(headBody))
+	}
+
+	// 8. Bidirectional local replication (A <-> B) does not loop infinitely.
+	repWorker := replication.NewWorker(env.svc)
+	env.svc.Replicator = repWorker
+	bA, _ := env.svc.CreateBucket(ctx, "rep-loop-a", env.admin.ID, "us-east-1", false)
+	bB, _ := env.svc.CreateBucket(ctx, "rep-loop-b", env.admin.ID, "us-east-1", false)
+	_ = env.svc.Buckets.UpdateBucketVersioning(ctx, bA.ID, model.VersioningEnabled)
+	_ = env.svc.Buckets.UpdateBucketVersioning(ctx, bB.ID, model.VersioningEnabled)
+	bA.VersioningStatus = model.VersioningEnabled
+	bB.VersioningStatus = model.VersioningEnabled
+	_ = env.svc.Replication.CreateRule(ctx, &model.ReplicationRule{ID: uuid.New(), SourceBucketID: bA.ID, Name: "a-to-b", DestType: "local", DestBucket: bB.Name, IsActive: true})
+	_ = env.svc.Replication.CreateRule(ctx, &model.ReplicationRule{ID: uuid.New(), SourceBucketID: bB.ID, Name: "b-to-a", DestType: "local", DestBucket: bA.Name, IsActive: true})
+	if _, _, err := env.svc.PutObject(ctx, bA, "ping.txt", strings.NewReader("pong"), "text/plain", nil); err != nil {
+		t.Fatalf("put rep ping: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := env.svc.Objects.GetLatestObject(ctx, bB.ID, "ping.txt"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(250 * time.Millisecond)
+	va, _ := env.svc.Objects.ListObjectVersions(ctx, model.ListVersionsInput{BucketID: bA.ID})
+	vb, _ := env.svc.Objects.ListObjectVersions(ctx, model.ListVersionsInput{BucketID: bB.ID})
+	if len(va.Versions) != 1 || len(vb.Versions) != 1 {
+		t.Fatalf("expected 1 version on each replicated bucket (no loop), got A=%d B=%d", len(va.Versions), len(vb.Versions))
+	}
+	env.svc.Replicator = nil
+
+	// 9. S3 CopyObject and chunked PutObject enforce OverageBlock billing limits (402).
+	billingRepo := repo.NewBillingRepo(env.pool)
+	billingSvc := billing.NewService(env.svc.Cfg, billingRepo, env.svc.Users, env.svc.Audit, env.svc.Cipher)
+	if err := billingSvc.Seed(ctx); err != nil {
+		t.Fatalf("billingSvc.Seed: %v", err)
+	}
+	env.svc.Billing = billingSvc
+	defer billingSvc.Close()
+	capPlan := &model.BillingPlan{
+		ID: uuid.New(), Slug: "tiny-cap", Name: "Tiny Cap", Currency: "BRL",
+		IncludedStorageBytes: 50, OveragePolicy: model.OverageBlock, IsActive: true,
+	}
+	if err := billingRepo.CreatePlan(ctx, capPlan); err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	acct, err := billingRepo.EnsureAccount(ctx, env.admin.ID, false)
+	if err != nil {
+		t.Fatalf("EnsureAccount: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `UPDATE billing_accounts SET plan_id = $2, custom_overage_policy = 'block' WHERE org_id = $1`, acct.OrgID, capPlan.ID); err != nil {
+		t.Fatalf("assign cap plan: %v", err)
+	}
+	billingSvc.InvalidateAll()
+	if _, err := adminCli.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: aws.String(polBkt), Key: aws.String("copied-over.txt"), CopySource: aws.String(unverBkt.Name + "/keep.txt"),
+	}); !isHTTPStatus(err, http.StatusPaymentRequired) {
+		// unverBkt/keep.txt is 9 bytes, so create a 60-byte source object via svc first.
+		if _, _, perr := env.svc.PutObject(ctx, unverBkt, "large-src.bin", bytes.NewReader(bytes.Repeat([]byte("L"), 60)), "application/octet-stream", nil); perr != nil {
+			t.Fatalf("put large-src.bin: %v", perr)
+		}
+		if _, cerr := adminCli.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket: aws.String(polBkt), Key: aws.String("copied-over.bin"), CopySource: aws.String(unverBkt.Name + "/large-src.bin"),
+		}); !isHTTPStatus(cerr, http.StatusPaymentRequired) {
+			t.Fatalf("expected 402 on CopyObject exceeding OverageBlock plan, got %v", cerr)
+		}
+	}
+	// Chunked PutObject without Content-Length or X-Amz-Decoded-Content-Length.
+	chunkPayload := bytes.Repeat([]byte("C"), 60)
+	chunkWire := "3c\r\n" + string(chunkPayload) + "\r\n0\r\n\r\n"
+	cReq, _ := http.NewRequest(http.MethodPut, env.server.URL+"/"+polBkt+"/chunked-over.bin", strings.NewReader(chunkWire))
+	cReq.ContentLength = -1
+	now := time.Now().UTC()
+	cReq.Header.Set("X-Amz-Date", now.Format(s3auth.TimeFormat))
+	cReq.Header.Set("X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+	cReq.Header.Set("Content-Encoding", "aws-chunked")
+	if err := signSimpleV4(cReq, env.adminAK, env.adminSK, "us-east-1", now); err != nil {
+		t.Fatalf("sign chunked put: %v", err)
+	}
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatalf("do chunked put: %v", err)
+	}
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 on chunked PutObject exceeding OverageBlock plan, got %d", cResp.StatusCode)
+	}
+}
+
+func signSimpleV4(req *http.Request, ak, sk, region string, now time.Time) error {
+	payloadHash := req.Header.Get("X-Amz-Content-Sha256")
+	if payloadHash == "" {
+		payloadHash = s3auth.EmptyPayloadHash
+		req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	}
+	dateStr := now.UTC().Format(s3auth.DateFormat)
+	amzDate := now.UTC().Format(s3auth.TimeFormat)
+	scope := dateStr + "/" + region + "/s3/aws4_request"
+	canonicalHeaders := "host:" + req.URL.Host + "\nx-amz-content-sha256:" + payloadHash + "\nx-amz-date:" + amzDate + "\n"
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	sumURI := req.URL.EscapedPath()
+	if sumURI == "" {
+		sumURI = "/"
+	}
+	canonReq := req.Method + "\n" + sumURI + "\n" + s3auth.CanonicalQueryString(req.URL.RawQuery, false) + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash
+	crHash := sha256.Sum256([]byte(canonReq))
+	sts := s3auth.Algorithm + "\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(crHash[:])
+	k := s3auth.DeriveSigningKey(sk, dateStr, region, s3auth.ServiceS3)
+	mac := hmac.New(sha256.New, k)
+	mac.Write([]byte(sts))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	req.Header.Set("Authorization", s3auth.Algorithm+" Credential="+ak+"/"+scope+", SignedHeaders="+signedHeaders+", Signature="+sig)
+	return nil
 }

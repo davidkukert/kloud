@@ -1,6 +1,8 @@
 package billing
 
 import (
+	"bytes"
+	"encoding/csv"
 	"testing"
 	"time"
 
@@ -124,5 +126,57 @@ func TestMonthBoundsAndPeriodHours(t *testing.T) {
 	}
 	if h := PeriodHours(s, e); h != 28*24 {
 		t.Fatalf("PeriodHours = %v, want %v", h, 28*24)
+	}
+}
+
+func TestCSVFormulaInjectionSanitization(t *testing.T) {
+	var buf bytes.Buffer
+	due := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	invoices := []model.BillingInvoice{
+		{
+			InvoiceNumber: "=1+1",
+			Username:      "+cmd|' /C calc'!A0",
+			PlanName:      "@SUM(1,2)",
+			PeriodStart:   "2026-12-01",
+			PeriodEnd:     "2026-12-31",
+			Status:        "-open",
+			Currency:      "BRL",
+			DueAt:         due,
+			PaymentMethod: "\tpix",
+		},
+	}
+	if err := WriteInvoicesCSV(&buf, invoices); err != nil {
+		t.Fatalf("WriteInvoicesCSV: %v", err)
+	}
+	rows, err := csv.NewReader(&buf).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("read CSV: rows=%d err=%v", len(rows), err)
+	}
+	r := rows[1]
+	wantPrefix := []struct {
+		idx  int
+		want string
+	}{
+		{0, "'=1+1"},
+		{1, "'+cmd|' /C calc'!A0"},
+		{2, "'@SUM(1,2)"},
+		{5, "'-open"},
+		{16, "'\tpix"},
+	}
+	for _, tc := range wantPrefix {
+		if r[tc.idx] != tc.want {
+			t.Fatalf("column %d = %q, want %q", tc.idx, r[tc.idx], tc.want)
+		}
+	}
+
+	var ubuf bytes.Buffer
+	if err := WriteUsageCSV(&ubuf, &model.UsageSummary{
+		Daily: []model.UsageDaily{{Day: "=2+2"}},
+	}); err != nil {
+		t.Fatalf("WriteUsageCSV: %v", err)
+	}
+	urows, err := csv.NewReader(&ubuf).ReadAll()
+	if err != nil || len(urows) != 2 || urows[1][0] != "'=2+2" {
+		t.Fatalf("unexpected usage CSV rows: %+v err=%v", urows, err)
 	}
 }

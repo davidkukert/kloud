@@ -329,6 +329,18 @@ func RenderInvoiceHTML(inv *model.BillingInvoice) string {
 	)
 }
 
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
+	}
+}
+
 // WriteUsageCSV writes daily usage rows as CSV.
 func WriteUsageCSV(w io.Writer, usage *model.UsageSummary) error {
 	cw := csv.NewWriter(w)
@@ -340,7 +352,7 @@ func WriteUsageCSV(w io.Writer, usage *model.UsageSummary) error {
 	}
 	for _, d := range usage.Daily {
 		if err := cw.Write([]string{
-			d.Day,
+			sanitizeCSVCell(d.Day),
 			strconv.FormatInt(d.StorageByteHours, 10),
 			strconv.Itoa(d.StorageSamples),
 			strconv.FormatInt(d.PeakStorageBytes, 10),
@@ -373,13 +385,13 @@ func WriteInvoicesCSV(w io.Writer, invoices []model.BillingInvoice) error {
 			paidAt = inv.PaidAt.UTC().Format("2006-01-02T15:04:05Z")
 		}
 		if err := cw.Write([]string{
-			inv.InvoiceNumber,
-			inv.Username,
-			inv.PlanName,
-			inv.PeriodStart,
-			inv.PeriodEnd,
-			inv.Status,
-			inv.Currency,
+			sanitizeCSVCell(inv.InvoiceNumber),
+			sanitizeCSVCell(inv.Username),
+			sanitizeCSVCell(inv.PlanName),
+			sanitizeCSVCell(inv.PeriodStart),
+			sanitizeCSVCell(inv.PeriodEnd),
+			sanitizeCSVCell(inv.Status),
+			sanitizeCSVCell(inv.Currency),
 			strconv.FormatInt(inv.BaseCents, 10),
 			strconv.FormatInt(inv.StorageOverageCents, 10),
 			strconv.FormatInt(inv.EgressOverageCents, 10),
@@ -389,7 +401,7 @@ func WriteInvoicesCSV(w io.Writer, invoices []model.BillingInvoice) error {
 			strconv.FormatInt(inv.TotalCents, 10),
 			inv.DueAt.UTC().Format("2006-01-02"),
 			paidAt,
-			inv.PaymentMethod,
+			sanitizeCSVCell(inv.PaymentMethod),
 		}); err != nil {
 			return err
 		}

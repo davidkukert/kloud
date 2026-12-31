@@ -2,7 +2,7 @@ import { apiRequest } from './api.js';
 import { escapeHtml, formatBRL, formatDate, copyText, showToast } from './utils.js';
 
 export function openInvoicePaymentModal({ invoice, provider, openModal, closeModal, onPaid }) {
-  let activeMethod = 'pix';
+  let activeMethod = provider === 'stripe' ? 'card' : 'pix';
   let pollTimer = null;
 
   const stopPolling = () => {
@@ -81,18 +81,20 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
     }
 
     body.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
-        <div>
-          <strong style="font-size:15px;">${escapeHtml(invoice.invoice_number)}</strong>
-          <span class="mono-subtle" style="margin-left:8px;">${escapeHtml(invoice.plan_name)}</span>
+      <div id="pay-invoice-root">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:15px;">${escapeHtml(invoice.invoice_number)}</strong>
+            <span class="mono-subtle" style="margin-left:8px;">${escapeHtml(invoice.plan_name)}</span>
+          </div>
+          <span class="stat-value" style="font-size:20px;">${formatBRL(invoice.total_cents)}</span>
         </div>
-        <span class="stat-value" style="font-size:20px;">${formatBRL(invoice.total_cents)}</span>
+        <div class="modal-tabs" style="margin-bottom:16px;">
+          ${supportsPix ? `<button type="button" class="tab-btn ${activeMethod === 'pix' ? 'active' : ''}" id="pay-tab-pix">Pix</button>` : ''}
+          <button type="button" class="tab-btn ${activeMethod === 'card' ? 'active' : ''}" id="pay-tab-card">Cartão de crédito</button>
+        </div>
+        ${content}
       </div>
-      <div class="modal-tabs" style="margin-bottom:16px;">
-        ${supportsPix ? `<button type="button" class="tab-btn ${activeMethod === 'pix' ? 'active' : ''}" id="pay-tab-pix">Pix</button>` : ''}
-        <button type="button" class="tab-btn ${activeMethod === 'card' ? 'active' : ''}" id="pay-tab-card">Cartão de crédito</button>
-      </div>
-      ${content}
     `;
 
     document.getElementById('pay-tab-pix')?.addEventListener('click', () => {
@@ -144,7 +146,7 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
       renderBody(res.transaction, provName, false, '');
       if (res.transaction?.status === 'pending') {
         pollTimer = setInterval(async () => {
-          if (!document.getElementById('copy-pix-code-btn') && !document.getElementById('simulate-pay-btn')) {
+          if (!document.getElementById('pay-invoice-root')) {
             stopPolling();
             return;
           }

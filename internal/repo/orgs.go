@@ -281,12 +281,38 @@ func (r *OrgRepo) UpsertMember(ctx context.Context, orgID, userID uuid.UUID, rol
 	if !model.ValidOrgRole(role) {
 		return ErrInvalidTransition
 	}
-	_, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var current string
+	err = tx.QueryRow(ctx, `
+		SELECT role FROM organization_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE
+	`, orgID, userID).Scan(&current)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil && current == model.OrgRoleOwner && role != model.OrgRoleOwner {
+		var ownerCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM organization_members WHERE org_id = $1 AND role = 'owner'
+		`, orgID).Scan(&ownerCount); err != nil {
+			return err
+		}
+		if ownerCount <= 1 {
+			return ErrLastOrgOwner
+		}
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO organization_members (org_id, user_id, role)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role
-	`, orgID, userID, role)
-	return err
+	`, orgID, userID, role); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *OrgRepo) UpdateMemberRole(ctx context.Context, orgID, userID uuid.UUID, role string) error {

@@ -16,6 +16,23 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var ErrObjectLocked = errors.New("object is locked by retention or legal hold")
+
+func isObjectLocked(legalHold bool, retMode string, retainUntil *time.Time, bypassGovernance bool, now time.Time) bool {
+	if legalHold {
+		return true
+	}
+	if retainUntil != nil && retainUntil.After(now) {
+		if retMode == model.RetentionCompliance {
+			return true
+		}
+		if retMode == model.RetentionGovernance && !bypassGovernance {
+			return true
+		}
+	}
+	return false
+}
+
 // ObjectRepo manages object versions, delete markers, tags, encryption, compression, dedup, and Object Lock.
 type ObjectRepo struct {
 	pool *pgxpool.Pool
@@ -142,11 +159,20 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 	case model.VersioningSuspended:
 		versionID = model.NullVersionID
 		var existingID uuid.UUID
+		var wasDM, legalHold bool
+		var retMode string
+		var retainUntil *time.Time
 		qErr := tx.QueryRow(ctx, `
-			SELECT id, storage_key FROM objects
+			SELECT id, storage_key, is_delete_marker, legal_hold, retention_mode, retain_until FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND version_id = 'null'
-		`, p.BucketID, p.Key).Scan(&existingID, &maybeObsolete)
+		`, p.BucketID, p.Key).Scan(&existingID, &maybeObsolete, &wasDM, &legalHold, &retMode, &retainUntil)
 		if qErr == nil {
+			if !wasDM && isObjectLocked(legalHold, retMode, retainUntil, false, time.Now().UTC()) {
+				return nil, ErrObjectLocked
+			}
+			if wasDM {
+				maybeObsolete = ""
+			}
 			if _, err := tx.Exec(ctx, `DELETE FROM objects WHERE id = $1`, existingID); err != nil {
 				return nil, err
 			}
@@ -161,11 +187,20 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 		}
 	default: // Unversioned
 		versionID = model.NullVersionID
+		var wasDM, legalHold bool
+		var retMode string
+		var retainUntil *time.Time
 		qErr := tx.QueryRow(ctx, `
-			SELECT storage_key FROM objects
+			SELECT storage_key, is_delete_marker, legal_hold, retention_mode, retain_until FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
-		`, p.BucketID, p.Key).Scan(&maybeObsolete)
+		`, p.BucketID, p.Key).Scan(&maybeObsolete, &wasDM, &legalHold, &retMode, &retainUntil)
 		if qErr == nil {
+			if !wasDM && isObjectLocked(legalHold, retMode, retainUntil, false, time.Now().UTC()) {
+				return nil, ErrObjectLocked
+			}
+			if wasDM {
+				maybeObsolete = ""
+			}
 			if _, err := tx.Exec(ctx, `
 				DELETE FROM objects WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
 			`, p.BucketID, p.Key); err != nil {
@@ -330,6 +365,10 @@ type DeleteObjectResult struct {
 }
 
 func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID, key, versionID string) (*DeleteObjectResult, error) {
+	return r.DeleteObjectVersionWithBypass(ctx, bucketID, key, versionID, false)
+}
+
+func (r *ObjectRepo) DeleteObjectVersionWithBypass(ctx context.Context, bucketID uuid.UUID, key, versionID string, bypassGovernance bool) (*DeleteObjectResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -350,8 +389,26 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 
 	res := &DeleteObjectResult{}
 	var maybeObsolete string
+	now := time.Now().UTC()
 
 	if versionID != "" {
+		var wasDM, legalHold bool
+		var retMode string
+		var retainUntil *time.Time
+		qErr := tx.QueryRow(ctx, `
+			SELECT is_delete_marker, legal_hold, retention_mode, retain_until FROM objects
+			WHERE bucket_id = $1 AND object_key = $2 AND version_id = $3
+		`, bucketID, key, versionID).Scan(&wasDM, &legalHold, &retMode, &retainUntil)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return res, tx.Commit(ctx)
+		}
+		if qErr != nil {
+			return nil, qErr
+		}
+		if !wasDM && isObjectLocked(legalHold, retMode, retainUntil, bypassGovernance, now) {
+			return nil, ErrObjectLocked
+		}
+
 		var wasLatest, wasDeleteMarker bool
 		err := tx.QueryRow(ctx, `
 			DELETE FROM objects
@@ -426,12 +483,17 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 
 	case model.VersioningSuspended:
 		var existingID uuid.UUID
-		var wasDM bool
+		var wasDM, legalHold bool
+		var retMode string
+		var retainUntil *time.Time
 		qErr := tx.QueryRow(ctx, `
-			SELECT id, storage_key, is_delete_marker FROM objects
+			SELECT id, storage_key, is_delete_marker, legal_hold, retention_mode, retain_until FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND version_id = 'null'
-		`, bucketID, key).Scan(&existingID, &maybeObsolete, &wasDM)
+		`, bucketID, key).Scan(&existingID, &maybeObsolete, &wasDM, &legalHold, &retMode, &retainUntil)
 		if qErr == nil {
+			if !wasDM && isObjectLocked(legalHold, retMode, retainUntil, bypassGovernance, now) {
+				return nil, ErrObjectLocked
+			}
 			if wasDM {
 				maybeObsolete = ""
 			}
@@ -462,6 +524,22 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 		res.DeleteMarkerCreated = true
 
 	default:
+		var wasDM, legalHold bool
+		var retMode string
+		var retainUntil *time.Time
+		qErr := tx.QueryRow(ctx, `
+			SELECT is_delete_marker, legal_hold, retention_mode, retain_until FROM objects
+			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
+		`, bucketID, key).Scan(&wasDM, &legalHold, &retMode, &retainUntil)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return res, tx.Commit(ctx)
+		}
+		if qErr != nil {
+			return nil, qErr
+		}
+		if !wasDM && isObjectLocked(legalHold, retMode, retainUntil, bypassGovernance, now) {
+			return nil, ErrObjectLocked
+		}
 		err := tx.QueryRow(ctx, `
 			DELETE FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
@@ -494,6 +572,7 @@ func (r *ObjectRepo) SearchObjects(ctx context.Context, bucketID uuid.UUID, pref
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
 	rows, err := r.pool.Query(ctx, `
 		SELECT `+objectSelectColumns+`
 		FROM objects
@@ -501,10 +580,10 @@ func (r *ObjectRepo) SearchObjects(ctx context.Context, bucketID uuid.UUID, pref
 		  AND is_latest = true
 		  AND is_delete_marker = false
 		  AND ($2 = '' OR starts_with(object_key, $2))
-		  AND object_key ILIKE $3
+		  AND object_key ILIKE $3 ESCAPE '\'
 		ORDER BY object_key COLLATE "C" ASC
 		LIMIT $4
-	`, bucketID, prefix, "%"+query+"%", limit+1)
+	`, bucketID, prefix, "%"+escaped+"%", limit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -835,6 +914,12 @@ func (r *ObjectRepo) ListAllObjectsForScrub(ctx context.Context) ([]model.Object
 	}
 	defer rows.Close()
 	return scanObjects(rows)
+}
+
+func (r *ObjectRepo) HasStorageKeyReference(ctx context.Context, storageKey string) (bool, error) {
+	var exists bool
+	err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE storage_key = $1)`, storageKey).Scan(&exists)
+	return exists, err
 }
 
 func (r *ObjectRepo) ListReferencedStorageKeys(ctx context.Context) (map[string]struct{}, error) {

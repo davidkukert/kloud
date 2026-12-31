@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/davidkukert/kloud/internal/model"
@@ -161,7 +162,7 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 				return
 			}
 			if idxObj, idxErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.IndexDocument); idxErr == nil && !idxObj.IsDeleteMarker {
-				streamWebsiteObject(svc, bucket, w, idxObj, http.StatusOK)
+				streamWebsiteObject(svc, bucket, w, r, idxObj, http.StatusOK)
 				return
 			}
 		}
@@ -171,26 +172,34 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 				return
 			}
 			if errObj, eErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.ErrorDocument); eErr == nil && !errObj.IsDeleteMarker {
-				streamWebsiteObject(svc, bucket, w, errObj, http.StatusNotFound)
+				streamWebsiteObject(svc, bucket, w, r, errObj, http.StatusNotFound)
 				return
 			}
 		}
 		http.NotFound(w, r)
 		return
 	}
-	streamWebsiteObject(svc, bucket, w, obj, http.StatusOK)
+	streamWebsiteObject(svc, bucket, w, r, obj, http.StatusOK)
 }
 
-func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w http.ResponseWriter, obj *model.ObjectVersion, status int) {
+func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w http.ResponseWriter, r *http.Request, obj *model.ObjectVersion, status int) {
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
+	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
+		if svc.Billing != nil {
+			svc.Billing.RecordUsage(bucket.BillingOrgID(), bucket.ID, bucket.Name, 0, 0, 0, 1)
+		}
+		return
+	}
 	rc, err := svc.OpenObject(obj)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	defer rc.Close()
-	w.Header().Set("Content-Type", obj.ContentType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.WriteHeader(status)
 	n, _ := io.Copy(w, rc)
 	if svc.Billing != nil {

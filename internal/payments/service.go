@@ -187,8 +187,11 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		return nil, repo.ErrNotFound
 	}
 
-	// Idempotent handling: already settled.
-	if tx.Status == "paid" {
+	// Idempotent handling: refunded is terminal; paid only accepts transition to refunded.
+	if tx.Status == "refunded" {
+		return tx, nil
+	}
+	if tx.Status == "paid" && ev.Status != "refunded" {
 		return tx, nil
 	}
 
@@ -211,6 +214,9 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		if t.IsZero() {
 			t = time.Now().UTC()
 		}
+		paidAtPtr = &t
+	} else if ev.Status == "refunded" && tx.PaidAt != nil {
+		t := *tx.PaidAt
 		paidAtPtr = &t
 	}
 	updated, err := s.paymentsRepo.UpdateTransactionStatus(ctx, tx.ID, ev.Status, paidAtPtr, ev.EventID, ev.Raw)
@@ -242,6 +248,15 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 			"org_id":     updated.OrgID.String(),
 			"provider":   updated.Provider,
 			"method":     method,
+			"charge_id":  updated.ProviderChargeID,
+		})
+	} else if ev.Status == "refunded" {
+		s.recordAudit(ctx, "payment.webhook.refunded", map[string]any{
+			"tx_id":      updated.ID.String(),
+			"invoice_id": updated.InvoiceID.String(),
+			"org_id":     updated.OrgID.String(),
+			"provider":   updated.Provider,
+			"method":     updated.Method,
 			"charge_id":  updated.ProviderChargeID,
 		})
 	}

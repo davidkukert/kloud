@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/model"
 )
 
 func TestLocalStoreCRUDAndCopy(t *testing.T) {
@@ -116,5 +121,76 @@ func TestLocalStoreMultipartAssemble(t *testing.T) {
 
 	if err := store.CleanupMultipart(uploadID); err != nil {
 		t.Fatalf("CleanupMultipart: %v", err)
+	}
+}
+
+type failingReader struct {
+	sent bool
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, []byte("partial zstd data"))
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestLocalStoreZstdErrorNoDeadlockAndMaxSize(t *testing.T) {
+	store, err := NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	// Reader failure during zstd compression must return promptly without deadlocking.
+	done := make(chan error, 1)
+	wantErr := errors.New("boom read error")
+	go func() {
+		_, putErr := store.PutAdvanced(&failingReader{err: wantErr}, 0, nil, model.CompressionZstd)
+		done <- putErr
+	}()
+	select {
+	case gotErr := <-done:
+		if gotErr == nil {
+			t.Fatal("expected error from failing reader during zstd PutAdvanced")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("PutAdvanced with zstd deadlocked on reader error")
+	}
+
+	// Exceeding maxBytes must wrap ErrMaxUploadSizeExceeded (with and without zstd).
+	for _, comp := range []string{"", model.CompressionZstd} {
+		doneMax := make(chan error, 1)
+		go func(c string) {
+			_, putErr := store.PutAdvanced(bytes.NewReader(bytes.Repeat([]byte("A"), 200)), 64, nil, c)
+			doneMax <- putErr
+		}(comp)
+		select {
+		case gotErr := <-doneMax:
+			if !errors.Is(gotErr, ErrMaxUploadSizeExceeded) {
+				t.Fatalf("comp=%q: expected ErrMaxUploadSizeExceeded, got %v", comp, gotErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("comp=%q: PutAdvanced deadlocked when exceeding maxBytes", comp)
+		}
+	}
+
+	// Destination directory unwritable/missing must fail cleanly without deadlocking compressor goroutine.
+	destMissing := filepath.Join(t.TempDir(), "nonexistent", "dir", "blob")
+	tmpFile := filepath.Join(t.TempDir(), "tmp-blob")
+	doneW := make(chan error, 1)
+	go func() {
+		_, wErr := writeAdvancedAtomically(tmpFile, destMissing, bytes.NewReader(bytes.Repeat([]byte("Z"), 256*1024)), 0, nil, model.CompressionZstd)
+		doneW <- wErr
+	}()
+	select {
+	case gotErr := <-doneW:
+		if gotErr == nil {
+			t.Fatal("expected error renaming into nonexistent directory")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("writeAdvancedAtomically with zstd deadlocked on rename error")
 	}
 }

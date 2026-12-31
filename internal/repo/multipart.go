@@ -229,6 +229,17 @@ func (r *MultipartRepo) TotalPendingPartBytesForBucket(ctx context.Context, buck
 	return total, err
 }
 
+func (r *MultipartRepo) GetMultipartPartSize(ctx context.Context, uploadID string, partNumber int) (int64, error) {
+	var size int64
+	err := r.pool.QueryRow(ctx, `
+		SELECT size FROM multipart_parts WHERE upload_id = $1 AND part_number = $2
+	`, uploadID, partNumber).Scan(&size)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return size, err
+}
+
 func (r *MultipartRepo) DeleteMultipartUpload(ctx context.Context, uploadID string) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM multipart_uploads WHERE upload_id = $1`, uploadID)
 	return err

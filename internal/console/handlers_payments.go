@@ -2,6 +2,7 @@ package console
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -52,7 +53,8 @@ func (s *Server) handleCreateInvoicePayment(w http.ResponseWriter, r *http.Reque
 		case errors.Is(err, payments.ErrUnsupportedMethod):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		default:
-			writeJSONError(w, http.StatusBadGateway, "falha ao gerar cobrança: "+err.Error())
+			slog.Warn("falha ao comunicar com gateway de pagamento", "invoice_id", invID, "method", method, "err", err)
+			writeJSONError(w, http.StatusBadGateway, "falha ao comunicar com o gateway de pagamento")
 		}
 		return
 	}
