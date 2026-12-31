@@ -14,14 +14,17 @@ import (
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/lifecycle"
 	"github.com/davidkukert/kloud/internal/metrics"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/replication"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/davidkukert/kloud/internal/storage"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 func main() {
@@ -71,19 +74,35 @@ func main() {
 		repo.NewMultipartRepo(pool),
 	)
 	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Shares = repo.NewShareRepo(pool)
+	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Events = events.NewDispatcher(256, 4)
+	repWorker := replication.NewWorker(svc)
+	svc.Replicator = repWorker
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
 		dk, _ := store.DiskUsage()
 		return st, dk, nil
 	})
 
+	lcWorker := lifecycle.NewWorker(svc)
+
+	// CLI administrative mode (does not start background tickers or HTTP servers).
+	if len(os.Args) >= 2 && os.Args[1] == "admin" {
+		code := runAdminCLI(ctx, cfg, pool, svc, lcWorker, os.Args[2:])
+		pool.Close()
+		os.Exit(code)
+	}
+
 	if err := svc.Bootstrap(ctx); err != nil {
 		slog.Error("falha no bootstrap inicial", "err", err)
 		os.Exit(1)
 	}
 
-	lcWorker := lifecycle.NewWorker(svc)
 	lcWorker.Start(ctx)
+
+	consoleHandler := console.NewServer(svc, pool, lcWorker)
+	consoleHandler.SetReplicator(repWorker)
 
 	s3Server := &http.Server{
 		Addr:              cfg.S3Addr,
@@ -93,21 +112,62 @@ func main() {
 	}
 	consoleServer := &http.Server{
 		Addr:              cfg.ConsoleAddr,
-		Handler:           console.NewServer(svc, pool, lcWorker),
+		Handler:           consoleHandler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
+	var acmeMgr *autocert.Manager
+	var acmeHTTPServer *http.Server
+	if len(cfg.ACMEDomains) > 0 {
+		acmeMgr = &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(cfg.ACMEDomains...),
+			Cache:      autocert.DirCache(cfg.ACMECacheDir),
+			Email:      cfg.ACMEEmail,
+		}
+		s3Server.TLSConfig = acmeMgr.TLSConfig()
+		consoleServer.TLSConfig = acmeMgr.TLSConfig()
+		acmeHTTPServer = &http.Server{
+			Addr:              ":80",
+			Handler:           acmeMgr.HTTPHandler(nil),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			slog.Info("ACME HTTP-01 escutando", "addr", ":80", "domains", cfg.ACMEDomains)
+			if err := acmeHTTPServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Warn("ACME HTTP-01 listener encerrado", "err", err)
+			}
+		}()
+	}
+
+	listenAndServe := func(srv *http.Server) error {
+		if acmeMgr != nil {
+			return srv.ListenAndServeTLS("", "")
+		}
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			return srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+		}
+		return srv.ListenAndServe()
+	}
+
+	tlsMode := "none"
+	if acmeMgr != nil {
+		tlsMode = "acme"
+	} else if cfg.TLSCertFile != "" {
+		tlsMode = "manual"
+	}
+
 	errCh := make(chan error, 2)
 	go func() {
-		slog.Info("API S3 escutando", "addr", cfg.S3Addr, "public_url", cfg.S3PublicURL, "region", cfg.Region)
-		if err := s3Server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Info("API S3 escutando", "addr", cfg.S3Addr, "public_url", cfg.S3PublicURL, "region", cfg.Region, "tls", tlsMode)
+		if err := listenAndServe(s3Server); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
 	go func() {
-		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr, "metrics", cfg.MetricsEnabled)
-		if err := consoleServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr, "metrics", cfg.MetricsEnabled, "tls", tlsMode)
+		if err := listenAndServe(consoleServer); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -124,6 +184,9 @@ func main() {
 	defer cancel()
 	_ = s3Server.Shutdown(shutdownCtx)
 	_ = consoleServer.Shutdown(shutdownCtx)
+	if acmeHTTPServer != nil {
+		_ = acmeHTTPServer.Shutdown(shutdownCtx)
+	}
 	slog.Info("kloud finalizado")
 }
 

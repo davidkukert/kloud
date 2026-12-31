@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ObjectRepo manages object versions, delete markers, tags, encryption metadata, search, and lifecycle queries.
+// ObjectRepo manages object versions, delete markers, tags, encryption, compression, dedup, and Object Lock.
 type ObjectRepo struct {
 	pool *pgxpool.Pool
 }
@@ -30,6 +30,7 @@ type PutObjectParams struct {
 	Key              string
 	VersioningStatus string
 	Size             int64
+	StoredSize       int64
 	ETag             string
 	ContentType      string
 	StorageKey       string
@@ -37,6 +38,10 @@ type PutObjectParams struct {
 	ChecksumSHA256   string
 	SSEAlgorithm     string
 	SSEKeyEnc        string
+	Compression      string
+	RetentionMode    string
+	RetainUntil      *time.Time
+	LegalHold        bool
 	Tags             map[string]string
 }
 
@@ -47,11 +52,33 @@ type PutObjectResult struct {
 
 const objectSelectColumns = `
 	id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
-	size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-	sse_algorithm, sse_key_enc, tags, created_at
+	size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
+	sse_algorithm, sse_key_enc, compression, retention_mode, retain_until, legal_hold,
+	tags, created_at
 `
 
-// PutObjectVersion atomically creates a new object version honoring bucket versioning rules.
+// FindReusableBlob locates an unencrypted blob with identical SHA-256 and compression mode for safe deduplication.
+func (r *ObjectRepo) FindReusableBlob(ctx context.Context, sha256Hex, compression string) (storageKey string, storedSize int64, etag string, found bool) {
+	if sha256Hex == "" {
+		return "", 0, "", false
+	}
+	err := r.pool.QueryRow(ctx, `
+		SELECT storage_key, stored_size, etag
+		FROM objects
+		WHERE checksum_sha256 = $1
+		  AND compression = $2
+		  AND sse_algorithm = ''
+		  AND is_delete_marker = false
+		  AND storage_key <> ''
+		LIMIT 1
+	`, sha256Hex, compression).Scan(&storageKey, &storedSize, &etag)
+	if err != nil {
+		return "", 0, "", false
+	}
+	return storageKey, storedSize, etag, true
+}
+
+// PutObjectVersion atomically creates a new object version honoring versioning and dedup reference safety.
 func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*PutObjectResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -87,13 +114,17 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 	if err != nil {
 		return nil, fmt.Errorf("marshal tags: %w", err)
 	}
-
 	contentType := p.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	storedSize := p.StoredSize
+	if storedSize == 0 && p.Size > 0 {
+		storedSize = p.Size
+	}
 
 	res := &PutObjectResult{}
+	var maybeObsolete string
 	var versionID string
 
 	switch vStatus {
@@ -111,13 +142,11 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 	case model.VersioningSuspended:
 		versionID = model.NullVersionID
 		var existingID uuid.UUID
-		var existingStorage string
 		qErr := tx.QueryRow(ctx, `
 			SELECT id, storage_key FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND version_id = 'null'
-		`, p.BucketID, p.Key).Scan(&existingID, &existingStorage)
+		`, p.BucketID, p.Key).Scan(&existingID, &maybeObsolete)
 		if qErr == nil {
-			res.ObsoleteStorageKey = existingStorage
 			if _, err := tx.Exec(ctx, `DELETE FROM objects WHERE id = $1`, existingID); err != nil {
 				return nil, err
 			}
@@ -132,13 +161,11 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 		}
 	default: // Unversioned
 		versionID = model.NullVersionID
-		var existingStorage string
 		qErr := tx.QueryRow(ctx, `
 			SELECT storage_key FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
-		`, p.BucketID, p.Key).Scan(&existingStorage)
+		`, p.BucketID, p.Key).Scan(&maybeObsolete)
 		if qErr == nil {
-			res.ObsoleteStorageKey = existingStorage
 			if _, err := tx.Exec(ctx, `
 				DELETE FROM objects WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
 			`, p.BucketID, p.Key); err != nil {
@@ -157,6 +184,7 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 		IsLatest:       true,
 		IsDeleteMarker: false,
 		Size:           p.Size,
+		StoredSize:     storedSize,
 		ETag:           strings.Trim(p.ETag, `"`),
 		ContentType:    contentType,
 		StorageKey:     p.StorageKey,
@@ -164,22 +192,35 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 		ChecksumSHA256: p.ChecksumSHA256,
 		SSEAlgorithm:   p.SSEAlgorithm,
 		SSEKeyEnc:      p.SSEKeyEnc,
+		Compression:    p.Compression,
+		RetentionMode:  p.RetentionMode,
+		RetainUntil:    p.RetainUntil,
+		LegalHold:      p.LegalHold,
 		Tags:           tags,
 	}
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO objects (
 			id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
-			size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-			sse_algorithm, sse_key_enc, tags
+			size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
+			sse_algorithm, sse_key_enc, compression, retention_mode, retain_until, legal_hold, tags
 		)
-		VALUES ($1, $2, $3, $4, true, false, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES ($1, $2, $3, $4, true, false, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING created_at
-	`, obj.ID, obj.BucketID, obj.Key, obj.VersionID, obj.Size, obj.ETag,
+	`, obj.ID, obj.BucketID, obj.Key, obj.VersionID, obj.Size, obj.StoredSize, obj.ETag,
 		obj.ContentType, obj.StorageKey, metaJSON, obj.ChecksumSHA256,
-		obj.SSEAlgorithm, obj.SSEKeyEnc, tagsJSON).Scan(&obj.CreatedAt)
+		obj.SSEAlgorithm, obj.SSEKeyEnc, obj.Compression, obj.RetentionMode, obj.RetainUntil, obj.LegalHold, tagsJSON).Scan(&obj.CreatedAt)
 	if err != nil {
 		return nil, err
+	}
+
+	// Safe dedup cleanup: only return obsolete storage key when zero rows reference it.
+	if maybeObsolete != "" && maybeObsolete != p.StorageKey {
+		var stillUsed bool
+		_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE storage_key = $1)`, maybeObsolete).Scan(&stillUsed)
+		if !stillUsed {
+			res.ObsoleteStorageKey = maybeObsolete
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -222,6 +263,64 @@ func (r *ObjectRepo) UpdateObjectTags(ctx context.Context, bucketID uuid.UUID, k
 	return scanObjectVersion(row)
 }
 
+func (r *ObjectRepo) UpdateObjectMetadata(ctx context.Context, bucketID uuid.UUID, key, versionID, contentType string, userMeta map[string]string) (*model.ObjectVersion, error) {
+	if userMeta == nil {
+		userMeta = map[string]string{}
+	}
+	metaJSON, err := json.Marshal(userMeta)
+	if err != nil {
+		return nil, err
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	var row pgx.Row
+	if versionID != "" {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET content_type = $4, user_metadata = $5
+			WHERE bucket_id = $1 AND object_key = $2 AND version_id = $3 AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, versionID, contentType, metaJSON)
+	} else {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET content_type = $3, user_metadata = $4
+			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, contentType, metaJSON)
+	}
+	return scanObjectVersion(row)
+}
+
+func (r *ObjectRepo) UpdateObjectRetention(ctx context.Context, bucketID uuid.UUID, key, versionID, mode string, retainUntil *time.Time) (*model.ObjectVersion, error) {
+	var row pgx.Row
+	if versionID != "" {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET retention_mode = $4, retain_until = $5
+			WHERE bucket_id = $1 AND object_key = $2 AND version_id = $3 AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, versionID, mode, retainUntil)
+	} else {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET retention_mode = $3, retain_until = $4
+			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, mode, retainUntil)
+	}
+	return scanObjectVersion(row)
+}
+
+func (r *ObjectRepo) UpdateObjectLegalHold(ctx context.Context, bucketID uuid.UUID, key, versionID string, legalHold bool) (*model.ObjectVersion, error) {
+	var row pgx.Row
+	if versionID != "" {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET legal_hold = $4
+			WHERE bucket_id = $1 AND object_key = $2 AND version_id = $3 AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, versionID, legalHold)
+	} else {
+		row = r.pool.QueryRow(ctx, `
+			UPDATE objects SET legal_hold = $3
+			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true AND is_delete_marker = false
+			RETURNING `+objectSelectColumns, bucketID, key, legalHold)
+	}
+	return scanObjectVersion(row)
+}
+
 type DeleteObjectResult struct {
 	Found               bool
 	VersionID           string
@@ -230,7 +329,6 @@ type DeleteObjectResult struct {
 	ObsoleteStorageKey  string
 }
 
-// DeleteObjectVersion deletes an object or creates a delete marker according to bucket versioning semantics.
 func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID, key, versionID string) (*DeleteObjectResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -251,15 +349,15 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 	}
 
 	res := &DeleteObjectResult{}
+	var maybeObsolete string
 
 	if versionID != "" {
 		var wasLatest, wasDeleteMarker bool
-		var storageKey string
 		err := tx.QueryRow(ctx, `
 			DELETE FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND version_id = $3
 			RETURNING is_latest, is_delete_marker, storage_key
-		`, bucketID, key, versionID).Scan(&wasLatest, &wasDeleteMarker, &storageKey)
+		`, bucketID, key, versionID).Scan(&wasLatest, &wasDeleteMarker, &maybeObsolete)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return res, tx.Commit(ctx)
 		}
@@ -269,8 +367,8 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 		res.Found = true
 		res.VersionID = versionID
 		res.WasDeleteMarker = wasDeleteMarker
-		if !wasDeleteMarker {
-			res.ObsoleteStorageKey = storageKey
+		if wasDeleteMarker {
+			maybeObsolete = ""
 		}
 
 		if wasLatest {
@@ -285,6 +383,13 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 			`, bucketID, key)
 			if err != nil {
 				return nil, err
+			}
+		}
+		if maybeObsolete != "" {
+			var stillUsed bool
+			_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE storage_key = $1)`, maybeObsolete).Scan(&stillUsed)
+			if !stillUsed {
+				res.ObsoleteStorageKey = maybeObsolete
 			}
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -308,10 +413,10 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO objects (
 				id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
-				size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-				sse_algorithm, sse_key_enc, tags
+				size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
+				sse_algorithm, sse_key_enc, compression, retention_mode, legal_hold, tags
 			)
-			VALUES ($1, $2, $3, $4, true, true, 0, '', '', '', '{}'::jsonb, '', '', '', '{}'::jsonb)
+			VALUES ($1, $2, $3, $4, true, true, 0, 0, '', '', '', '{}'::jsonb, '', '', '', '', '', false, '{}'::jsonb)
 		`, uuid.New(), bucketID, key, newVID); err != nil {
 			return nil, err
 		}
@@ -321,15 +426,14 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 
 	case model.VersioningSuspended:
 		var existingID uuid.UUID
-		var existingStorage string
 		var wasDM bool
 		qErr := tx.QueryRow(ctx, `
 			SELECT id, storage_key, is_delete_marker FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND version_id = 'null'
-		`, bucketID, key).Scan(&existingID, &existingStorage, &wasDM)
+		`, bucketID, key).Scan(&existingID, &maybeObsolete, &wasDM)
 		if qErr == nil {
-			if !wasDM {
-				res.ObsoleteStorageKey = existingStorage
+			if wasDM {
+				maybeObsolete = ""
 			}
 			if _, err := tx.Exec(ctx, `DELETE FROM objects WHERE id = $1`, existingID); err != nil {
 				return nil, err
@@ -346,10 +450,10 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO objects (
 				id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
-				size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-				sse_algorithm, sse_key_enc, tags
+				size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
+				sse_algorithm, sse_key_enc, compression, retention_mode, legal_hold, tags
 			)
-			VALUES ($1, $2, $3, 'null', true, true, 0, '', '', '', '{}'::jsonb, '', '', '', '{}'::jsonb)
+			VALUES ($1, $2, $3, 'null', true, true, 0, 0, '', '', '', '{}'::jsonb, '', '', '', '', '', false, '{}'::jsonb)
 		`, uuid.New(), bucketID, key); err != nil {
 			return nil, err
 		}
@@ -357,13 +461,12 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 		res.VersionID = model.NullVersionID
 		res.DeleteMarkerCreated = true
 
-	default: // Unversioned
-		var storageKey string
+	default:
 		err := tx.QueryRow(ctx, `
 			DELETE FROM objects
 			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
 			RETURNING storage_key
-		`, bucketID, key).Scan(&storageKey)
+		`, bucketID, key).Scan(&maybeObsolete)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return res, tx.Commit(ctx)
 		}
@@ -371,7 +474,14 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 			return nil, err
 		}
 		res.Found = true
-		res.ObsoleteStorageKey = storageKey
+	}
+
+	if maybeObsolete != "" {
+		var stillUsed bool
+		_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE storage_key = $1)`, maybeObsolete).Scan(&stillUsed)
+		if !stillUsed {
+			res.ObsoleteStorageKey = maybeObsolete
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -380,7 +490,6 @@ func (r *ObjectRepo) DeleteObjectVersion(ctx context.Context, bucketID uuid.UUID
 	return res, nil
 }
 
-// SearchObjects searches latest non-deleted objects inside a bucket/prefix by case-insensitive substring.
 func (r *ObjectRepo) SearchObjects(ctx context.Context, bucketID uuid.UUID, prefix, query string, limit int) (*model.ListObjectsOutput, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
@@ -445,7 +554,6 @@ func decodeCursor(token string) (listCursor, error) {
 	return c, nil
 }
 
-// ListObjects implements S3 ListObjectsV2 / ListObjects v1 with COLLATE "C" ordering and exact prefix pagination.
 func (r *ObjectRepo) ListObjects(ctx context.Context, in model.ListObjectsInput) (*model.ListObjectsOutput, error) {
 	maxKeys := in.MaxKeys
 	if maxKeys <= 0 {
@@ -566,7 +674,6 @@ func (r *ObjectRepo) ListObjects(ctx context.Context, in model.ListObjectsInput)
 	return out, nil
 }
 
-// ListObjectVersions implements S3 ListObjectVersions ordered by object_key ASC, created_at DESC, id DESC.
 func (r *ObjectRepo) ListObjectVersions(ctx context.Context, in model.ListVersionsInput) (*model.ListVersionsOutput, error) {
 	maxKeys := in.MaxKeys
 	if maxKeys <= 0 {
@@ -665,18 +772,14 @@ func (r *ObjectRepo) ListObjectVersions(ctx context.Context, in model.ListVersio
 	return out, rows.Err()
 }
 
-// Lifecycle & GC helpers.
 func (r *ObjectRepo) ListExpiredLatestObjects(ctx context.Context, bucketID uuid.UUID, prefix string, cutoff time.Time) ([]model.ObjectVersion, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT `+objectSelectColumns+`
 		FROM objects
-		WHERE bucket_id = $1
-		  AND is_latest = true
-		  AND is_delete_marker = false
+		WHERE bucket_id = $1 AND is_latest = true AND is_delete_marker = false
 		  AND ($2 = '' OR starts_with(object_key, $2))
 		  AND created_at <= $3
-		ORDER BY created_at ASC
-		LIMIT 500
+		ORDER BY created_at ASC LIMIT 500
 	`, bucketID, prefix, cutoff)
 	if err != nil {
 		return nil, err
@@ -689,12 +792,10 @@ func (r *ObjectRepo) ListExpiredNoncurrentVersions(ctx context.Context, bucketID
 	rows, err := r.pool.Query(ctx, `
 		SELECT `+objectSelectColumns+`
 		FROM objects
-		WHERE bucket_id = $1
-		  AND is_latest = false
+		WHERE bucket_id = $1 AND is_latest = false
 		  AND ($2 = '' OR starts_with(object_key, $2))
 		  AND created_at <= $3
-		ORDER BY created_at ASC
-		LIMIT 500
+		ORDER BY created_at ASC LIMIT 500
 	`, bucketID, prefix, cutoff)
 	if err != nil {
 		return nil, err
@@ -707,18 +808,28 @@ func (r *ObjectRepo) ListLoneDeleteMarkers(ctx context.Context, bucketID uuid.UU
 	rows, err := r.pool.Query(ctx, `
 		SELECT `+objectSelectColumns+`
 		FROM objects o
-		WHERE o.bucket_id = $1
-		  AND o.is_latest = true
-		  AND o.is_delete_marker = true
+		WHERE o.bucket_id = $1 AND o.is_latest = true AND o.is_delete_marker = true
 		  AND ($2 = '' OR starts_with(o.object_key, $2))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM objects prev
-		      WHERE prev.bucket_id = o.bucket_id
-		        AND prev.object_key = o.object_key
-		        AND prev.id <> o.id
+		      WHERE prev.bucket_id = o.bucket_id AND prev.object_key = o.object_key AND prev.id <> o.id
 		  )
 		LIMIT 500
 	`, bucketID, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanObjects(rows)
+}
+
+func (r *ObjectRepo) ListAllObjectsForScrub(ctx context.Context) ([]model.ObjectVersion, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT `+objectSelectColumns+`
+		FROM objects
+		WHERE is_delete_marker = false AND storage_key <> ''
+		ORDER BY created_at ASC
+	`)
 	if err != nil {
 		return nil, err
 	}
@@ -764,8 +875,9 @@ func scanObjectVersion(row rowScanner) (*model.ObjectVersion, error) {
 	var metaJSON, tagsJSON []byte
 	err := row.Scan(
 		&obj.ID, &obj.BucketID, &obj.Key, &obj.VersionID, &obj.IsLatest, &obj.IsDeleteMarker,
-		&obj.Size, &obj.ETag, &obj.ContentType, &obj.StorageKey, &metaJSON, &obj.ChecksumSHA256,
-		&obj.SSEAlgorithm, &obj.SSEKeyEnc, &tagsJSON, &obj.CreatedAt,
+		&obj.Size, &obj.StoredSize, &obj.ETag, &obj.ContentType, &obj.StorageKey, &metaJSON, &obj.ChecksumSHA256,
+		&obj.SSEAlgorithm, &obj.SSEKeyEnc, &obj.Compression, &obj.RetentionMode, &obj.RetainUntil, &obj.LegalHold,
+		&tagsJSON, &obj.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

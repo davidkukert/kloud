@@ -3,9 +3,12 @@ package console
 import (
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
 
@@ -26,8 +29,13 @@ func (s *Server) handleListAccessKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var req struct {
-		Name   string `json:"name"`
-		UserID string `json:"user_id"`
+		Name           string   `json:"name"`
+		UserID         string   `json:"user_id"`
+		AllowedBuckets []string `json:"allowed_buckets"`
+		AllowedPrefix  string   `json:"allowed_prefix"`
+		Permissions    string   `json:"permissions"`
+		ExpiresAt      string   `json:"expires_at"`
+		ExpiresDays    int      `json:"expires_days"`
 	}
 	_ = decodeJSON(r, &req)
 
@@ -40,12 +48,38 @@ func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
 		}
 		targetUserID = parsed
 	}
-	key, secret, err := s.svc.CreateAccessKey(r.Context(), targetUserID, req.Name)
+
+	var allowedBuckets []string
+	for _, b := range req.AllowedBuckets {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			allowedBuckets = append(allowedBuckets, trimmed)
+		}
+	}
+
+	var expiresAt *time.Time
+	if raw := strings.TrimSpace(req.ExpiresAt); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "expires_at deve estar em formato RFC3339")
+			return
+		}
+		expiresAt = &t
+	} else if req.ExpiresDays > 0 {
+		t := time.Now().UTC().Add(time.Duration(req.ExpiresDays) * 24 * time.Hour)
+		expiresAt = &t
+	}
+
+	key, secret, err := s.svc.CreateScopedAccessKey(r.Context(), targetUserID, req.Name, allowedBuckets, req.AllowedPrefix, strings.TrimSpace(req.Permissions), expiresAt)
 	if err != nil {
+		if errors.Is(err, service.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, "permissão inválida (use read, write ou readwrite)")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar chave de acesso")
 		return
 	}
 	key.Username = user.Username
+	s.recordConsoleAudit(r, "CreateAccessKey", "", key.AccessKeyID, http.StatusCreated)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"access_key":        key,
 		"secret_access_key": secret,

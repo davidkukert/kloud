@@ -5,12 +5,18 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/lifecycle"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
+	"github.com/davidkukert/kloud/internal/ratelimit"
+	"github.com/davidkukert/kloud/internal/replication"
+	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/davidkukert/kloud/web"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,13 +28,19 @@ type contextKey int
 
 const userContextKey contextKey = 1
 
-// Server serves the web console SPA, /api/v1 JSON API, /healthz, and optional Prometheus /metrics.
+// Server serves the web console SPA, /api/v1 JSON API, /healthz, /s/{slug}, /web/{bucket}/, and optional Prometheus /metrics.
 type Server struct {
-	svc       *service.StorageService
-	pool      *pgxpool.Pool
-	lifecycle *lifecycle.Worker
-	mux       *http.ServeMux
-	static    fs.FS
+	svc            *service.StorageService
+	pool           *pgxpool.Pool
+	lifecycle      *lifecycle.Worker
+	replicator     *replication.Worker
+	loginLimiter   *ratelimit.SlidingWindowLimiter
+	trustedProxies []netip.Prefix
+	mux            *http.ServeMux
+	static         fs.FS
+
+	oidcMu   sync.Mutex
+	oidcDisc *oidcDiscovery
 }
 
 func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*lifecycle.Worker) *Server {
@@ -37,14 +49,24 @@ func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*li
 		lw = lcWorkers[0]
 	}
 	s := &Server{
-		svc:       svc,
-		pool:      pool,
-		lifecycle: lw,
-		mux:       http.NewServeMux(),
-		static:    web.StaticFS(),
+		svc:            svc,
+		pool:           pool,
+		lifecycle:      lw,
+		loginLimiter:   ratelimit.NewSlidingWindowLimiter(svc.Cfg.LoginMaxAttempts, svc.Cfg.LoginWindow),
+		trustedProxies: netutil.ParseCIDRs(svc.Cfg.TrustedProxies),
+		mux:            http.NewServeMux(),
+		static:         web.StaticFS(),
 	}
 	s.routes()
 	return s
+}
+
+func (s *Server) SetReplicator(w *replication.Worker) {
+	s.replicator = w
+}
+
+func (s *Server) realIP(r *http.Request) string {
+	return netutil.RealClientIP(r, s.trustedProxies)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -60,11 +82,32 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	}
 
-	// Auth & Stats
+	// Public static website preview & friendly short share links
+	s.mux.HandleFunc("GET /web/{bucket}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/web/"+r.PathValue("bucket")+"/", http.StatusFound)
+	})
+	s.mux.HandleFunc("GET /web/{bucket}/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		s3api.ServeStaticWebsite(s.svc, w, r, r.PathValue("bucket"), r.PathValue("path"))
+	})
+	s.mux.HandleFunc("GET /s/{slug}", s.handleViewShare)
+	s.mux.HandleFunc("POST /s/{slug}/download", s.handleDownloadShare)
+
+	// Auth, OIDC, 2FA & Stats
+	s.mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/setup", s.requireAuth(s.handle2FASetup))
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/enable", s.requireAuth(s.handle2FAEnable))
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/disable", s.requireAuth(s.handle2FADisable))
 	s.mux.HandleFunc("GET /api/v1/stats", s.requireAuth(s.handleStats))
+
+	// Share links management
+	s.mux.HandleFunc("GET /api/v1/shares", s.requireAuth(s.handleListShares))
+	s.mux.HandleFunc("POST /api/v1/buckets/{name}/shares", s.requireAuth(s.handleCreateShare))
+	s.mux.HandleFunc("DELETE /api/v1/shares/{id}", s.requireAuth(s.handleDeleteShare))
 
 	// Buckets & Configs
 	s.mux.HandleFunc("GET /api/v1/buckets", s.requireAuth(s.handleListBuckets))
@@ -81,12 +124,24 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/lifecycle", s.requireAuth(s.handleGetBucketLifecycle))
 	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/lifecycle", s.requireAuth(s.handlePutBucketLifecycle))
 	s.mux.HandleFunc("DELETE /api/v1/buckets/{name}/lifecycle", s.requireAuth(s.handleDeleteBucketLifecycle))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/website", s.requireAuth(s.handleGetBucketWebsite))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/website", s.requireAuth(s.handlePutBucketWebsite))
+	s.mux.HandleFunc("DELETE /api/v1/buckets/{name}/website", s.requireAuth(s.handleDeleteBucketWebsite))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/webhooks", s.requireAuth(s.handleGetBucketWebhooks))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/webhooks", s.requireAuth(s.handlePutBucketWebhooks))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/object-lock", s.requireAuth(s.handleGetBucketObjectLock))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/object-lock", s.requireAuth(s.handlePutBucketObjectLock))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/replication", s.requireAuth(s.handleListBucketReplication))
+	s.mux.HandleFunc("POST /api/v1/buckets/{name}/replication", s.requireAuth(s.handleCreateBucketReplication))
+	s.mux.HandleFunc("DELETE /api/v1/buckets/{name}/replication/{id}", s.requireAuth(s.handleDeleteBucketReplication))
+	s.mux.HandleFunc("POST /api/v1/buckets/{name}/replication/{id}/sync", s.requireAuth(s.handleSyncBucketReplication))
 
 	// Objects & Batch Ops
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects", s.requireAuth(s.handleListObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/versions", s.requireAuth(s.handleListVersions))
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/upload", s.requireAuth(s.handleUploadObject))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects/download", s.requireAuth(s.handleDownloadObject))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects/thumbnail", s.requireAuth(s.handleObjectThumbnail))
 	s.mux.HandleFunc("DELETE /api/v1/buckets/{name}/objects", s.requireAuth(s.handleDeleteObject))
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/presign", s.requireAuth(s.handlePresignObject))
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/folder", s.requireAuth(s.handleCreateFolder))
@@ -96,6 +151,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/batch-download", s.requireAuth(s.handleBatchDownloadObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects/tags", s.requireAuth(s.handleGetObjectTags))
 	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/objects/tags", s.requireAuth(s.handlePutObjectTags))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/objects/metadata", s.requireAuth(s.handleUpdateObjectMetadata))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/objects/legal-hold", s.requireAuth(s.handleUpdateObjectLegalHold))
+	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/objects/retention", s.requireAuth(s.handleUpdateObjectRetention))
 
 	// Multipart upload via console
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/multipart/init", s.requireAuth(s.handleMultipartInit))
@@ -120,6 +178,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/admin/system/health", s.requireAdmin(s.handleSystemHealth))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/lifecycle", s.requireAdmin(s.handleRunLifecycle))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/gc", s.requireAdmin(s.handleRunGC))
+	s.mux.HandleFunc("POST /api/v1/admin/maintenance/scrub", s.requireAdmin(s.handleRunScrub))
 
 	// Embedded SPA static files
 	s.mux.HandleFunc("/", s.handleSPA)

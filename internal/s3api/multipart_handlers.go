@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
@@ -14,8 +15,8 @@ import (
 	"github.com/davidkukert/kloud/internal/service"
 )
 
-func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
+func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -44,8 +45,8 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *model.User, authRes *s3auth.AuthResult, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
+func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, authRes *s3auth.AuthResult, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -75,8 +76,84 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
+func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, dstBucketName, dstKey string) {
+	dstBucket, err := s.loadBucketForActionKey(w, r, user, ak, dstBucketName, "s3:PutObject", dstKey, "")
+	if err != nil {
+		return
+	}
+	q := r.URL.Query()
+	uploadID := q.Get("uploadId")
+	partNum, err := strconv.Atoi(q.Get("partNumber"))
+	if err != nil || partNum < 1 || partNum > 10000 {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Part number must be an integer between 1 and 10000.", "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+
+	rawSource := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source"))
+	srcBucketName, srcKey, srcVersionID, err := parseCopySource(rawSource)
+	if err != nil {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-copy-source header.", "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, "s3:GetObject", srcKey, "")
+	if err != nil {
+		return
+	}
+
+	var srcObj *model.ObjectVersion
+	if srcVersionID != "" {
+		srcObj, err = s.svc.Objects.GetObjectByVersion(r.Context(), srcBucket.ID, srcKey, srcVersionID)
+	} else {
+		srcObj, err = s.svc.Objects.GetLatestObject(r.Context(), srcBucket.ID, srcKey)
+	}
+	if err != nil || srcObj.IsDeleteMarker {
+		writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
+		return
+	}
+
+	rc, err := s.svc.OpenObject(srcObj)
+	if err != nil {
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", "Failed to open source object.", rawSource)
+		return
+	}
+	defer rc.Close()
+
+	var reader io.Reader = rc
+	if rangeHeader := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-Range")); rangeHeader != "" {
+		start, end, ok := parseByteRange(rangeHeader, srcObj.Size)
+		if !ok {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "The x-amz-copy-source-range header is invalid.", "/"+dstBucketName+"/"+dstKey)
+			return
+		}
+		if _, err := rc.Seek(start, io.SeekStart); err != nil {
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
+			return
+		}
+		reader = io.LimitReader(rc, end-start+1)
+	}
+
+	part, err := s.svc.UploadPart(r.Context(), dstBucket, dstKey, uploadID, partNum, reader)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+dstBucketName+"/"+dstKey)
+			return
+		}
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+
+	if srcBucket.VersioningStatus != model.VersioningUnversioned || srcObj.VersionID != model.NullVersionID {
+		w.Header().Set("x-amz-copy-source-version-id", srcObj.VersionID)
+	}
+	writeXML(w, http.StatusOK, copyPartResultXML{
+		XMLNS:        s3XMLNS,
+		ETag:         model.QuotedETag(part.ETag),
+		LastModified: part.CreatedAt.UTC().Format(iso8601Time),
+	})
+}
+
+func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -130,8 +207,8 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 	})
 }
 
-func (s *Server) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:AbortMultipartUpload", key, "")
+func (s *Server) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:AbortMultipartUpload", key, "")
 	if err != nil {
 		return
 	}
@@ -147,8 +224,8 @@ func (s *Server) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:ListMultipartUploadParts", key, "")
+func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:ListMultipartUploadParts", key, "")
 	if err != nil {
 		return
 	}
@@ -187,8 +264,8 @@ func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, user *m
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:ListBucketMultipartUploads", "", r.URL.Query().Get("prefix"))
+func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:ListBucketMultipartUploads", "", r.URL.Query().Get("prefix"))
 	if err != nil {
 		return
 	}

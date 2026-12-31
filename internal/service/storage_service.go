@@ -15,6 +15,7 @@ import (
 
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/metrics"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/policy"
@@ -25,31 +26,42 @@ import (
 )
 
 var (
-	ErrForbidden         = errors.New("forbidden")
-	ErrInvalidBucketName = errors.New("invalid bucket name")
-	ErrInvalidInput      = errors.New("invalid input")
-	ErrInvalidTags       = errors.New("invalid tags")
-	ErrQuotaExceeded     = errors.New("quota exceeded")
-	ErrPartNotFound      = errors.New("invalid part")
-	ErrInvalidPartOrder  = errors.New("invalid part order")
-	ErrInvalidPartETag   = errors.New("invalid part etag")
-	ErrDeleteMarker      = errors.New("object is delete marker")
+	ErrForbidden          = errors.New("forbidden")
+	ErrInvalidBucketName  = errors.New("invalid bucket name")
+	ErrInvalidInput       = errors.New("invalid input")
+	ErrInvalidTags        = errors.New("invalid tags")
+	ErrQuotaExceeded      = errors.New("quota exceeded")
+	ErrObjectLocked       = errors.New("object is locked by retention or legal hold")
+	ErrPartNotFound       = errors.New("invalid part")
+	ErrInvalidPartOrder   = errors.New("invalid part order")
+	ErrInvalidPartETag    = errors.New("invalid part etag")
+	ErrDeleteMarker       = errors.New("object is delete marker")
 
 	bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	ipv4Re       = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
 )
 
-// StorageService coordinates repositories, disk storage, encryption, policies, quotas, metrics, and audit logs.
+// Replicator notifies async replication targets after object mutations.
+type Replicator interface {
+	NotifyPut(srcBucket *model.Bucket, key string)
+	NotifyDelete(srcBucket *model.Bucket, key string)
+}
+
+// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, and replication.
 type StorageService struct {
-	Cfg       *config.Config
-	Cipher    *crypto.Cipher
-	Store     *storage.LocalStore
-	Users     *repo.UserRepo
-	Buckets   *repo.BucketRepo
-	Objects   *repo.ObjectRepo
-	Multipart *repo.MultipartRepo
-	Audit     *repo.AuditRepo
-	Metrics   *metrics.Registry
+	Cfg         *config.Config
+	Cipher      *crypto.Cipher
+	Store       *storage.LocalStore
+	Users       *repo.UserRepo
+	Buckets     *repo.BucketRepo
+	Objects     *repo.ObjectRepo
+	Multipart   *repo.MultipartRepo
+	Audit       *repo.AuditRepo
+	Shares      *repo.ShareRepo
+	Replication *repo.ReplicationRepo
+	Metrics     *metrics.Registry
+	Events      *events.Dispatcher
+	Replicator  Replicator
 }
 
 func NewStorageService(
@@ -72,7 +84,6 @@ func NewStorageService(
 	}
 }
 
-// ValidateBucketName checks S3 bucket naming rules (3-63 chars, lowercase letters/digits/dots/hyphens).
 func ValidateBucketName(name string) error {
 	if !bucketNameRe.MatchString(name) {
 		return ErrInvalidBucketName
@@ -86,7 +97,6 @@ func ValidateBucketName(name string) error {
 	return nil
 }
 
-// ValidateTags validates S3 object tagging constraints (max 10 tags, key 1..128 chars, value 0..256 chars).
 func ValidateTags(tags map[string]string) error {
 	if len(tags) > 10 {
 		return fmt.Errorf("%w: máximo de 10 tags por objeto", ErrInvalidTags)
@@ -102,7 +112,6 @@ func ValidateTags(tags map[string]string) error {
 	return nil
 }
 
-// ParseTagHeader parses URL-encoded S3 x-amz-tagging header ("key1=val1&key2=val2").
 func ParseTagHeader(raw string) (map[string]string, error) {
 	tags := map[string]string{}
 	raw = strings.TrimSpace(raw)
@@ -126,7 +135,6 @@ func ParseTagHeader(raw string) (map[string]string, error) {
 	return tags, nil
 }
 
-// Bootstrap creates the initial admin user (when users table is empty) and optional root access key.
 func (s *StorageService) Bootstrap(ctx context.Context) error {
 	count, err := s.Users.CountUsers(ctx)
 	if err != nil {
@@ -164,6 +172,7 @@ func (s *StorageService) Bootstrap(ctx context.Context) error {
 			AccessKeyID:  s.Cfg.RootAccessKey,
 			SecretKeyEnc: enc,
 			Name:         "Root Key",
+			Permissions:  model.KeyPermReadWrite,
 			IsActive:     true,
 		}
 		if err := s.Users.CreateAccessKey(ctx, key); err != nil {
@@ -175,7 +184,6 @@ func (s *StorageService) Bootstrap(ctx context.Context) error {
 	return nil
 }
 
-// RecordAudit writes an audit log entry without failing the calling operation.
 func (s *StorageService) RecordAudit(ctx context.Context, entry *model.AuditLog) {
 	if s.Audit == nil || entry == nil {
 		return
@@ -185,7 +193,6 @@ func (s *StorageService) RecordAudit(ctx context.Context, entry *model.AuditLog)
 	}
 }
 
-// Authorization helpers.
 func CanReadBucket(user *model.User, bucket *model.Bucket) bool {
 	if bucket.IsPublic {
 		return true
@@ -207,10 +214,59 @@ func CanManageBucket(user *model.User, bucket *model.Bucket) bool {
 	return CanWriteBucket(user, bucket)
 }
 
-// AuthorizeS3Action checks admin/owner rights, public-read flag, and bucket policy JSON.
-// Explicit Deny in a bucket policy always wins over Allow and public-read (except administrative
-// bucket policy management by the owner/admin to prevent self-lockout).
+// CheckAccessKeyScope enforces scoped access key restrictions (bucket allowlist, prefix, read/write, expiry).
+func CheckAccessKeyScope(ak *model.AccessKey, action, bucketName, key, prefix string) bool {
+	if ak == nil {
+		return true
+	}
+	if ak.ExpiresAt != nil && time.Now().UTC().After(*ak.ExpiresAt) {
+		return false
+	}
+	if len(ak.AllowedBuckets) > 0 && bucketName != "" {
+		found := false
+		for _, b := range ak.AllowedBuckets {
+			if b == "*" || b == bucketName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if ak.AllowedPrefix != "" {
+		target := key
+		if target == "" {
+			target = prefix
+		}
+		if target != "" && !strings.HasPrefix(target, ak.AllowedPrefix) {
+			return false
+		}
+		if target == "" && !isReadOnlyAction(action) && action != "s3:ListBucket" {
+			return false
+		}
+	}
+	perm := ak.Permissions
+	if perm == "" {
+		perm = model.KeyPermReadWrite
+	}
+	if perm == model.KeyPermRead && !isReadOnlyAction(action) {
+		return false
+	}
+	if perm == model.KeyPermWrite && isReadOnlyAction(action) && action != "s3:ListBucket" && action != "s3:GetBucketLocation" {
+		return false
+	}
+	return true
+}
+
 func (s *StorageService) AuthorizeS3Action(user *model.User, bucket *model.Bucket, action, key, remoteIP, prefix string) bool {
+	return s.AuthorizeS3ActionWithKey(user, nil, bucket, action, key, remoteIP, prefix)
+}
+
+func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.AccessKey, bucket *model.Bucket, action, key, remoteIP, prefix string) bool {
+	if ak != nil && !CheckAccessKeyScope(ak, action, bucket.Name, key, prefix) {
+		return false
+	}
 	isAdminOrOwner := user != nil && user.IsActive && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
 	isPolicyAdmin := action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy" || action == "s3:GetBucketPolicy" || action == "s3:DeleteBucket"
 	if isAdminOrOwner && isPolicyAdmin {
@@ -248,14 +304,15 @@ func (s *StorageService) AuthorizeS3Action(user *model.User, bucket *model.Bucke
 
 func isReadOnlyAction(action string) bool {
 	switch action {
-	case "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation":
+	case "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging",
+		"s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation",
+		"s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:GetBucketObjectLockConfiguration":
 		return true
 	default:
 		return false
 	}
 }
 
-// ResolveSSEAlgorithm determines whether a new object should be encrypted with AES256.
 func (s *StorageService) ResolveSSEAlgorithm(bucket *model.Bucket, requested string) string {
 	if strings.EqualFold(requested, model.SSEAES256) {
 		return model.SSEAES256
@@ -269,7 +326,30 @@ func (s *StorageService) ResolveSSEAlgorithm(bucket *model.Bucket, requested str
 	return ""
 }
 
-// PrepareDataKey generates a per-object AES-256 data key and encrypts it with the master Cipher.
+func (s *StorageService) ResolveCompression(bucket *model.Bucket, contentType, key string) string {
+	comp := ""
+	if bucket != nil && bucket.Compression == model.CompressionZstd {
+		comp = model.CompressionZstd
+	} else if s.Cfg.DefaultCompression == model.CompressionZstd {
+		comp = model.CompressionZstd
+	}
+	if comp == model.CompressionZstd && !storage.ShouldCompress(contentType, key) {
+		return ""
+	}
+	return comp
+}
+
+func (s *StorageService) ResolveDefaultRetention(bucket *model.Bucket, reqMode string, reqUntil *time.Time) (string, *time.Time) {
+	if reqMode != "" {
+		return reqMode, reqUntil
+	}
+	if bucket != nil && bucket.ObjectLockEnabled && bucket.DefaultRetentionMode != "" && bucket.DefaultRetentionDays > 0 {
+		until := time.Now().UTC().Add(time.Duration(bucket.DefaultRetentionDays) * 24 * time.Hour)
+		return bucket.DefaultRetentionMode, &until
+	}
+	return "", nil
+}
+
 func (s *StorageService) PrepareDataKey(sseAlgo string) (plainKey []byte, encKey string, err error) {
 	if sseAlgo != model.SSEAES256 {
 		return nil, "", nil
@@ -285,7 +365,6 @@ func (s *StorageService) PrepareDataKey(sseAlgo string) (plainKey []byte, encKey
 	return plainKey, encKey, nil
 }
 
-// DecryptObjectDataKey recovers an object's plaintext data key if SSE-S3 encrypted.
 func (s *StorageService) DecryptObjectDataKey(obj *model.ObjectVersion) ([]byte, error) {
 	if obj == nil || obj.SSEAlgorithm != model.SSEAES256 || obj.SSEKeyEnc == "" {
 		return nil, nil
@@ -301,16 +380,14 @@ func (s *StorageService) DecryptObjectDataKey(obj *model.ObjectVersion) ([]byte,
 	return raw, nil
 }
 
-// OpenObject opens an object blob for reading/seeking, transparently decrypting SSE-S3 objects.
 func (s *StorageService) OpenObject(obj *model.ObjectVersion) (io.ReadSeekCloser, error) {
 	dataKey, err := s.DecryptObjectDataKey(obj)
 	if err != nil {
 		return nil, err
 	}
-	return s.Store.OpenObject(obj.StorageKey, dataKey, obj.Size)
+	return s.Store.OpenObjectAdvanced(obj.StorageKey, dataKey, obj.Size, obj.Compression)
 }
 
-// CheckQuota validates bucket and owner storage quotas prior to committing a new object size.
 func (s *StorageService) CheckQuota(ctx context.Context, bucket *model.Bucket, incomingSize, replacingSize int64) error {
 	delta := incomingSize - replacingSize
 	if delta <= 0 {
@@ -338,7 +415,6 @@ func (s *StorageService) CheckQuota(ctx context.Context, bucket *model.Bucket, i
 	return nil
 }
 
-// ReplacingSize returns the size freed if key is overwritten under the bucket's current versioning mode.
 func (s *StorageService) ReplacingSize(ctx context.Context, bucket *model.Bucket, key string) int64 {
 	if bucket.VersioningStatus == model.VersioningEnabled {
 		return 0
@@ -355,13 +431,15 @@ func (s *StorageService) ReplacingSize(ctx context.Context, bucket *model.Bucket
 	return 0
 }
 
-// LookupAccessKeySecret verifies an access key is active and returns its decrypted secret + owning user.
 func (s *StorageService) LookupAccessKeySecret(ctx context.Context, accessKeyID string) (string, *model.User, *model.AccessKey, error) {
 	ak, user, err := s.Users.GetAccessKeyByKeyID(ctx, accessKeyID)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	if !ak.IsActive || !user.IsActive {
+		return "", nil, nil, ErrForbidden
+	}
+	if ak.ExpiresAt != nil && time.Now().UTC().After(*ak.ExpiresAt) {
 		return "", nil, nil, ErrForbidden
 	}
 	secret, err := s.Cipher.Decrypt(ak.SecretKeyEnc)
@@ -371,8 +449,17 @@ func (s *StorageService) LookupAccessKeySecret(ctx context.Context, accessKeyID 
 	return secret, user, ak, nil
 }
 
-// CreateAccessKey generates a new S3 credential pair for userID, returning the plaintext secret once.
 func (s *StorageService) CreateAccessKey(ctx context.Context, userID uuid.UUID, name string) (*model.AccessKey, string, error) {
+	return s.CreateScopedAccessKey(ctx, userID, name, nil, "", model.KeyPermReadWrite, nil)
+}
+
+func (s *StorageService) CreateScopedAccessKey(ctx context.Context, userID uuid.UUID, name string, allowedBuckets []string, allowedPrefix, permissions string, expiresAt *time.Time) (*model.AccessKey, string, error) {
+	if permissions == "" {
+		permissions = model.KeyPermReadWrite
+	}
+	if permissions != model.KeyPermRead && permissions != model.KeyPermWrite && permissions != model.KeyPermReadWrite {
+		return nil, "", ErrInvalidInput
+	}
 	accessKeyID, err := crypto.GenerateAccessKeyID()
 	if err != nil {
 		return nil, "", err
@@ -386,12 +473,16 @@ func (s *StorageService) CreateAccessKey(ctx context.Context, userID uuid.UUID, 
 		return nil, "", err
 	}
 	k := &model.AccessKey{
-		ID:           uuid.New(),
-		UserID:       userID,
-		AccessKeyID:  accessKeyID,
-		SecretKeyEnc: enc,
-		Name:         strings.TrimSpace(name),
-		IsActive:     true,
+		ID:             uuid.New(),
+		UserID:         userID,
+		AccessKeyID:    accessKeyID,
+		SecretKeyEnc:   enc,
+		Name:           strings.TrimSpace(name),
+		AllowedBuckets: allowedBuckets,
+		AllowedPrefix:  strings.TrimPrefix(strings.TrimSpace(allowedPrefix), "/"),
+		Permissions:    permissions,
+		ExpiresAt:      expiresAt,
+		IsActive:       true,
 	}
 	if err := s.Users.CreateAccessKey(ctx, k); err != nil {
 		return nil, "", err
@@ -399,7 +490,6 @@ func (s *StorageService) CreateAccessKey(ctx context.Context, userID uuid.UUID, 
 	return k, secretKey, nil
 }
 
-// GetPresignCredential returns a decrypted credential pair owned by user (for presign URLs from console).
 func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.User, accessKeyID string) (string, string, error) {
 	if accessKeyID != "" {
 		ak, owner, err := s.Users.GetAccessKeyByKeyID(ctx, accessKeyID)
@@ -420,7 +510,7 @@ func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.U
 		return "", "", err
 	}
 	for _, k := range keys {
-		if k.IsActive {
+		if k.IsActive && (k.ExpiresAt == nil || time.Now().UTC().Before(*k.ExpiresAt)) {
 			sec, err := s.Cipher.Decrypt(k.SecretKeyEnc)
 			if err != nil {
 				return "", "", err
@@ -431,13 +521,19 @@ func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.U
 	return "", "", repo.ErrNotFound
 }
 
-// CreateBucket validates and creates a bucket owned by ownerID.
 func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID uuid.UUID, region string, isPublic bool) (*model.Bucket, error) {
+	return s.CreateBucketWithOptions(ctx, name, ownerID, region, isPublic, false, "", 0)
+}
+
+func (s *StorageService) CreateBucketWithOptions(ctx context.Context, name string, ownerID uuid.UUID, region string, isPublic, objectLock bool, compression string, quotaBytes int64) (*model.Bucket, error) {
 	if err := ValidateBucketName(name); err != nil {
 		return nil, err
 	}
 	if region == "" {
 		region = s.Cfg.Region
+	}
+	if compression == "" {
+		compression = s.Cfg.DefaultCompression
 	}
 	b := &model.Bucket{
 		ID:                uuid.New(),
@@ -447,6 +543,12 @@ func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID 
 		IsPublic:          isPublic,
 		VersioningStatus:  model.VersioningUnversioned,
 		DefaultEncryption: s.Cfg.DefaultSSE,
+		ObjectLockEnabled: objectLock,
+		Compression:       compression,
+		QuotaBytes:        quotaBytes,
+	}
+	if objectLock {
+		b.VersioningStatus = model.VersioningEnabled
 	}
 	if err := s.Buckets.CreateBucket(ctx, b); err != nil {
 		return nil, err
@@ -454,39 +556,70 @@ func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID 
 	return b, nil
 }
 
-// PutObject writes stream r to disk (encrypting if SSE applies), enforces quota, and commits a new version.
 func (s *StorageService) PutObject(ctx context.Context, bucket *model.Bucket, key string, r io.Reader, contentType string, userMeta map[string]string) (*model.ObjectVersion, *storage.WriteResult, error) {
 	return s.PutObjectWithOptions(ctx, bucket, key, r, contentType, userMeta, nil, "")
 }
 
-// PutObjectWithOptions writes stream r with explicit tags and SSE algorithm override.
 func (s *StorageService) PutObjectWithOptions(ctx context.Context, bucket *model.Bucket, key string, r io.Reader, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.ObjectVersion, *storage.WriteResult, error) {
+	return s.PutObjectFull(ctx, bucket, key, r, contentType, userMeta, tags, requestedSSE, "", nil, false)
+}
+
+func (s *StorageService) PutObjectFull(ctx context.Context, bucket *model.Bucket, key string, r io.Reader, contentType string, userMeta, tags map[string]string, requestedSSE, retMode string, retainUntil *time.Time, legalHold bool) (*model.ObjectVersion, *storage.WriteResult, error) {
 	if err := ValidateTags(tags); err != nil {
 		return nil, nil, err
 	}
 	sseAlgo := s.ResolveSSEAlgorithm(bucket, requestedSSE)
+	comp := s.ResolveCompression(bucket, contentType, key)
 	dataKey, encKey, err := s.PrepareDataKey(sseAlgo)
 	if err != nil {
 		return nil, nil, err
 	}
-	wr, err := s.Store.PutEncrypted(r, s.Cfg.MaxUploadSize, dataKey)
+	wr, err := s.Store.PutAdvanced(r, s.Cfg.MaxUploadSize, dataKey, comp)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// Safe deduplication for unencrypted objects.
+	if s.Cfg.DedupEnabled && sseAlgo == "" {
+		if existingKey, existingStored, _, ok := s.Objects.FindReusableBlob(ctx, wr.SHA256Hex, comp); ok && existingKey != wr.StorageKey {
+			_ = s.Store.Delete(wr.StorageKey)
+			wr.StorageKey = existingKey
+			wr.StoredSize = existingStored
+		}
+	}
+
 	replacing := s.ReplacingSize(ctx, bucket, key)
 	if err := s.CheckQuota(ctx, bucket, wr.Size, replacing); err != nil {
-		_ = s.Store.Delete(wr.StorageKey)
+		if !s.isSharedBlob(ctx, wr.StorageKey) {
+			_ = s.Store.Delete(wr.StorageKey)
+		}
 		return nil, nil, err
 	}
-	return s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta, tags, sseAlgo, encKey)
+	mode, until := s.ResolveDefaultRetention(bucket, retMode, retainUntil)
+	ver, wr, err := s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta, tags, sseAlgo, encKey, comp, mode, until, legalHold)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.emitObjectCreated(bucket, ver, "s3:ObjectCreated:Put")
+	return ver, wr, nil
 }
 
-func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey string) (*model.ObjectVersion, *storage.WriteResult, error) {
+func (s *StorageService) isSharedBlob(ctx context.Context, storageKey string) bool {
+	refs, err := s.Objects.ListReferencedStorageKeys(ctx)
+	if err != nil {
+		return false
+	}
+	_, ok := refs[storageKey]
+	return ok
+}
+
+func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey, comp, retMode string, retainUntil *time.Time, legalHold bool) (*model.ObjectVersion, *storage.WriteResult, error) {
 	res, err := s.Objects.PutObjectVersion(ctx, repo.PutObjectParams{
 		BucketID:         bucket.ID,
 		Key:              key,
 		VersioningStatus: bucket.VersioningStatus,
 		Size:             wr.Size,
+		StoredSize:       wr.StoredSize,
 		ETag:             wr.ETag,
 		ContentType:      contentType,
 		StorageKey:       wr.StorageKey,
@@ -494,10 +627,16 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 		ChecksumSHA256:   wr.SHA256Hex,
 		SSEAlgorithm:     sseAlgo,
 		SSEKeyEnc:        encKey,
+		Compression:      comp,
+		RetentionMode:    retMode,
+		RetainUntil:      retainUntil,
+		LegalHold:        legalHold,
 		Tags:             tags,
 	})
 	if err != nil {
-		_ = s.Store.Delete(wr.StorageKey)
+		if !s.isSharedBlob(ctx, wr.StorageKey) {
+			_ = s.Store.Delete(wr.StorageKey)
+		}
 		return nil, nil, err
 	}
 	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != wr.StorageKey {
@@ -506,7 +645,6 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 	return res.Version, wr, nil
 }
 
-// CopyObject duplicates an existing object blob (re-encrypting as needed) and commits it under dstBucket/dstKey.
 func (s *StorageService) CopyObject(ctx context.Context, src *model.ObjectVersion, dstBucket *model.Bucket, dstKey, contentType string, userMeta map[string]string) (*model.ObjectVersion, error) {
 	return s.CopyObjectWithOptions(ctx, src, dstBucket, dstKey, contentType, userMeta, src.Tags, "")
 }
@@ -522,32 +660,37 @@ func (s *StorageService) CopyObjectWithOptions(ctx context.Context, src *model.O
 	if err := s.CheckQuota(ctx, dstBucket, src.Size, replacing); err != nil {
 		return nil, err
 	}
-
-	srcKey, err := s.DecryptObjectDataKey(src)
-	if err != nil {
-		return nil, err
-	}
-	sseAlgo := s.ResolveSSEAlgorithm(dstBucket, requestedSSE)
-	dstKeyPlain, dstKeyEnc, err := s.PrepareDataKey(sseAlgo)
-	if err != nil {
-		return nil, err
-	}
-
-	wr, err := s.Store.CopyReencrypted(src.StorageKey, srcKey, src.Size, dstKeyPlain)
-	if err != nil {
-		return nil, err
-	}
 	if contentType == "" {
 		contentType = src.ContentType
 	}
 	if userMeta == nil {
 		userMeta = src.UserMetadata
 	}
-	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta, tags, sseAlgo, dstKeyEnc)
-	return ver, err
+
+	srcKey, err := s.DecryptObjectDataKey(src)
+	if err != nil {
+		return nil, err
+	}
+	sseAlgo := s.ResolveSSEAlgorithm(dstBucket, requestedSSE)
+	dstComp := s.ResolveCompression(dstBucket, contentType, dstKey)
+	dstKeyPlain, dstKeyEnc, err := s.PrepareDataKey(sseAlgo)
+	if err != nil {
+		return nil, err
+	}
+
+	wr, err := s.Store.CopyAdvanced(src.StorageKey, srcKey, src.Size, src.Compression, dstKeyPlain, dstComp)
+	if err != nil {
+		return nil, err
+	}
+	mode, until := s.ResolveDefaultRetention(dstBucket, "", nil)
+	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta, tags, sseAlgo, dstKeyEnc, dstComp, mode, until, false)
+	if err != nil {
+		return nil, err
+	}
+	s.emitObjectCreated(dstBucket, ver, "s3:ObjectCreated:Copy")
+	return ver, nil
 }
 
-// MoveObject copies an object to a destination bucket/key and deletes the source object.
 func (s *StorageService) MoveObject(ctx context.Context, srcBucket *model.Bucket, srcKey string, dstBucket *model.Bucket, dstKey string) (*model.ObjectVersion, error) {
 	if srcBucket.ID == dstBucket.ID && srcKey == dstKey {
 		return nil, ErrInvalidInput
@@ -569,8 +712,26 @@ func (s *StorageService) MoveObject(ctx context.Context, srcBucket *model.Bucket
 	return copied, nil
 }
 
-// DeleteObject deletes an object or specific version and cleans up obsolete blobs after commit.
 func (s *StorageService) DeleteObject(ctx context.Context, bucket *model.Bucket, key, versionID string) (*repo.DeleteObjectResult, error) {
+	return s.DeleteObjectWithBypass(ctx, bucket, key, versionID, false)
+}
+
+func (s *StorageService) DeleteObjectWithBypass(ctx context.Context, bucket *model.Bucket, key, versionID string, bypassGovernance bool) (*repo.DeleteObjectResult, error) {
+	if versionID != "" {
+		if existing, err := s.Objects.GetObjectByVersion(ctx, bucket.ID, key, versionID); err == nil && !existing.IsDeleteMarker {
+			if existing.LegalHold {
+				return nil, ErrObjectLocked
+			}
+			if existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
+				if existing.RetentionMode == model.RetentionCompliance {
+					return nil, ErrObjectLocked
+				}
+				if existing.RetentionMode == model.RetentionGovernance && !bypassGovernance {
+					return nil, ErrObjectLocked
+				}
+			}
+		}
+	}
 	res, err := s.Objects.DeleteObjectVersion(ctx, bucket.ID, key, versionID)
 	if err != nil {
 		return nil, err
@@ -578,10 +739,20 @@ func (s *StorageService) DeleteObject(ctx context.Context, bucket *model.Bucket,
 	if res.ObsoleteStorageKey != "" {
 		_ = s.Store.Delete(res.ObsoleteStorageKey)
 	}
+	if s.Events != nil && res.Found {
+		s.Events.Emit(bucket, events.Notification{
+			EventName: "s3:ObjectRemoved:Delete",
+			Bucket:    bucket.Name,
+			Key:       key,
+			VersionID: res.VersionID,
+		})
+	}
+	if s.Replicator != nil && res.Found {
+		s.Replicator.NotifyDelete(bucket, key)
+	}
 	return res, nil
 }
 
-// ForceDeleteBucket removes a bucket and all of its blobs/multipart files.
 func (s *StorageService) ForceDeleteBucket(ctx context.Context, bucket *model.Bucket) error {
 	keys, uploads, err := s.Buckets.ForceDeleteBucket(ctx, bucket.ID)
 	if err != nil {
@@ -596,7 +767,6 @@ func (s *StorageService) ForceDeleteBucket(ctx context.Context, bucket *model.Bu
 	return nil
 }
 
-// InitMultipart creates a new multipart upload record.
 func (s *StorageService) InitMultipart(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta map[string]string) (*model.MultipartUpload, error) {
 	return s.InitMultipartWithOptions(ctx, bucket, key, initiatorID, contentType, userMeta, nil, "")
 }
@@ -617,6 +787,7 @@ func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *m
 		ContentType:  contentType,
 		UserMetadata: userMeta,
 		SSEAlgorithm: s.ResolveSSEAlgorithm(bucket, requestedSSE),
+		Compression:  s.ResolveCompression(bucket, contentType, key),
 		Tags:         tags,
 	}
 	if err := s.Multipart.CreateMultipartUpload(ctx, m); err != nil {
@@ -625,7 +796,6 @@ func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *m
 	return m, nil
 }
 
-// UploadPart saves a single multipart part to disk and records it in PostgreSQL.
 func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader) (*model.MultipartPart, error) {
 	if partNumber < 1 || partNumber > 10000 {
 		return nil, ErrInvalidInput
@@ -655,13 +825,11 @@ func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, k
 	return part, nil
 }
 
-// CompletedPartRef identifies a part number and ETag supplied in CompleteMultipartUpload.
 type CompletedPartRef struct {
 	PartNumber int
 	ETag       string
 }
 
-// CompleteMultipart verifies ordered parts and ETags, enforces quotas, assembles/encrypts the final blob, and commits the version.
 func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bucket, key, uploadID string, requested []CompletedPartRef) (*model.ObjectVersion, error) {
 	upload, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID)
 	if err != nil {
@@ -713,23 +881,22 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 	if err != nil {
 		return nil, err
 	}
-
-	wr, err := s.Store.AssemblePartsEncrypted(uploadID, sources, dataKey)
+	wr, err := s.Store.AssemblePartsAdvanced(uploadID, sources, dataKey, upload.Compression)
 	if err != nil {
 		return nil, err
 	}
-
-	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata, upload.Tags, upload.SSEAlgorithm, encKey)
+	mode, until := s.ResolveDefaultRetention(bucket, "", nil)
+	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata, upload.Tags, upload.SSEAlgorithm, encKey, upload.Compression, mode, until, false)
 	if err != nil {
 		return nil, err
 	}
 
 	_ = s.Multipart.DeleteMultipartUpload(ctx, uploadID)
 	_ = s.Store.CleanupMultipart(uploadID)
+	s.emitObjectCreated(bucket, ver, "s3:ObjectCreated:CompleteMultipartUpload")
 	return ver, nil
 }
 
-// AbortMultipart deletes the upload record and removes its temporary part files.
 func (s *StorageService) AbortMultipart(ctx context.Context, bucket *model.Bucket, key, uploadID string) error {
 	if _, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID); err != nil {
 		return err
@@ -741,7 +908,95 @@ func (s *StorageService) AbortMultipart(ctx context.Context, bucket *model.Bucke
 	return nil
 }
 
-// AuthenticateUser verifies password credentials for web console login.
+func (s *StorageService) emitObjectCreated(bucket *model.Bucket, ver *model.ObjectVersion, eventName string) {
+	if ver == nil {
+		return
+	}
+	if s.Events != nil {
+		s.Events.Emit(bucket, events.Notification{
+			EventName: eventName,
+			Bucket:    bucket.Name,
+			Key:       ver.Key,
+			VersionID: ver.VersionID,
+			Size:      ver.Size,
+			ETag:      ver.ETag,
+			Metadata:  ver.UserMetadata,
+		})
+	}
+	if s.Replicator != nil {
+		s.Replicator.NotifyPut(bucket, ver.Key)
+	}
+}
+
+// RotateMasterKey re-encrypts all database-stored envelope keys (access keys, SSE DEKs, TOTP secrets, replication secrets)
+// atomically in a single transaction without rewriting object blobs on disk.
+func (s *StorageService) RotateMasterKey(ctx context.Context, oldCipher, newCipher *crypto.Cipher) (map[string]int, error) {
+	pool := s.Users.Pool()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	counts := map[string]int{}
+	rotateTable := func(label, selectSQL, updateSQL string) error {
+		rows, err := tx.Query(ctx, selectSQL)
+		if err != nil {
+			return err
+		}
+		type item struct {
+			id  string
+			enc string
+		}
+		var items []item
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.id, &it.enc); err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, it := range items {
+			plain, err := oldCipher.Decrypt(it.enc)
+			if err != nil {
+				return fmt.Errorf("decrypt %s %s: %w", label, it.id, err)
+			}
+			reEnc, err := newCipher.Encrypt(plain)
+			if err != nil {
+				return fmt.Errorf("encrypt %s %s: %w", label, it.id, err)
+			}
+			if _, err := tx.Exec(ctx, updateSQL, it.id, reEnc); err != nil {
+				return err
+			}
+			counts[label]++
+		}
+		return nil
+	}
+
+	if err := rotateTable("access_keys", `SELECT id::text, secret_key_enc FROM access_keys WHERE secret_key_enc <> ''`, `UPDATE access_keys SET secret_key_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("objects_sse", `SELECT id::text, sse_key_enc FROM objects WHERE sse_key_enc <> ''`, `UPDATE objects SET sse_key_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("users_totp", `SELECT id::text, totp_secret_enc FROM users WHERE totp_secret_enc <> ''`, `UPDATE users SET totp_secret_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("replication_rules", `SELECT id::text, dest_secret_enc FROM replication_rules WHERE dest_secret_enc <> ''`, `UPDATE replication_rules SET dest_secret_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
 func (s *StorageService) AuthenticateUser(ctx context.Context, identifier, password string) (*model.User, error) {
 	u, err := s.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(identifier))
 	if err != nil {
@@ -756,7 +1011,6 @@ func (s *StorageService) AuthenticateUser(ctx context.Context, identifier, passw
 	return u, nil
 }
 
-// CreateSession issues a new opaque console session token persisted as SHA-256 hash.
 func (s *StorageService) CreateSession(ctx context.Context, userID uuid.UUID, ttl time.Duration) (rawToken string, expiresAt time.Time, err error) {
 	rawToken, err = crypto.GenerateToken()
 	if err != nil {

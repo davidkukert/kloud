@@ -64,6 +64,18 @@ export function canPreviewPDF(contentType, key) {
   return (contentType || '').toLowerCase() === 'application/pdf' || /\.pdf$/i.test(key || '');
 }
 
+export function canPreviewVideo(contentType, key) {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('video/')) return true;
+  return /\.(mp4|webm|ogg|mov|m4v)$/i.test(key || '');
+}
+
+export function canPreviewAudio(contentType, key) {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('audio/')) return true;
+  return /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(key || '');
+}
+
 export async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);

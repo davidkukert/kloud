@@ -19,6 +19,7 @@ type Worker struct {
 	mu            sync.RWMutex
 	lastLifecycle *model.LifecycleReport
 	lastGC        *model.GCReport
+	lastScrub     *model.ScrubReport
 }
 
 func NewWorker(svc *service.StorageService) *Worker {
@@ -31,6 +32,12 @@ func (w *Worker) LastReports() (lc *model.LifecycleReport, gc *model.GCReport) {
 	return w.lastLifecycle, w.lastGC
 }
 
+func (w *Worker) LastScrubReport() *model.ScrubReport {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.lastScrub
+}
+
 // Start runs background tickers until ctx is cancelled.
 func (w *Worker) Start(ctx context.Context) {
 	lcInterval := w.svc.Cfg.LifecycleInterval
@@ -40,6 +47,10 @@ func (w *Worker) Start(ctx context.Context) {
 	gcInterval := w.svc.Cfg.GCInterval
 	if gcInterval <= 0 {
 		gcInterval = 1 * time.Hour
+	}
+	scrubInterval := w.svc.Cfg.ScrubInterval
+	if scrubInterval <= 0 {
+		scrubInterval = 24 * time.Hour
 	}
 
 	go func() {
@@ -71,6 +82,23 @@ func (w *Worker) Start(ctx context.Context) {
 					slog.Warn("falha no garbage collector", "err", err)
 				} else if report.OrphanBlobsRemoved+report.OrphanMultipartsRemoved+report.TempFilesRemoved > 0 {
 					slog.Info("garbage collector executado", "orphan_blobs", report.OrphanBlobsRemoved, "reclaimed_bytes", report.ReclaimedBytes)
+				}
+			}
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(scrubInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if report, err := w.RunScrubOnce(ctx); err != nil {
+					slog.Warn("falha no scrub de integridade", "err", err)
+				} else if report.Corrupted+report.Missing > 0 {
+					slog.Error("problemas de integridade detectados no scrub", "corrupted", report.Corrupted, "missing", report.Missing)
 				}
 			}
 		}

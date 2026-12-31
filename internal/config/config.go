@@ -16,7 +16,9 @@ type Config struct {
 	S3Addr             string
 	ConsoleAddr        string
 	S3PublicURL        string
+	ConsolePublicURL   string
 	S3Domain           string
+	WebsiteDomain      string
 	Region             string
 	DatabaseURL        string
 	DataDir            string
@@ -32,9 +34,27 @@ type Config struct {
 	LifecycleInterval  time.Duration
 	GCInterval         time.Duration
 	GCGracePeriod      time.Duration
+	ScrubInterval      time.Duration
 	AuditRetentionDays int
 	DefaultSSE         string
+	DefaultCompression string
+	DedupEnabled       bool
 	MetricsEnabled     bool
+	TrustedProxies     []string
+	TLSCertFile        string
+	TLSKeyFile         string
+	ACMEDomains        []string
+	ACMECacheDir       string
+	ACMEEmail          string
+	LoginMaxAttempts   int
+	LoginWindow        time.Duration
+	S3RateLimitRPS     float64
+	S3RateLimitBurst   int
+	OIDCIssuer         string
+	OIDCClientID       string
+	OIDCClientSecret   string
+	OIDCRedirectURL    string
+	OIDCProviderName   string
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -59,6 +79,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	scrubInterval, err := getEnvDuration("KLOUD_SCRUB_INTERVAL", 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
 	auditRetentionDays, err := getEnvInt64("KLOUD_AUDIT_RETENTION_DAYS", 90)
 	if err != nil {
 		return nil, err
@@ -67,9 +91,34 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	dedupEnabled, err := getEnvBool("KLOUD_DEDUP_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	loginMaxAttempts, err := getEnvInt64("KLOUD_LOGIN_MAX_ATTEMPTS", 10)
+	if err != nil {
+		return nil, err
+	}
+	loginWindow, err := getEnvDuration("KLOUD_LOGIN_WINDOW", 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	s3RPS, err := getEnvFloat("KLOUD_S3_RATE_LIMIT_RPS", 0)
+	if err != nil {
+		return nil, err
+	}
+	s3Burst, err := getEnvInt64("KLOUD_S3_RATE_LIMIT_BURST", 50)
+	if err != nil {
+		return nil, err
+	}
+
 	defaultSSE := strings.TrimSpace(os.Getenv("KLOUD_DEFAULT_SSE"))
 	if defaultSSE != "" && defaultSSE != "AES256" {
 		return nil, fmt.Errorf("variável KLOUD_DEFAULT_SSE inválida: %q (use '' ou 'AES256')", defaultSSE)
+	}
+	defaultComp := strings.TrimSpace(os.Getenv("KLOUD_DEFAULT_COMPRESSION"))
+	if defaultComp != "" && defaultComp != "zstd" {
+		return nil, fmt.Errorf("variável KLOUD_DEFAULT_COMPRESSION inválida: %q (use '' ou 'zstd')", defaultComp)
 	}
 
 	encKey := strings.TrimSpace(os.Getenv("KLOUD_ENCRYPTION_KEY"))
@@ -82,7 +131,9 @@ func Load() (*Config, error) {
 		S3Addr:             getEnv("KLOUD_S3_ADDR", ":9000"),
 		ConsoleAddr:        getEnv("KLOUD_CONSOLE_ADDR", ":9001"),
 		S3PublicURL:        strings.TrimRight(getEnv("KLOUD_S3_PUBLIC_URL", "http://localhost:9000"), "/"),
+		ConsolePublicURL:   strings.TrimRight(getEnv("KLOUD_CONSOLE_PUBLIC_URL", "http://localhost:9001"), "/"),
 		S3Domain:           strings.ToLower(strings.Trim(getEnv("KLOUD_S3_DOMAIN", ""), ".")),
+		WebsiteDomain:      strings.ToLower(strings.Trim(getEnv("KLOUD_WEBSITE_DOMAIN", ""), ".")),
 		Region:             getEnv("KLOUD_REGION", "us-east-1"),
 		DatabaseURL:        getEnv("KLOUD_DATABASE_URL", "postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable"),
 		DataDir:            getEnv("KLOUD_DATA_DIR", "./data"),
@@ -98,16 +149,41 @@ func Load() (*Config, error) {
 		LifecycleInterval:  lifecycleInterval,
 		GCInterval:         gcInterval,
 		GCGracePeriod:      gcGracePeriod,
+		ScrubInterval:      scrubInterval,
 		AuditRetentionDays: int(auditRetentionDays),
 		DefaultSSE:         defaultSSE,
+		DefaultCompression: defaultComp,
+		DedupEnabled:       dedupEnabled,
 		MetricsEnabled:     metricsEnabled,
+		TrustedProxies:     getEnvCSV("KLOUD_TRUSTED_PROXIES"),
+		TLSCertFile:        strings.TrimSpace(os.Getenv("KLOUD_TLS_CERT")),
+		TLSKeyFile:         strings.TrimSpace(os.Getenv("KLOUD_TLS_KEY")),
+		ACMEDomains:        getEnvCSV("KLOUD_ACME_DOMAINS"),
+		ACMECacheDir:       getEnv("KLOUD_ACME_CACHE_DIR", "./acme-cache"),
+		ACMEEmail:          strings.TrimSpace(os.Getenv("KLOUD_ACME_EMAIL")),
+		LoginMaxAttempts:   int(loginMaxAttempts),
+		LoginWindow:        loginWindow,
+		S3RateLimitRPS:     s3RPS,
+		S3RateLimitBurst:   int(s3Burst),
+		OIDCIssuer:         strings.TrimRight(strings.TrimSpace(os.Getenv("KLOUD_OIDC_ISSUER")), "/"),
+		OIDCClientID:       strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_ID")),
+		OIDCClientSecret:   strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_SECRET")),
+		OIDCRedirectURL:    strings.TrimSpace(os.Getenv("KLOUD_OIDC_REDIRECT_URL")),
+		OIDCProviderName:   getEnv("KLOUD_OIDC_PROVIDER_NAME", "SSO"),
 	}
 
 	if (cfg.RootAccessKey == "") != (cfg.RootSecretKey == "") {
 		return nil, fmt.Errorf("KLOUD_ROOT_ACCESS_KEY e KLOUD_ROOT_SECRET_KEY devem ser definidas em conjunto")
 	}
+	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+		return nil, fmt.Errorf("KLOUD_TLS_CERT e KLOUD_TLS_KEY devem ser definidas em conjunto")
+	}
 
 	return cfg, nil
+}
+
+func (c *Config) OIDCEnabled() bool {
+	return c.OIDCIssuer != "" && c.OIDCClientID != "" && c.OIDCClientSecret != ""
 }
 
 func getEnv(key, fallback string) string {
@@ -117,6 +193,21 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+func getEnvCSV(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func getEnvInt64(key string, fallback int64) (int64, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
@@ -124,6 +215,18 @@ func getEnvInt64(key string, fallback int64) (int64, error) {
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("variável %s inválida: %q", key, raw)
+	}
+	return v, nil
+}
+
+func getEnvFloat(key string, fallback float64) (float64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v < 0 {
 		return 0, fmt.Errorf("variável %s inválida: %q", key, raw)
 	}
 	return v, nil

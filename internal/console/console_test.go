@@ -4,30 +4,51 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/lifecycle"
 	"github.com/davidkukert/kloud/internal/metrics"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/replication"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/davidkukert/kloud/internal/storage"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestConsoleAPIWorkflow(t *testing.T) {
+type consoleTestEnv struct {
+	pool       *pgxpool.Pool
+	svc        *service.StorageService
+	s3Srv      *httptest.Server
+	consoleSrv *httptest.Server
+	cipher     *crypto.Cipher
+}
+
+func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL não definida; pulando teste do console")
@@ -38,25 +59,41 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("db.Connect: %v", err)
 	}
-	defer pool.Close()
-
 	if err := db.Migrate(ctx, pool); err != nil {
+		pool.Close()
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	_, _ = pool.Exec(ctx, `TRUNCATE TABLE audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
+		pool.Close()
+		t.Fatalf("truncate: %v", err)
+	}
 
-	cipher, _ := crypto.NewCipher("console-test-key-32-bytes-long!!")
-	store, _ := storage.NewLocalStore(t.TempDir())
+	cipher, err := crypto.NewCipher("console-test-key-32-bytes-long!!")
+	if err != nil {
+		pool.Close()
+		t.Fatalf("NewCipher: %v", err)
+	}
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		pool.Close()
+		t.Fatalf("NewLocalStore: %v", err)
+	}
 	cfg := &config.Config{
 		Region:             "us-east-1",
 		S3PublicURL:        "http://localhost:9000",
+		ConsolePublicURL:   "http://localhost:9001",
 		CORSAllowedOrigins: "*",
 		MaxUploadSize:      50 * 1024 * 1024,
 		MetricsEnabled:     true,
 		AuditRetentionDays: 30,
+		LoginMaxAttempts:   5,
+		LoginWindow:        5 * time.Minute,
 		RootUser:           "admin",
 		RootEmail:          "admin@kloud.local",
 		RootPassword:       "kloudadmin123",
+	}
+	if tweak != nil {
+		tweak(cfg)
 	}
 	bucketRepo := repo.NewBucketRepo(pool)
 	svc := service.NewStorageService(
@@ -67,22 +104,50 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 		repo.NewMultipartRepo(pool),
 	)
 	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Shares = repo.NewShareRepo(pool)
+	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Events = events.NewDispatcher(64, 2)
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
 		dk, _ := store.DiskUsage()
 		return st, dk, nil
 	})
+	repWorker := replication.NewWorker(svc)
+	svc.Replicator = repWorker
+
 	if err := svc.Bootstrap(ctx); err != nil {
+		svc.Events.Close()
+		pool.Close()
 		t.Fatalf("Bootstrap: %v", err)
 	}
 
 	s3Srv := httptest.NewServer(s3api.NewServer(svc))
-	defer s3Srv.Close()
 	cfg.S3PublicURL = s3Srv.URL
 
 	lcWorker := lifecycle.NewWorker(svc)
-	consoleSrv := httptest.NewServer(console.NewServer(svc, pool, lcWorker))
-	defer consoleSrv.Close()
+	consoleHandler := console.NewServer(svc, pool, lcWorker)
+	consoleHandler.SetReplicator(repWorker)
+	consoleSrv := httptest.NewServer(consoleHandler)
+	cfg.ConsolePublicURL = consoleSrv.URL
+
+	t.Cleanup(func() {
+		consoleSrv.Close()
+		s3Srv.Close()
+		svc.Events.Close()
+		pool.Close()
+	})
+	return &consoleTestEnv{
+		pool:       pool,
+		svc:        svc,
+		s3Srv:      s3Srv,
+		consoleSrv: consoleSrv,
+		cipher:     cipher,
+	}
+}
+
+func TestConsoleAPIWorkflow(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	consoleSrv := env.consoleSrv
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
@@ -269,5 +334,430 @@ func TestConsoleAPIWorkflow(t *testing.T) {
 	_ = htmlResp.Body.Close()
 	if !strings.Contains(string(htmlBody), "Kloud") {
 		t.Fatalf("unexpected SPA HTML")
+	}
+}
+
+func TestConsole2FAAndLoginRateLimit(t *testing.T) {
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.LoginMaxAttempts = 3
+		c.LoginWindow = time.Minute
+	})
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	// Login first.
+	resp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 2FA setup.
+	setupResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/2fa/setup", "application/json", nil)
+	if err != nil || setupResp.StatusCode != http.StatusOK {
+		t.Fatalf("2fa setup failed: resp=%v err=%v", setupResp, err)
+	}
+	var setupData struct {
+		Secret     string `json:"secret"`
+		OTPAuthURI string `json:"otpauth_uri"`
+	}
+	_ = json.NewDecoder(setupResp.Body).Decode(&setupData)
+	_ = setupResp.Body.Close()
+	if setupData.Secret == "" || !strings.HasPrefix(setupData.OTPAuthURI, "otpauth://totp/") {
+		t.Fatalf("unexpected 2fa setup payload: %+v", setupData)
+	}
+
+	// Enable 2FA with computed TOTP code.
+	code, err := crypto.ComputeTOTP(setupData.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("ComputeTOTP: %v", err)
+	}
+	enResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/2fa/enable", "application/json", strings.NewReader(`{"code":"`+code+`"}`))
+	if err != nil || enResp.StatusCode != http.StatusOK {
+		t.Fatalf("2fa enable failed: resp=%v err=%v", enResp, err)
+	}
+	_ = enResp.Body.Close()
+
+	// Logout.
+	outResp, _ := client.Post(env.consoleSrv.URL+"/api/v1/auth/logout", "application/json", nil)
+	_ = outResp.Body.Close()
+
+	// Login without TOTP -> 200 {mfa_required: true}.
+	mfaResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123"}`))
+	if err != nil || mfaResp.StatusCode != http.StatusOK {
+		t.Fatalf("mfa prompt failed: resp=%v err=%v", mfaResp, err)
+	}
+	var mfaData struct {
+		MFARequired bool `json:"mfa_required"`
+	}
+	_ = json.NewDecoder(mfaResp.Body).Decode(&mfaData)
+	_ = mfaResp.Body.Close()
+	if !mfaData.MFARequired {
+		t.Fatalf("expected mfa_required=true")
+	}
+
+	// Login with valid TOTP -> authenticated.
+	code, err = crypto.ComputeTOTP(setupData.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("ComputeTOTP: %v", err)
+	}
+	okResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123","totp_code":"`+code+`"}`))
+	if err != nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("2fa login failed: resp=%v err=%v", okResp, err)
+	}
+	_ = okResp.Body.Close()
+
+	// Disable 2FA.
+	disResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/2fa/disable", "application/json", strings.NewReader(`{"password":"kloudadmin123"}`))
+	if err != nil || disResp.StatusCode != http.StatusOK {
+		t.Fatalf("2fa disable failed: resp=%v err=%v", disResp, err)
+	}
+	_ = disResp.Body.Close()
+
+	// Login rate limit: 3 bad logins then 4th gets 429.
+	anonClient := &http.Client{}
+	for i := 0; i < 3; i++ {
+		r, _ := anonClient.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"bruteforce","password":"wrong"}`))
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, r.StatusCode)
+		}
+		_ = r.Body.Close()
+	}
+	r4, _ := anonClient.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"bruteforce","password":"wrong"}`))
+	if r4.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after max login attempts, got %d", r4.StatusCode)
+	}
+	_ = r4.Body.Close()
+}
+
+func TestConsoleOIDCSSO(t *testing.T) {
+	var idpURL string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 idpURL,
+				"authorization_endpoint": idpURL + "/authorize",
+				"token_endpoint":         idpURL + "/token",
+				"userinfo_endpoint":      idpURL + "/userinfo",
+			})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"access_token": "mock-access-token",
+				"token_type":   "Bearer",
+			})
+		case "/userinfo":
+			if r.Header.Get("Authorization") != "Bearer mock-access-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"sub":                "oidc-sub-123",
+				"email":              "sso.alice@test.local",
+				"preferred_username": "alice",
+				"name":               "Alice SSO",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	idpURL = idp.URL
+
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.OIDCIssuer = idp.URL
+		c.OIDCClientID = "kloud-client"
+		c.OIDCClientSecret = "kloud-secret"
+		c.OIDCProviderName = "MockIdP"
+	})
+
+	// Check /api/v1/auth/providers.
+	pResp, err := http.Get(env.consoleSrv.URL + "/api/v1/auth/providers")
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("providers failed: %v", err)
+	}
+	var prov struct {
+		OIDCEnabled bool   `json:"oidc_enabled"`
+		Name        string `json:"oidc_provider_name"`
+	}
+	_ = json.NewDecoder(pResp.Body).Decode(&prov)
+	_ = pResp.Body.Close()
+	if !prov.OIDCEnabled || prov.Name != "MockIdP" {
+		t.Fatalf("unexpected providers: %+v", prov)
+	}
+
+	// Start OIDC login without following redirects so we can capture state cookie & query.
+	jar, _ := cookiejar.New(nil)
+	noRedir := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	loginResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/login")
+	if err != nil || loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("oidc login redirect failed: resp=%v err=%v", loginResp, err)
+	}
+	loc, _ := url.Parse(loginResp.Header.Get("Location"))
+	_ = loginResp.Body.Close()
+	state := loc.Query().Get("state")
+	if state == "" || loc.Host != strings.TrimPrefix(idp.URL, "http://") {
+		t.Fatalf("unexpected oidc redirect location: %s", loc.String())
+	}
+
+	// Complete callback.
+	cbResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?code=authcode1&state=" + url.QueryEscape(state))
+	if err != nil || cbResp.StatusCode != http.StatusFound || cbResp.Header.Get("Location") != "/" {
+		t.Fatalf("oidc callback failed: status=%v loc=%s err=%v", cbResp.StatusCode, cbResp.Header.Get("Location"), err)
+	}
+	_ = cbResp.Body.Close()
+
+	// Session cookie should now authenticate /api/v1/auth/me as auto-provisioned alice.
+	meResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/me")
+	if err != nil || meResp.StatusCode != http.StatusOK {
+		t.Fatalf("/me after OIDC failed: status=%v err=%v", meResp.StatusCode, err)
+	}
+	var meData struct {
+		User model.User `json:"user"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&meData)
+	_ = meResp.Body.Close()
+	if meData.User.Username != "alice" || meData.User.Email != "sso.alice@test.local" {
+		t.Fatalf("unexpected OIDC user: %+v", meData.User)
+	}
+}
+
+func TestConsoleSharesThumbnailsRangeMetadataWebhooksScrubAndRotateKey(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	ctx := context.Background()
+
+	// Start HMAC webhook receiver.
+	var (
+		whMu      sync.Mutex
+		whPayload []byte
+		whSig     string
+		whCh      = make(chan struct{}, 4)
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		whMu.Lock()
+		whPayload = b
+		whSig = r.Header.Get("X-Kloud-Signature-256")
+		whMu.Unlock()
+		select {
+		case whCh <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	loginResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v", err)
+	}
+	_ = loginResp.Body.Close()
+
+	// Create encrypted bucket.
+	bResp, err := client.Post(env.consoleSrv.URL+"/api/v1/buckets", "application/json", strings.NewReader(`{"name":"media-box","default_encryption":"AES256"}`))
+	if err != nil || bResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create bucket failed: resp=%v err=%v", bResp, err)
+	}
+	_ = bResp.Body.Close()
+
+	// Configure webhook on media-box.
+	whReqBody := `{"rules":[{"id":"r1","url":"` + whSrv.URL + `","events":["s3:ObjectCreated:*"],"secret":"topsecret","enabled":true}]}`
+	whReq, _ := http.NewRequest(http.MethodPut, env.consoleSrv.URL+"/api/v1/buckets/media-box/webhooks", strings.NewReader(whReqBody))
+	whReq.Header.Set("Content-Type", "application/json")
+	whResp, err := client.Do(whReq)
+	if err != nil || whResp.StatusCode != http.StatusOK {
+		t.Fatalf("put webhooks failed: resp=%v err=%v", whResp, err)
+	}
+	_ = whResp.Body.Close()
+
+	// Create an access key to verify RotateMasterKey keeps it usable.
+	akResp, err := client.Post(env.consoleSrv.URL+"/api/v1/access-keys", "application/json", strings.NewReader(`{"name":"rotate-check"}`))
+	if err != nil || akResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create access key failed: resp=%v err=%v", akResp, err)
+	}
+	var akData struct {
+		AccessKey struct {
+			AccessKeyID string `json:"access_key_id"`
+		} `json:"access_key"`
+		Secret string `json:"secret_access_key"`
+	}
+	_ = json.NewDecoder(akResp.Body).Decode(&akData)
+	_ = akResp.Body.Close()
+
+	// Upload a real PNG image for thumbnail test.
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			img.Set(x, y, color.RGBA{R: 30, G: 140, B: 220, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+
+	uploadBytes := func(key, ct string, data []byte) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("key", key)
+		fw, _ := mw.CreateFormFile("file", key)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		upResp, err := client.Post(env.consoleSrv.URL+"/api/v1/buckets/media-box/objects/upload", mw.FormDataContentType(), &buf)
+		if err != nil || upResp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload %s failed: resp=%v err=%v", key, upResp, err)
+		}
+		_ = upResp.Body.Close()
+	}
+
+	uploadBytes("pic.png", "image/png", pngBuf.Bytes())
+	uploadBytes("story.txt", "text/plain", []byte("0123456789abcdefghij"))
+
+	// Verify HMAC webhook delivery.
+	select {
+	case <-whCh:
+		whMu.Lock()
+		gotSig := whSig
+		gotPayload := append([]byte(nil), whPayload...)
+		whMu.Unlock()
+		mac := hmac.New(sha256.New, []byte("topsecret"))
+		mac.Write(gotPayload)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if gotSig != wantSig {
+			t.Fatalf("webhook HMAC mismatch: got %q want %q", gotSig, wantSig)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for webhook delivery")
+	}
+
+	// Thumbnail endpoint returns image/jpeg.
+	thResp, err := client.Get(env.consoleSrv.URL + "/api/v1/buckets/media-box/objects/thumbnail?key=pic.png&w=64")
+	if err != nil || thResp.StatusCode != http.StatusOK || thResp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("thumbnail failed: status=%v ct=%s err=%v", thResp.StatusCode, thResp.Header.Get("Content-Type"), err)
+	}
+	thBytes, _ := io.ReadAll(thResp.Body)
+	_ = thResp.Body.Close()
+	if len(thBytes) < 10 {
+		t.Fatalf("thumbnail body unexpectedly empty")
+	}
+
+	// Console Range download -> 206 Partial Content.
+	rngReq, _ := http.NewRequest(http.MethodGet, env.consoleSrv.URL+"/api/v1/buckets/media-box/objects/download?key=story.txt", nil)
+	rngReq.Header.Set("Range", "bytes=0-9")
+	rngResp, err := client.Do(rngReq)
+	if err != nil || rngResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range download failed: status=%v err=%v", rngResp.StatusCode, err)
+	}
+	rngBody, _ := io.ReadAll(rngResp.Body)
+	_ = rngResp.Body.Close()
+	if string(rngBody) != "0123456789" {
+		t.Fatalf("unexpected range body: %q", string(rngBody))
+	}
+
+	// Update metadata.
+	metaReq, _ := http.NewRequest(http.MethodPut, env.consoleSrv.URL+"/api/v1/buckets/media-box/objects/metadata", strings.NewReader(`{"key":"story.txt","content_type":"text/markdown","user_metadata":{"author":"kloud"}}`))
+	metaReq.Header.Set("Content-Type", "application/json")
+	metaResp, err := client.Do(metaReq)
+	if err != nil || metaResp.StatusCode != http.StatusOK {
+		t.Fatalf("metadata update failed: status=%v err=%v", metaResp.StatusCode, err)
+	}
+	var metaObj model.ObjectVersion
+	_ = json.NewDecoder(metaResp.Body).Decode(&metaObj)
+	_ = metaResp.Body.Close()
+	if metaObj.ContentType != "text/markdown" || metaObj.UserMetadata["author"] != "kloud" {
+		t.Fatalf("unexpected updated metadata: %+v", metaObj)
+	}
+
+	// Short share links: public + password-protected + max_downloads exhaustion.
+	pubShareResp, err := client.Post(env.consoleSrv.URL+"/api/v1/buckets/media-box/shares", "application/json", strings.NewReader(`{"key":"story.txt","slug":"pub123","max_downloads":1}`))
+	if err != nil || pubShareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create public share failed: status=%v err=%v", pubShareResp.StatusCode, err)
+	}
+	_ = pubShareResp.Body.Close()
+
+	// Public share download works once, then returns 410 Gone.
+	anon := &http.Client{}
+	sDL1, err := anon.Get(env.consoleSrv.URL + "/s/pub123?dl=1")
+	if err != nil || sDL1.StatusCode != http.StatusOK {
+		t.Fatalf("public share dl 1 failed: status=%v err=%v", sDL1.StatusCode, err)
+	}
+	dl1Body, _ := io.ReadAll(sDL1.Body)
+	_ = sDL1.Body.Close()
+	if string(dl1Body) != "0123456789abcdefghij" {
+		t.Fatalf("unexpected share body: %q", string(dl1Body))
+	}
+	sDL2, _ := anon.Get(env.consoleSrv.URL + "/s/pub123?dl=1")
+	if sDL2.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone after max_downloads exhausted, got %d", sDL2.StatusCode)
+	}
+	_ = sDL2.Body.Close()
+
+	// Password-protected share: wrong password -> 401, right password -> 200.
+	pwShareResp, err := client.Post(env.consoleSrv.URL+"/api/v1/buckets/media-box/shares", "application/json", strings.NewReader(`{"key":"story.txt","slug":"sec456","password":"open-sesame"}`))
+	if err != nil || pwShareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create protected share failed: status=%v err=%v", pwShareResp.StatusCode, err)
+	}
+	_ = pwShareResp.Body.Close()
+
+	wrongResp, _ := anon.PostForm(env.consoleSrv.URL+"/s/sec456/download", url.Values{"password": {"nope"}})
+	if wrongResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong share password, got %d", wrongResp.StatusCode)
+	}
+	_ = wrongResp.Body.Close()
+
+	rightResp, _ := anon.PostForm(env.consoleSrv.URL+"/s/sec456/download", url.Values{"password": {"open-sesame"}})
+	if rightResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on right share password, got %d", rightResp.StatusCode)
+	}
+	rightBody, _ := io.ReadAll(rightResp.Body)
+	_ = rightResp.Body.Close()
+	if string(rightBody) != "0123456789abcdefghij" {
+		t.Fatalf("unexpected protected share payload: %q", string(rightBody))
+	}
+
+	// Scrub endpoint reports zero corrupt/missing blobs.
+	scResp, err := client.Post(env.consoleSrv.URL+"/api/v1/admin/maintenance/scrub", "application/json", nil)
+	if err != nil || scResp.StatusCode != http.StatusOK {
+		t.Fatalf("scrub failed: status=%v err=%v", scResp.StatusCode, err)
+	}
+	var scRep model.ScrubReport
+	_ = json.NewDecoder(scResp.Body).Decode(&scRep)
+	_ = scResp.Body.Close()
+	if scRep.Checked < 2 || scRep.Corrupted != 0 || scRep.Missing != 0 {
+		t.Fatalf("unexpected scrub report: %+v", scRep)
+	}
+
+	// RotateMasterKey re-encrypts access keys and SSE DEKs without breaking reads.
+	newCipher, err := crypto.NewCipher("new-rotated-master-key-32-bytes!")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	counts, err := env.svc.RotateMasterKey(ctx, env.cipher, newCipher)
+	if err != nil {
+		t.Fatalf("RotateMasterKey: %v", err)
+	}
+	if counts["access_keys"] < 1 || counts["objects_sse"] < 2 {
+		t.Fatalf("unexpected rotation counts: %+v", counts)
+	}
+	env.svc.Cipher = newCipher
+	gotSecret, _, _, err := env.svc.LookupAccessKeySecret(ctx, akData.AccessKey.AccessKeyID)
+	if err != nil || gotSecret != akData.Secret {
+		t.Fatalf("access key unreadable after rotation: err=%v", err)
+	}
+	bMeta, _ := env.svc.Buckets.GetBucketByName(ctx, "media-box")
+	storyObj, _ := env.svc.Objects.GetLatestObject(ctx, bMeta.ID, "story.txt")
+	rc, err := env.svc.OpenObject(storyObj)
+	if err != nil {
+		t.Fatalf("OpenObject after rotation failed: %v", err)
+	}
+	afterRot, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(afterRot) != "0123456789abcdefghij" {
+		t.Fatalf("unexpected payload after key rotation: %q", string(afterRot))
 	}
 }

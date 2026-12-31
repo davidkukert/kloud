@@ -1,0 +1,400 @@
+package console
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"math/big"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	slugRe        = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,32}$`)
+	slugAlphabet  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+
+func generateShareSlug(n int) (string, error) {
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(slugAlphabet)))
+	for i := range b {
+		v, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		b[i] = slugAlphabet[v.Int64()]
+	}
+	return string(b), nil
+}
+
+func (s *Server) shareURL(slug string) string {
+	return s.svc.Cfg.ConsolePublicURL + "/s/" + slug
+}
+
+func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Shares == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "serviço de compartilhamento indisponível")
+		return
+	}
+	user := currentUser(r)
+	var filter *uuid.UUID
+	if user.Role != model.RoleAdmin {
+		filter = &user.ID
+	}
+	items, err := s.svc.Shares.ListShares(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar compartilhamentos")
+		return
+	}
+	type shareResp struct {
+		model.ShareLink
+		URL string `json:"url"`
+	}
+	out := make([]shareResp, 0, len(items))
+	for _, it := range items {
+		out = append(out, shareResp{ShareLink: it, URL: s.shareURL(it.Slug)})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shares": out})
+}
+
+func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Shares == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "serviço de compartilhamento indisponível")
+		return
+	}
+	user := currentUser(r)
+	bucketName := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanReadBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	var req struct {
+		Key          string `json:"key"`
+		VersionID    string `json:"version_id"`
+		Slug         string `json:"slug"`
+		Password     string `json:"password"`
+		MaxDownloads int    `json:"max_downloads"`
+		ExpiresHours int    `json:"expires_hours"`
+		ExpiresAt    string `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeJSONError(w, http.StatusBadRequest, "key é obrigatória")
+		return
+	}
+	if req.VersionID != "" {
+		if obj, err := s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID); err != nil || obj.IsDeleteMarker {
+			writeJSONError(w, http.StatusNotFound, "versão do objeto não encontrada")
+			return
+		}
+	} else {
+		if obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key); err != nil || obj.IsDeleteMarker {
+			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+			return
+		}
+	}
+
+	slug := strings.TrimSpace(req.Slug)
+	if slug != "" {
+		if !slugRe.MatchString(slug) {
+			writeJSONError(w, http.StatusBadRequest, "slug inválido: use 3 a 32 caracteres (letras, números, _ ou -)")
+			return
+		}
+	} else {
+		slug, err = generateShareSlug(8)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao gerar link")
+			return
+		}
+	}
+
+	pwdHash := ""
+	if req.Password != "" {
+		h, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao proteger senha")
+			return
+		}
+		pwdHash = string(h)
+	}
+
+	var expiresAt *time.Time
+	if req.ExpiresAt != "" {
+		t, err := time.Parse(time.RFC3339, req.ExpiresAt)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "expires_at deve estar em formato RFC3339")
+			return
+		}
+		expiresAt = &t
+	} else if req.ExpiresHours > 0 {
+		t := time.Now().UTC().Add(time.Duration(req.ExpiresHours) * time.Hour)
+		expiresAt = &t
+	}
+
+	maxDL := req.MaxDownloads
+	if maxDL < 0 {
+		maxDL = 0
+	}
+
+	link := &model.ShareLink{
+		ID:           uuid.New(),
+		Slug:         slug,
+		BucketID:     b.ID,
+		BucketName:   b.Name,
+		ObjectKey:    req.Key,
+		VersionID:    req.VersionID,
+		CreatedBy:    user.ID,
+		PasswordHash: pwdHash,
+		MaxDownloads: maxDL,
+		ExpiresAt:    expiresAt,
+	}
+	if err := s.svc.Shares.CreateShare(r.Context(), link); err != nil {
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, "este slug já está em uso")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao criar compartilhamento")
+		return
+	}
+	s.recordConsoleAudit(r, "CreateShareLink", b.Name, req.Key, http.StatusCreated)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"share": link,
+		"url":   s.shareURL(link.Slug),
+	})
+}
+
+func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Shares == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "serviço de compartilhamento indisponível")
+		return
+	}
+	user := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	var ownerFilter *uuid.UUID
+	if user.Role != model.RoleAdmin {
+		ownerFilter = &user.ID
+	}
+	if err := s.svc.Shares.DeleteShare(r.Context(), id, ownerFilter); err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "link não encontrado")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao remover link")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleViewShare(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Shares == nil {
+		renderShareMessage(w, http.StatusServiceUnavailable, "Serviço indisponível", "O serviço de compartilhamento não está habilitado.")
+		return
+	}
+	slug := r.PathValue("slug")
+	link, err := s.svc.Shares.GetShareBySlug(r.Context(), slug)
+	if err != nil {
+		renderShareMessage(w, http.StatusNotFound, "Link não encontrado", "Este link de compartilhamento não existe ou foi removido.")
+		return
+	}
+	if shareExpiredOrExhausted(link) {
+		renderShareMessage(w, http.StatusGone, "Link expirado", "Este link atingiu o limite de downloads ou expirou.")
+		return
+	}
+	obj, err := s.loadShareObject(r, link)
+	if err != nil {
+		renderShareMessage(w, http.StatusNotFound, "Arquivo indisponível", "O arquivo compartilhado não está mais disponível.")
+		return
+	}
+
+	if r.URL.Query().Get("dl") == "1" && !link.HasPassword {
+		s.streamShareDownload(w, r, link, obj)
+		return
+	}
+	renderSharePage(w, http.StatusOK, link, obj, "")
+}
+
+func (s *Server) handleDownloadShare(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Shares == nil {
+		renderShareMessage(w, http.StatusServiceUnavailable, "Serviço indisponível", "O serviço de compartilhamento não está habilitado.")
+		return
+	}
+	slug := r.PathValue("slug")
+	link, err := s.svc.Shares.GetShareBySlug(r.Context(), slug)
+	if err != nil {
+		renderShareMessage(w, http.StatusNotFound, "Link não encontrado", "Este link de compartilhamento não existe ou foi removido.")
+		return
+	}
+	if shareExpiredOrExhausted(link) {
+		renderShareMessage(w, http.StatusGone, "Link expirado", "Este link atingiu o limite de downloads ou expirou.")
+		return
+	}
+	obj, err := s.loadShareObject(r, link)
+	if err != nil {
+		renderShareMessage(w, http.StatusNotFound, "Arquivo indisponível", "O arquivo compartilhado não está mais disponível.")
+		return
+	}
+	if link.HasPassword {
+		_ = r.ParseForm()
+		pwd := r.FormValue("password")
+		if bcrypt.CompareHashAndPassword([]byte(link.PasswordHash), []byte(pwd)) != nil {
+			renderSharePage(w, http.StatusUnauthorized, link, obj, "Senha incorreta. Tente novamente.")
+			return
+		}
+	}
+	s.streamShareDownload(w, r, link, obj)
+}
+
+func (s *Server) loadShareObject(r *http.Request, link *model.ShareLink) (*model.ObjectVersion, error) {
+	var (
+		obj *model.ObjectVersion
+		err error
+	)
+	if link.VersionID != "" {
+		obj, err = s.svc.Objects.GetObjectByVersion(r.Context(), link.BucketID, link.ObjectKey, link.VersionID)
+	} else {
+		obj, err = s.svc.Objects.GetLatestObject(r.Context(), link.BucketID, link.ObjectKey)
+	}
+	if err != nil || obj.IsDeleteMarker {
+		return nil, repo.ErrNotFound
+	}
+	return obj, nil
+}
+
+func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, link *model.ShareLink, obj *model.ObjectVersion) {
+	if err := s.svc.Shares.IncrementShareDownload(r.Context(), link.ID); err != nil {
+		renderShareMessage(w, http.StatusGone, "Link expirado", "Este link atingiu o limite de downloads ou expirou.")
+		return
+	}
+	rc, err := s.svc.OpenObject(obj)
+	if err != nil {
+		renderShareMessage(w, http.StatusInternalServerError, "Erro interno", "Não foi possível abrir o arquivo.")
+		return
+	}
+	defer rc.Close()
+	filename := filepath.Base(obj.Key)
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(filename, `"`, `\"`)))
+	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, rc)
+}
+
+func shareExpiredOrExhausted(link *model.ShareLink) bool {
+	if link.ExpiresAt != nil && time.Now().UTC().After(*link.ExpiresAt) {
+		return true
+	}
+	if link.MaxDownloads > 0 && link.DownloadCount >= link.MaxDownloads {
+		return true
+	}
+	return false
+}
+
+func formatBytesSimple(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+func renderSharePage(w http.ResponseWriter, status int, link *model.ShareLink, obj *model.ObjectVersion, errMsg string) {
+	name := html.EscapeString(filepath.Base(obj.Key))
+	meta := formatBytesSimple(obj.Size) + " · " + html.EscapeString(obj.ContentType)
+	extra := ""
+	if link.ExpiresAt != nil {
+		extra += fmt.Sprintf(`<div class="meta-item">Expira em %s</div>`, html.EscapeString(link.ExpiresAt.Local().Format("02/01/2006 15:04")))
+	}
+	if link.MaxDownloads > 0 {
+		rem := link.MaxDownloads - link.DownloadCount
+		if rem < 0 {
+			rem = 0
+		}
+		extra += fmt.Sprintf(`<div class="meta-item">%d download(s) restante(s)</div>`, rem)
+	}
+	errHTML := ""
+	if errMsg != "" {
+		errHTML = fmt.Sprintf(`<div class="err">%s</div>`, html.EscapeString(errMsg))
+	}
+	action := ""
+	if link.HasPassword {
+		action = fmt.Sprintf(`<form method="POST" action="/s/%s/download">%s<input type="password" name="password" placeholder="Digite a senha do arquivo" required autofocus /><button type="submit">Desbloquear e Baixar</button></form>`, html.EscapeString(link.Slug), errHTML)
+	} else {
+		action = fmt.Sprintf(`<a class="btn" href="/s/%s?dl=1">Baixar arquivo</a>`, html.EscapeString(link.Slug))
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>%s — Kloud</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#0284c7;--accent-h:#0369a1;--err:#dc2626;}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#38bdf8;--accent-h:#0ea5e9;--err:#f87171;}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);}
+.card{width:100%%;max-width:440px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:0 12px 32px rgba(0,0,0,.08);}
+.brand{font-weight:700;font-size:15px;color:var(--accent);letter-spacing:.02em;margin-bottom:20px;}
+h1{font-size:20px;margin:0 0 8px;word-break:break-word;}.sub{font-size:13px;color:var(--muted);margin-bottom:16px;}
+.meta-item{font-size:12px;color:var(--muted);margin-top:4px;}
+.sep{height:1px;background:var(--border);margin:20px 0;}
+input{width:100%%;padding:11px 13px;border:1px solid var(--border);border-radius:10px;background:transparent;color:var(--text);font-size:14px;margin-bottom:12px;}
+button,.btn{display:block;width:100%%;text-align:center;text-decoration:none;border:0;border-radius:10px;padding:12px;background:var(--accent);color:#fff;font-weight:600;font-size:14px;cursor:pointer;}
+button:hover,.btn:hover{background:var(--accent-h);}
+.err{background:rgba(220,38,38,.12);color:var(--err);padding:8px 12px;border-radius:8px;font-size:13px;margin-bottom:12px;}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">KLOUD · Arquivo Compartilhado</div>
+  <h1>%s</h1>
+  <div class="sub">%s</div>
+  %s
+  <div class="sep"></div>
+  %s
+</div>
+</body>
+</html>`, name, name, meta, extra, action)
+}
+
+func renderShareMessage(w http.ResponseWriter, status int, title, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>%s — Kloud</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#0284c7;}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#38bdf8;}}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);}
+.card{width:100%%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;text-align:center;}
+.brand{font-weight:700;font-size:14px;color:var(--accent);margin-bottom:16px;}h1{font-size:20px;margin:0 0 8px;}p{font-size:14px;color:var(--muted);margin:0;}
+</style></head><body><div class="card"><div class="brand">KLOUD</div><h1>%s</h1><p>%s</p></div></body></html>`,
+		html.EscapeString(title), html.EscapeString(title), html.EscapeString(body))
+}

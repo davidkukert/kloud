@@ -17,6 +17,7 @@ import (
 
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/google/uuid"
+	"github.com/klauspost/compress/zstd"
 )
 
 var ErrInvalidStorageKey = errors.New("invalid storage key")
@@ -25,6 +26,7 @@ var ErrInvalidStorageKey = errors.New("invalid storage key")
 type WriteResult struct {
 	StorageKey string
 	Size       int64  // plaintext size
+	StoredSize int64  // actual bytes stored on disk (after compression/encryption)
 	ETag       string // lowercase hex MD5 (or composite "<md5>-<N>" for multipart) computed over plaintext
 	SHA256Hex  string // SHA-256 computed over plaintext
 }
@@ -38,7 +40,6 @@ type PartSource struct {
 }
 
 // LocalStore stores immutable object blobs and multipart part files on the local filesystem.
-// User-supplied bucket names and object keys never touch filesystem paths.
 type LocalStore struct {
 	rootDir      string
 	objectsDir   string
@@ -66,19 +67,21 @@ func NewLocalStore(rootDir string) (*LocalStore, error) {
 	return s, nil
 }
 
-// Put streams r into a temporary file, computes MD5/SHA-256/size, and atomically moves it into objects/.
 func (s *LocalStore) Put(r io.Reader) (*WriteResult, error) {
-	return s.PutWithLimit(r, 0)
+	return s.PutAdvanced(r, 0, nil, "")
 }
 
-// PutWithLimit behaves like Put and fails if more than maxBytes are read (when maxBytes > 0).
 func (s *LocalStore) PutWithLimit(r io.Reader, maxBytes int64) (*WriteResult, error) {
-	return s.PutEncrypted(r, maxBytes, nil)
+	return s.PutAdvanced(r, maxBytes, nil, "")
 }
 
-// PutEncrypted writes r atomically into objects/. When dataKey is non-empty, ciphertext is encrypted
-// in 64 KiB AES-256-GCM chunks while Size, ETag (MD5), and SHA256Hex are computed over plaintext.
 func (s *LocalStore) PutEncrypted(r io.Reader, maxBytes int64, dataKey []byte) (*WriteResult, error) {
+	return s.PutAdvanced(r, maxBytes, dataKey, "")
+}
+
+// PutAdvanced streams plaintext through optional zstd compression and optional chunked AES-256-GCM encryption.
+// Size, ETag (MD5), and SHA256Hex are always computed over plaintext; StoredSize holds the on-disk byte count.
+func (s *LocalStore) PutAdvanced(r io.Reader, maxBytes int64, dataKey []byte, compression string) (*WriteResult, error) {
 	id := uuid.NewString()
 	compact := strings.ReplaceAll(id, "-", "")
 	storageKey := filepath.ToSlash(filepath.Join("objects", compact[0:2], compact[2:4], id))
@@ -92,12 +95,7 @@ func (s *LocalStore) PutEncrypted(r io.Reader, maxBytes int64, dataKey []byte) (
 		return nil, fmt.Errorf("create shard dir: %w", err)
 	}
 
-	var res *WriteResult
-	if len(dataKey) > 0 {
-		res, err = writeEncryptedAtomically(tmpPath, destPath, r, maxBytes, dataKey)
-	} else {
-		res, err = writeAtomically(tmpPath, destPath, r, maxBytes)
-	}
+	res, err := writeAdvancedAtomically(tmpPath, destPath, r, maxBytes, dataKey, compression)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +103,6 @@ func (s *LocalStore) PutEncrypted(r io.Reader, maxBytes int64, dataKey []byte) (
 	return res, nil
 }
 
-// Open opens an existing raw stored object blob for reading.
 func (s *LocalStore) Open(storageKey string) (*os.File, error) {
 	fullPath, err := s.resolveSafePath(storageKey)
 	if err != nil {
@@ -114,24 +111,41 @@ func (s *LocalStore) Open(storageKey string) (*os.File, error) {
 	return os.Open(fullPath)
 }
 
-// OpenObject opens an object for reading/seeking, transparently decrypting if dataKey is provided.
 func (s *LocalStore) OpenObject(storageKey string, dataKey []byte, plaintextSize int64) (io.ReadSeekCloser, error) {
+	return s.OpenObjectAdvanced(storageKey, dataKey, plaintextSize, "")
+}
+
+// OpenObjectAdvanced opens a stored blob and transparently reverses encryption and zstd compression.
+func (s *LocalStore) OpenObjectAdvanced(storageKey string, dataKey []byte, plaintextSize int64, compression string) (io.ReadSeekCloser, error) {
 	f, err := s.Open(storageKey)
 	if err != nil {
 		return nil, err
 	}
-	if len(dataKey) == 0 {
-		return f, nil
+	var reader io.ReadSeekCloser = f
+	if len(dataKey) > 0 {
+		encPlainSize := plaintextSize
+		if compression == model.CompressionZstd {
+			// When zstd-compressed before encrypting, derive compressed size from disk file stat.
+			encPlainSize = -1
+		}
+		dec, err := NewChunkedDecryptReader(f, dataKey, encPlainSize)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		reader = dec
 	}
-	dec, err := NewChunkedDecryptReader(f, dataKey, plaintextSize)
-	if err != nil {
-		_ = f.Close()
-		return nil, err
+	if compression == model.CompressionZstd {
+		zr, err := newZstdReadSeekCloser(reader, plaintextSize)
+		if err != nil {
+			_ = reader.Close()
+			return nil, err
+		}
+		return zr, nil
 	}
-	return dec, nil
+	return reader, nil
 }
 
-// Copy duplicates an existing blob into a new immutable storage key.
 func (s *LocalStore) Copy(srcStorageKey string) (*WriteResult, error) {
 	src, err := s.Open(srcStorageKey)
 	if err != nil {
@@ -141,17 +155,19 @@ func (s *LocalStore) Copy(srcStorageKey string) (*WriteResult, error) {
 	return s.Put(src)
 }
 
-// CopyReencrypted reads an object using srcKey (or plaintext if empty) and writes a new blob encrypted with dstKey (or plaintext if empty).
 func (s *LocalStore) CopyReencrypted(srcStorageKey string, srcKey []byte, plaintextSize int64, dstKey []byte) (*WriteResult, error) {
-	rc, err := s.OpenObject(srcStorageKey, srcKey, plaintextSize)
+	return s.CopyAdvanced(srcStorageKey, srcKey, plaintextSize, "", dstKey, "")
+}
+
+func (s *LocalStore) CopyAdvanced(srcStorageKey string, srcKey []byte, plaintextSize int64, srcComp string, dstKey []byte, dstComp string) (*WriteResult, error) {
+	rc, err := s.OpenObjectAdvanced(srcStorageKey, srcKey, plaintextSize, srcComp)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return s.PutEncrypted(rc, 0, dstKey)
+	return s.PutAdvanced(rc, 0, dstKey, dstComp)
 }
 
-// Delete removes a stored blob from disk, ignoring os.ErrNotExist.
 func (s *LocalStore) Delete(storageKey string) error {
 	if storageKey == "" {
 		return nil
@@ -166,7 +182,6 @@ func (s *LocalStore) Delete(storageKey string) error {
 	return nil
 }
 
-// PutPart stores a multipart upload part atomically under multipart/<uploadID>/<partNumber>.
 func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBytes int64) (*WriteResult, error) {
 	if !isSafeID(uploadID) {
 		return nil, fmt.Errorf("invalid upload id: %q", uploadID)
@@ -185,7 +200,7 @@ func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBy
 	}
 
 	tmpPath := filepath.Join(s.tmpDir, fmt.Sprintf("part-%s-%d-%s", uploadID, partNumber, uuid.NewString()))
-	res, err := writeAtomically(tmpPath, destPath, r, maxBytes)
+	res, err := writeAdvancedAtomically(tmpPath, destPath, r, maxBytes, nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -193,40 +208,19 @@ func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBy
 	return res, nil
 }
 
-// AssembleParts concatenates multipart parts in order into an unencrypted immutable object blob.
 func (s *LocalStore) AssembleParts(uploadID string, parts []PartSource) (*WriteResult, error) {
-	return s.AssemblePartsEncrypted(uploadID, parts, nil)
+	return s.AssemblePartsAdvanced(uploadID, parts, nil, "")
 }
 
-// AssemblePartsEncrypted concatenates multipart parts in order and optionally encrypts the final blob.
 func (s *LocalStore) AssemblePartsEncrypted(uploadID string, parts []PartSource, dataKey []byte) (*WriteResult, error) {
+	return s.AssemblePartsAdvanced(uploadID, parts, dataKey, "")
+}
+
+// AssemblePartsAdvanced concatenates multipart parts in order with optional zstd compression and SSE-S3 encryption.
+func (s *LocalStore) AssemblePartsAdvanced(uploadID string, parts []PartSource, dataKey []byte, compression string) (*WriteResult, error) {
 	if len(parts) == 0 {
 		return nil, errors.New("cannot assemble zero parts")
 	}
-
-	id := uuid.NewString()
-	compact := strings.ReplaceAll(id, "-", "")
-	storageKey := filepath.ToSlash(filepath.Join("objects", compact[0:2], compact[2:4], id))
-	destPath, err := s.resolveSafePath(storageKey)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
-		return nil, fmt.Errorf("create shard dir: %w", err)
-	}
-
-	tmpPath := filepath.Join(s.tmpDir, "assemble-"+uploadID+"-"+id)
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return nil, fmt.Errorf("create temp assemble file: %w", err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = out.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
 
 	etagHash := md5.New()
 	for _, part := range parts {
@@ -238,19 +232,17 @@ func (s *LocalStore) AssemblePartsEncrypted(uploadID string, parts []PartSource,
 		_, _ = etagHash.Write(rawMD5)
 	}
 
-	shaHash := sha256.New()
 	pr, pw := io.Pipe()
 	copyErrCh := make(chan error, 1)
 	go func() {
 		var wErr error
-		mw := io.MultiWriter(pw, shaHash)
 		for _, part := range parts {
 			f, openErr := s.Open(part.StorageKey)
 			if openErr != nil {
 				wErr = fmt.Errorf("open part %d: %w", part.PartNumber, openErr)
 				break
 			}
-			_, cErr := io.Copy(mw, f)
+			_, cErr := io.Copy(pw, f)
 			_ = f.Close()
 			if cErr != nil {
 				wErr = fmt.Errorf("copy part %d: %w", part.PartNumber, cErr)
@@ -261,41 +253,21 @@ func (s *LocalStore) AssemblePartsEncrypted(uploadID string, parts []PartSource,
 		copyErrCh <- wErr
 	}()
 
-	var totalSize int64
-	if len(dataKey) > 0 {
-		totalSize, err = EncryptStream(out, pr, dataKey)
-	} else {
-		totalSize, err = io.Copy(out, pr)
-	}
+	res, err := s.PutAdvanced(pr, 0, dataKey, compression)
 	_ = pr.Close()
 	if copyErr := <-copyErrCh; copyErr != nil {
+		if res != nil {
+			_ = s.Delete(res.StorageKey)
+		}
 		return nil, copyErr
 	}
 	if err != nil {
 		return nil, err
 	}
-
-	if err := out.Sync(); err != nil {
-		return nil, fmt.Errorf("sync assembled file: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return nil, fmt.Errorf("close assembled file: %w", err)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return nil, fmt.Errorf("rename assembled file: %w", err)
-	}
-	cleanup = false
-
-	compositeETag := fmt.Sprintf("%s-%d", hex.EncodeToString(etagHash.Sum(nil)), len(parts))
-	return &WriteResult{
-		StorageKey: storageKey,
-		Size:       totalSize,
-		ETag:       compositeETag,
-		SHA256Hex:  hex.EncodeToString(shaHash.Sum(nil)),
-	}, nil
+	res.ETag = fmt.Sprintf("%s-%d", hex.EncodeToString(etagHash.Sum(nil)), len(parts))
+	return res, nil
 }
 
-// CleanupMultipart removes all temporary part files associated with an uploadID.
 func (s *LocalStore) CleanupMultipart(uploadID string) error {
 	if !isSafeID(uploadID) {
 		return nil
@@ -308,7 +280,6 @@ func (s *LocalStore) CleanupMultipart(uploadID string) error {
 	return os.RemoveAll(absDir)
 }
 
-// WalkObjects iterates over all blob files stored under objects/.
 func (s *LocalStore) WalkObjects(fn func(storageKey string, modTime time.Time, size int64) error) error {
 	return filepath.WalkDir(s.objectsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -335,7 +306,6 @@ func (s *LocalStore) WalkObjects(fn func(storageKey string, modTime time.Time, s
 	})
 }
 
-// WalkMultiparts iterates over top-level multipart upload directories under multipart/.
 func (s *LocalStore) WalkMultiparts(fn func(uploadID string, modTime time.Time) error) error {
 	entries, err := os.ReadDir(s.multipartDir)
 	if err != nil {
@@ -359,7 +329,6 @@ func (s *LocalStore) WalkMultiparts(fn func(uploadID string, modTime time.Time) 
 	return nil
 }
 
-// CleanOldTempFiles deletes orphaned temporary files older than olderThan inside tmp/.
 func (s *LocalStore) CleanOldTempFiles(olderThan time.Duration) (removed int, reclaimed int64, err error) {
 	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
@@ -383,7 +352,6 @@ func (s *LocalStore) CleanOldTempFiles(olderThan time.Duration) (removed int, re
 	return removed, reclaimed, nil
 }
 
-// DiskUsage returns capacity statistics for the filesystem backing KLOUD_DATA_DIR.
 func (s *LocalStore) DiskUsage() (*model.DiskStats, error) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(s.rootDir, &stat); err != nil {
@@ -427,7 +395,7 @@ func (s *LocalStore) resolveSafePath(storageKey string) (string, error) {
 	return full, nil
 }
 
-func writeAtomically(tmpPath, destPath string, r io.Reader, maxBytes int64) (*WriteResult, error) {
+func writeAdvancedAtomically(tmpPath, destPath string, r io.Reader, maxBytes int64, dataKey []byte, compression string) (*WriteResult, error) {
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("create temp file: %w", err)
@@ -442,19 +410,58 @@ func writeAtomically(tmpPath, destPath string, r io.Reader, maxBytes int64) (*Wr
 
 	md5Hash := md5.New()
 	shaHash := sha256.New()
-	mw := io.MultiWriter(out, md5Hash, shaHash)
-
 	src := r
 	if maxBytes > 0 {
 		src = io.LimitReader(r, maxBytes+1)
 	}
-	written, err := io.Copy(mw, src)
+	var plaintextSize int64
+	tee := io.TeeReader(src, &countingMultiWriter{w: io.MultiWriter(md5Hash, shaHash), n: &plaintextSize})
+
+	var pipeSrc io.Reader = tee
+	var compErrCh chan error
+	if compression == model.CompressionZstd {
+		pr, pw := io.Pipe()
+		compErrCh = make(chan error, 1)
+		go func() {
+			enc, encErr := zstd.NewWriter(pw)
+			if encErr != nil {
+				_ = pw.CloseWithError(encErr)
+				compErrCh <- encErr
+				return
+			}
+			_, cErr := io.Copy(enc, tee)
+			closeErr := enc.Close()
+			if cErr == nil {
+				cErr = closeErr
+			}
+			_ = pw.CloseWithError(cErr)
+			compErrCh <- cErr
+		}()
+		pipeSrc = pr
+		defer pr.Close()
+	}
+
+	if len(dataKey) > 0 {
+		_, err = EncryptStream(out, pipeSrc, dataKey)
+	} else {
+		_, err = io.Copy(out, pipeSrc)
+	}
+	if compErrCh != nil {
+		if cErr := <-compErrCh; cErr != nil {
+			return nil, fmt.Errorf("compress stream: %w", cErr)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("write blob: %w", err)
 	}
-	if maxBytes > 0 && written > maxBytes {
+	if maxBytes > 0 && plaintextSize > maxBytes {
 		return nil, fmt.Errorf("object exceeds maximum upload size (%d bytes)", maxBytes)
 	}
+	info, err := out.Stat()
+	if err != nil {
+		return nil, err
+	}
+	storedSize := info.Size()
 	if err := out.Sync(); err != nil {
 		return nil, fmt.Errorf("sync blob: %w", err)
 	}
@@ -467,55 +474,22 @@ func writeAtomically(tmpPath, destPath string, r io.Reader, maxBytes int64) (*Wr
 	cleanup = false
 
 	return &WriteResult{
-		Size:      written,
-		ETag:      hex.EncodeToString(md5Hash.Sum(nil)),
-		SHA256Hex: hex.EncodeToString(shaHash.Sum(nil)),
+		Size:       plaintextSize,
+		StoredSize: storedSize,
+		ETag:       hex.EncodeToString(md5Hash.Sum(nil)),
+		SHA256Hex:  hex.EncodeToString(shaHash.Sum(nil)),
 	}, nil
 }
 
-func writeEncryptedAtomically(tmpPath, destPath string, r io.Reader, maxBytes int64, dataKey []byte) (*WriteResult, error) {
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return nil, fmt.Errorf("create temp file: %w", err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = out.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
+type countingMultiWriter struct {
+	w io.Writer
+	n *int64
+}
 
-	md5Hash := md5.New()
-	shaHash := sha256.New()
-	src := r
-	if maxBytes > 0 {
-		src = io.LimitReader(r, maxBytes+1)
-	}
-	tee := io.TeeReader(src, io.MultiWriter(md5Hash, shaHash))
-	written, err := EncryptStream(out, tee, dataKey)
-	if err != nil {
-		return nil, fmt.Errorf("write encrypted blob: %w", err)
-	}
-	if maxBytes > 0 && written > maxBytes {
-		return nil, fmt.Errorf("object exceeds maximum upload size (%d bytes)", maxBytes)
-	}
-	if err := out.Sync(); err != nil {
-		return nil, fmt.Errorf("sync encrypted blob: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return nil, fmt.Errorf("close encrypted blob: %w", err)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return nil, fmt.Errorf("rename encrypted blob: %w", err)
-	}
-	cleanup = false
-
-	return &WriteResult{
-		Size:      written,
-		ETag:      hex.EncodeToString(md5Hash.Sum(nil)),
-		SHA256Hex: hex.EncodeToString(shaHash.Sum(nil)),
-	}, nil
+func (c *countingMultiWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	*c.n += int64(n)
+	return n, err
 }
 
 func isSafeID(id string) bool {

@@ -1,0 +1,153 @@
+package s3api
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/service"
+)
+
+type websiteIndexXML struct {
+	Suffix string `xml:"Suffix"`
+}
+
+type websiteErrorXML struct {
+	Key string `xml:"Key"`
+}
+
+type websiteConfigurationXML struct {
+	XMLName       xml.Name         `xml:"WebsiteConfiguration"`
+	XMLNS         string           `xml:"xmlns,attr,omitempty"`
+	IndexDocument *websiteIndexXML `xml:"IndexDocument,omitempty"`
+	ErrorDocument *websiteErrorXML `xml:"ErrorDocument,omitempty"`
+}
+
+func (s *Server) handleGetBucketWebsite(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketWebsite", "", "")
+	if err != nil {
+		return
+	}
+	if len(bucket.WebsiteJSON) == 0 {
+		writeS3Error(w, r, http.StatusNotFound, "NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration.", "/"+bucketName)
+		return
+	}
+	var cfg model.WebsiteConfig
+	if err := json.Unmarshal(bucket.WebsiteJSON, &cfg); err != nil {
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
+		return
+	}
+	resp := websiteConfigurationXML{
+		XMLNS:         s3XMLNS,
+		IndexDocument: &websiteIndexXML{Suffix: cfg.IndexDocument},
+	}
+	if cfg.ErrorDocument != "" {
+		resp.ErrorDocument = &websiteErrorXML{Key: cfg.ErrorDocument}
+	}
+	writeXML(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePutBucketWebsite(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketWebsite", "", "")
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "Unable to read website configuration.", "/"+bucketName)
+		return
+	}
+	var cfg websiteConfigurationXML
+	if err := xml.Unmarshal(raw, &cfg); err != nil || cfg.IndexDocument == nil || strings.TrimSpace(cfg.IndexDocument.Suffix) == "" {
+		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "IndexDocument Suffix is required.", "/"+bucketName)
+		return
+	}
+	wc := model.WebsiteConfig{
+		IndexDocument: strings.TrimSpace(cfg.IndexDocument.Suffix),
+	}
+	if cfg.ErrorDocument != nil {
+		wc.ErrorDocument = strings.TrimSpace(cfg.ErrorDocument.Key)
+	}
+	data, _ := json.Marshal(wc)
+	if err := s.svc.Buckets.UpdateBucketWebsite(r.Context(), bucket.ID, data); err != nil {
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleDeleteBucketWebsite(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:DeleteBucketWebsite", "", "")
+	if err != nil {
+		return
+	}
+	if err := s.svc.Buckets.UpdateBucketWebsite(r.Context(), bucket.ID, nil); err != nil {
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ServeStaticWebsite serves static website content from a bucket configured with website_json.
+// Shared between the S3 listener (*.KLOUD_WEBSITE_DOMAIN) and the Console listener (/web/{bucket}/...).
+func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *http.Request, bucketName, reqPath string) {
+	bucket, err := svc.Buckets.GetBucketByName(r.Context(), bucketName)
+	if err != nil || len(bucket.WebsiteJSON) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	var cfg model.WebsiteConfig
+	if err := json.Unmarshal(bucket.WebsiteJSON, &cfg); err != nil || cfg.IndexDocument == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	key := strings.TrimPrefix(reqPath, "/")
+	if key == "" || strings.HasSuffix(key, "/") {
+		key += cfg.IndexDocument
+	}
+
+	obj, err := svc.Objects.GetLatestObject(r.Context(), bucket.ID, key)
+	if err != nil || obj.IsDeleteMarker {
+		// Try <key>/<indexDocument>
+		if !strings.HasSuffix(key, cfg.IndexDocument) {
+			if subObj, subErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, key+"/"+cfg.IndexDocument); subErr == nil && !subObj.IsDeleteMarker {
+				obj = subObj
+				err = nil
+			}
+		}
+	}
+	if err != nil || obj.IsDeleteMarker {
+		if cfg.SPAFallback {
+			if idxObj, idxErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.IndexDocument); idxErr == nil && !idxObj.IsDeleteMarker {
+				streamWebsiteObject(svc, w, idxObj, http.StatusOK)
+				return
+			}
+		}
+		if cfg.ErrorDocument != "" {
+			if errObj, eErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.ErrorDocument); eErr == nil && !errObj.IsDeleteMarker {
+				streamWebsiteObject(svc, w, errObj, http.StatusNotFound)
+				return
+			}
+		}
+		http.NotFound(w, r)
+		return
+	}
+	streamWebsiteObject(svc, w, obj, http.StatusOK)
+}
+
+func streamWebsiteObject(svc *service.StorageService, w http.ResponseWriter, obj *model.ObjectVersion, status int) {
+	rc, err := svc.OpenObject(obj)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
+	w.WriteHeader(status)
+	_, _ = io.Copy(w, rc)
+}

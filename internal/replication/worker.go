@@ -1,0 +1,204 @@
+package replication
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
+)
+
+// Worker replicates objects asynchronously to local buckets or remote S3-compatible providers.
+type Worker struct {
+	svc *service.StorageService
+}
+
+func NewWorker(svc *service.StorageService) *Worker {
+	return &Worker{svc: svc}
+}
+
+// NotifyPut triggers async replication for all matching active rules on srcBucket.
+func (w *Worker) NotifyPut(srcBucket *model.Bucket, key string) {
+	if w == nil || srcBucket == nil || w.svc.Replication == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		rules, err := w.svc.Replication.ListRulesByBucket(ctx, srcBucket.ID)
+		if err != nil || len(rules) == 0 {
+			return
+		}
+		obj, err := w.svc.Objects.GetLatestObject(ctx, srcBucket.ID, key)
+		if err != nil || obj.IsDeleteMarker {
+			return
+		}
+		for _, rule := range rules {
+			if !rule.IsActive || (rule.Prefix != "" && !strings.HasPrefix(key, rule.Prefix)) {
+				continue
+			}
+			if err := w.replicateOnePut(ctx, rule, obj); err != nil {
+				slog.Warn("falha na replicação", "rule", rule.Name, "key", key, "err", err)
+				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
+			} else {
+				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, "")
+			}
+		}
+	}()
+}
+
+// NotifyDelete triggers async delete replication for matching rules with ReplicateDeletes enabled.
+func (w *Worker) NotifyDelete(srcBucket *model.Bucket, key string) {
+	if w == nil || srcBucket == nil || w.svc.Replication == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		defer cancel()
+		rules, err := w.svc.Replication.ListRulesByBucket(ctx, srcBucket.ID)
+		if err != nil || len(rules) == 0 {
+			return
+		}
+		for _, rule := range rules {
+			if !rule.IsActive || !rule.ReplicateDeletes || (rule.Prefix != "" && !strings.HasPrefix(key, rule.Prefix)) {
+				continue
+			}
+			if err := w.replicateOneDelete(ctx, rule, key); err != nil {
+				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
+			} else {
+				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, "")
+			}
+		}
+	}()
+}
+
+// SyncRuleNow replicates all matching latest objects from the source bucket synchronously.
+func (w *Worker) SyncRuleNow(ctx context.Context, ruleID uuid.UUID) (synced int, err error) {
+	rule, err := w.svc.Replication.GetRuleByID(ctx, ruleID)
+	if err != nil {
+		return 0, err
+	}
+	srcBucket, err := w.svc.Buckets.GetBucketByID(ctx, rule.SourceBucketID)
+	if err != nil {
+		return 0, err
+	}
+	var token string
+	for {
+		out, err := w.svc.Objects.ListObjects(ctx, model.ListObjectsInput{
+			BucketID:          srcBucket.ID,
+			Prefix:            rule.Prefix,
+			MaxKeys:           500,
+			ContinuationToken: token,
+		})
+		if err != nil {
+			w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
+			return synced, err
+		}
+		for i := range out.Objects {
+			obj := &out.Objects[i]
+			if err := w.replicateOnePut(ctx, *rule, obj); err != nil {
+				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
+				return synced, err
+			}
+			synced++
+		}
+		if !out.IsTruncated {
+			break
+		}
+		token = out.NextContinuationToken
+	}
+	w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, "")
+	return synced, nil
+}
+
+func (w *Worker) replicateOnePut(ctx context.Context, rule model.ReplicationRule, obj *model.ObjectVersion) error {
+	if rule.DestType == "local" {
+		dstBucket, err := w.svc.Buckets.GetBucketByName(ctx, rule.DestBucket)
+		if err != nil {
+			return fmt.Errorf("destination bucket %q: %w", rule.DestBucket, err)
+		}
+		_, err = w.svc.CopyObjectWithOptions(ctx, obj, dstBucket, obj.Key, obj.ContentType, obj.UserMetadata, obj.Tags, dstBucket.DefaultEncryption)
+		return err
+	}
+
+	client, err := w.buildRemoteClient(ctx, rule)
+	if err != nil {
+		return err
+	}
+	rc, err := w.svc.OpenObject(obj)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return err
+	}
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(rule.DestBucket),
+		Key:         aws.String(obj.Key),
+		Body:        bytes.NewReader(data),
+		ContentType: aws.String(obj.ContentType),
+		Metadata:    obj.UserMetadata,
+	})
+	return err
+}
+
+func (w *Worker) replicateOneDelete(ctx context.Context, rule model.ReplicationRule, key string) error {
+	if rule.DestType == "local" {
+		dstBucket, err := w.svc.Buckets.GetBucketByName(ctx, rule.DestBucket)
+		if err != nil {
+			return err
+		}
+		_, err = w.svc.DeleteObject(ctx, dstBucket, key, "")
+		return err
+	}
+	client, err := w.buildRemoteClient(ctx, rule)
+	if err != nil {
+		return err
+	}
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(rule.DestBucket),
+		Key:    aws.String(key),
+	})
+	return err
+}
+
+func (w *Worker) buildRemoteClient(ctx context.Context, rule model.ReplicationRule) (*s3.Client, error) {
+	secret := ""
+	if rule.DestSecretEnc != "" {
+		dec, err := w.svc.Cipher.Decrypt(rule.DestSecretEnc)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt remote secret: %w", err)
+		}
+		secret = dec
+	}
+	region := rule.DestRegion
+	if region == "" {
+		region = "us-east-1"
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithRegion(region),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(rule.DestAccessKey, secret, "")),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if rule.DestEndpoint != "" {
+			o.BaseEndpoint = aws.String(rule.DestEndpoint)
+			o.UsePathStyle = true
+		}
+	}), nil
+}

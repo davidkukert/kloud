@@ -8,6 +8,8 @@ import {
   canPreviewText,
   canPreviewImage,
   canPreviewPDF,
+  canPreviewVideo,
+  canPreviewAudio,
   copyText,
   showToast,
 } from './utils.js';
@@ -17,8 +19,11 @@ const GB = 1024 * 1024 * 1024;
 const state = {
   user: null,
   s3PublicURL: 'http://localhost:9000',
+  consolePublicURL: window.location.origin,
   region: 'us-east-1',
-  view: 'buckets', // buckets | explorer | keys | users | monitoring | guide
+  websiteDomain: '',
+  view: 'buckets', // buckets | explorer | shares | keys | users | monitoring | guide
+  viewMode: localStorage.getItem('kloud-view-mode') || 'list', // list | grid
   currentBucket: null,
   prefix: '',
   searchQuery: '',
@@ -35,9 +40,24 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 
+function applyTheme(theme) {
+  const isDark = theme === 'dark';
+  document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+  localStorage.setItem('kloud-theme', isDark ? 'dark' : 'light');
+  const lbl = el('theme-toggle-label');
+  if (lbl) lbl.textContent = isDark ? 'Modo claro' : 'Modo escuro';
+}
+
 function init() {
+  applyTheme(localStorage.getItem('kloud-theme') || 'light');
+
   el('login-form').addEventListener('submit', onLoginSubmit);
   el('logout-btn').addEventListener('click', onLogout);
+  el('theme-toggle-btn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+  el('security-2fa-btn').addEventListener('click', open2FAModal);
   el('copy-sidebar-endpoint').addEventListener('click', async () => {
     await copyText(state.s3PublicURL);
     showToast('Endpoint S3 copiado');
@@ -85,6 +105,34 @@ function init() {
     if (e.key === 'Escape') {
       if (!el('modal').classList.contains('hidden')) closeModal();
       else if (!el('object-drawer').classList.contains('hidden')) closeDrawer();
+      return;
+    }
+    const tag = (e.target?.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable;
+    const modalOpen = !el('modal').classList.contains('hidden');
+    if (typing || modalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (state.view !== 'explorer') return;
+
+    if (e.key === '/') {
+      const search = el('explorer-search');
+      if (search) {
+        e.preventDefault();
+        search.focus();
+      }
+    } else if (e.key.toLowerCase() === 'u') {
+      const inp = el('file-input-hidden');
+      if (inp) {
+        e.preventDefault();
+        inp.click();
+      }
+    } else if (e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      openCreateFolderModal();
+    } else if (e.key.toLowerCase() === 'g') {
+      e.preventDefault();
+      state.viewMode = state.viewMode === 'grid' ? 'list' : 'grid';
+      localStorage.setItem('kloud-view-mode', state.viewMode);
+      renderExplorerView();
     }
   });
 
@@ -130,7 +178,9 @@ async function bootstrapSession() {
 function applySession(data) {
   state.user = data.user;
   state.s3PublicURL = data.s3_public_url || 'http://localhost:9000';
+  state.consolePublicURL = data.console_public_url || window.location.origin;
   state.region = data.region || 'us-east-1';
+  state.websiteDomain = data.website_domain || '';
 
   el('sidebar-endpoint').textContent = state.s3PublicURL;
   el('user-name').textContent = state.user.username;
@@ -142,10 +192,32 @@ function applySession(data) {
   el('nav-monitoring').classList.toggle('hidden', !isAdmin);
 }
 
-function showLogin() {
+async function showLogin() {
   el('app-shell').classList.add('hidden');
   el('login-view').classList.remove('hidden');
   el('login-error').classList.add('hidden');
+  el('login-totp-wrap').classList.add('hidden');
+  el('login-totp').value = '';
+  el('login-submit').textContent = 'Acessar console';
+
+  const params = new URLSearchParams(window.location.search);
+  const ssoErr = params.get('sso_error');
+  if (ssoErr) {
+    el('login-error').textContent = `Falha no login SSO (${ssoErr}).`;
+    el('login-error').classList.remove('hidden');
+  }
+
+  try {
+    const prov = await apiRequest('/api/v1/auth/providers');
+    if (prov.oidc_enabled) {
+      el('login-sso-wrap').classList.remove('hidden');
+      el('login-sso-btn').textContent = `Entrar com ${prov.oidc_provider_name || 'SSO'}`;
+    } else {
+      el('login-sso-wrap').classList.add('hidden');
+    }
+  } catch {
+    el('login-sso-wrap').classList.add('hidden');
+  }
 }
 
 function showApp() {
@@ -157,6 +229,7 @@ async function onLoginSubmit(e) {
   e.preventDefault();
   const identifier = el('login-identifier').value.trim();
   const password = el('login-password').value;
+  const totp_code = el('login-totp').value.trim();
   const errBox = el('login-error');
   const btn = el('login-submit');
   errBox.classList.add('hidden');
@@ -166,18 +239,27 @@ async function onLoginSubmit(e) {
   try {
     const data = await apiRequest('/api/v1/auth/login', {
       method: 'POST',
-      body: { identifier, password },
+      body: { identifier, password, totp_code },
     });
+    if (data.mfa_required) {
+      el('login-totp-wrap').classList.remove('hidden');
+      el('login-totp').focus();
+      btn.textContent = 'Validar código 2FA';
+      btn.disabled = false;
+      return;
+    }
     el('login-password').value = '';
+    el('login-totp').value = '';
+    el('login-totp-wrap').classList.add('hidden');
     applySession(data);
     showApp();
     navigate('buckets');
   } catch (err) {
     errBox.textContent = err.message || 'Falha ao autenticar';
     errBox.classList.remove('hidden');
+    btn.textContent = el('login-totp-wrap').classList.contains('hidden') ? 'Acessar console' : 'Validar código 2FA';
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Acessar console';
   }
 }
 
@@ -190,6 +272,117 @@ async function onLogout() {
   closeDrawer();
   closeModal();
   showLogin();
+}
+
+function open2FAModal() {
+  const enabled = !!state.user?.totp_enabled;
+  if (enabled) {
+    openModal('Segurança — Autenticação 2FA', `
+      <div id="mfa-err" class="inline-alert inline-alert-danger hidden"></div>
+      <div class="inline-alert inline-alert-info">
+        A autenticação em duas etapas (TOTP) está <strong>ativa</strong> na sua conta.
+      </div>
+      <form id="disable-2fa-form" class="form-stack">
+        <label class="field">
+          <span class="field-label">Confirme com sua senha atual (ou código 2FA)</span>
+          <input id="disable-2fa-password" type="password" class="input" placeholder="Senha atual" />
+        </label>
+        <label class="field">
+          <span class="field-label">Ou código 2FA (6 dígitos)</span>
+          <input id="disable-2fa-code" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="123456" />
+        </label>
+        <div class="modal-actions">
+          <button id="cancel-2fa" type="button" class="btn btn-secondary">Fechar</button>
+          <button id="btn-disable-2fa" type="submit" class="btn btn-danger">Desativar 2FA</button>
+        </div>
+      </form>
+    `);
+    el('cancel-2fa').addEventListener('click', closeModal);
+    el('disable-2fa-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = el('mfa-err');
+      errBox.classList.add('hidden');
+      try {
+        await apiRequest('/api/v1/auth/2fa/disable', {
+          method: 'POST',
+          body: {
+            password: el('disable-2fa-password').value,
+            code: el('disable-2fa-code').value.trim(),
+          },
+        });
+        state.user.totp_enabled = false;
+        closeModal();
+        showToast('Autenticação 2FA desativada');
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      }
+    });
+    return;
+  }
+
+  openModal('Segurança — Autenticação 2FA', `
+    <div id="mfa-err" class="inline-alert inline-alert-danger hidden"></div>
+    <p style="margin-top:0;color:var(--text-secondary);">Proteja o acesso ao console com códigos temporários (RFC 6238 TOTP) compatíveis com Google Authenticator, Authy, 1Password e Bitwarden.</p>
+    <div id="mfa-setup-slot">
+      <div class="modal-actions">
+        <button id="cancel-2fa" type="button" class="btn btn-secondary">Fechar</button>
+        <button id="btn-start-2fa" type="button" class="btn btn-primary">Configurar 2FA</button>
+      </div>
+    </div>
+  `);
+  el('cancel-2fa').addEventListener('click', closeModal);
+  el('btn-start-2fa').addEventListener('click', async () => {
+    const errBox = el('mfa-err');
+    errBox.classList.add('hidden');
+    try {
+      const setup = await apiRequest('/api/v1/auth/2fa/setup', { method: 'POST' });
+      el('mfa-setup-slot').innerHTML = `
+        <div class="form-stack">
+          <div class="field">
+            <span class="field-label">1. Adicione esta chave secreta no seu aplicativo autenticador</span>
+            <div class="totp-secret-box" id="totp-secret-val">${escapeHtml(setup.secret)}</div>
+            <div style="display:flex;gap:8px;margin-top:6px;">
+              <button id="btn-copy-totp-secret" type="button" class="btn btn-secondary btn-sm">Copiar chave</button>
+              <button id="btn-copy-totp-uri" type="button" class="btn btn-secondary btn-sm">Copiar URI otpauth://</button>
+            </div>
+          </div>
+          <form id="enable-2fa-form" class="form-stack">
+            <label class="field">
+              <span class="field-label">2. Digite o código de 6 dígitos gerado</span>
+              <input id="enable-2fa-code" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="123456" required autofocus />
+            </label>
+            <div class="modal-actions">
+              <button id="cancel-2fa-2" type="button" class="btn btn-secondary">Cancelar</button>
+              <button id="btn-enable-2fa" type="submit" class="btn btn-primary">Ativar 2FA</button>
+            </div>
+          </form>
+        </div>
+      `;
+      el('btn-copy-totp-secret').addEventListener('click', async () => { await copyText(setup.secret); showToast('Chave copiada'); });
+      el('btn-copy-totp-uri').addEventListener('click', async () => { await copyText(setup.otpauth_uri); showToast('URI otpauth:// copiada'); });
+      el('cancel-2fa-2').addEventListener('click', closeModal);
+      el('enable-2fa-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errBox.classList.add('hidden');
+        try {
+          await apiRequest('/api/v1/auth/2fa/enable', {
+            method: 'POST',
+            body: { code: el('enable-2fa-code').value.trim() },
+          });
+          state.user.totp_enabled = true;
+          closeModal();
+          showToast('Autenticação 2FA ativada com sucesso');
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove('hidden');
+        }
+      });
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove('hidden');
+    }
+  });
 }
 
 function navigate(view, opts = {}) {
@@ -211,6 +404,8 @@ function navigate(view, opts = {}) {
     if (opts.prefix !== undefined) state.prefix = opts.prefix;
     state.selectedKeys.clear();
     renderExplorerView();
+  } else if (view === 'shares') {
+    renderSharesView();
   } else if (view === 'keys') {
     renderKeysView();
   } else if (view === 'users') {
@@ -262,6 +457,12 @@ async function renderBucketsView() {
           const encBadge = b.default_encryption === 'AES256'
             ? ` <span class="badge badge-accent" title="Criptografia em disco SSE-S3">AES256</span>`
             : '';
+          const compBadge = b.compression === 'zstd'
+            ? ` <span class="badge badge-comp" title="Compressão zstd ativa">zstd</span>`
+            : '';
+          const lockBadge = b.object_lock_enabled
+            ? ` <span class="badge badge-lock" title="Object Lock (WORM) ativo">Lock</span>`
+            : '';
           const verBadge = b.versioning_status === 'Enabled'
             ? `<span class="badge badge-accent">Ativo</span>`
             : b.versioning_status === 'Suspended'
@@ -274,11 +475,11 @@ async function renderBucketsView() {
             <tr>
               <td>
                 <button type="button" class="cell-link" data-open-bucket="${escapeHtml(b.name)}">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="hsl(208, 86%, 38%)" stroke-width="1.9"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/></svg>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.9"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/></svg>
                   <span>${escapeHtml(b.name)}</span>
                 </button>
               </td>
-              <td>${visBadge}${encBadge}</td>
+              <td>${visBadge}${encBadge}${compBadge}${lockBadge}</td>
               <td>${verBadge}</td>
               <td class="cell-mono">${b.object_count}</td>
               <td class="cell-mono">${sizeLabel}</td>
@@ -313,7 +514,7 @@ async function renderBucketsView() {
             <thead>
               <tr>
                 <th>Nome</th>
-                <th>Visibilidade</th>
+                <th>Recursos / Visibilidade</th>
                 <th>Versionamento</th>
                 <th>Objetos</th>
                 <th>Tamanho</th>
@@ -348,7 +549,7 @@ async function renderBucketsView() {
 function openCreateBucketModal() {
   openModal('Novo bucket', `
     <div id="create-bucket-err" class="inline-alert inline-alert-danger hidden"></div>
-    <form id="create-bucket-form" class="form-stack">
+    <form id="create-bucket-form" class="form-stack" style="gap:10px;">
       <label class="field">
         <span class="field-label">Nome do bucket</span>
         <input id="bucket-name-input" type="text" class="input" placeholder="meus-arquivos-prod" required />
@@ -360,17 +561,25 @@ function openCreateBucketModal() {
       </label>
       <label class="checkbox-row">
         <input id="bucket-public-input" type="checkbox" />
-        <span><strong>Bucket público (leitura)</strong><br><span class="field-hint">Permite download anônimo via GET/HEAD e listagem pública na API S3.</span></span>
+        <span><strong>Bucket público (leitura)</strong> — <span class="field-hint">GET/HEAD e listagem anônima via S3.</span></span>
       </label>
       <label class="checkbox-row">
         <input id="bucket-versioning-input" type="checkbox" />
-        <span><strong>Ativar versionamento</strong><br><span class="field-hint">Mantém histórico de versões anteriores e protege contra exclusões acidentais.</span></span>
+        <span><strong>Ativar versionamento</strong> — <span class="field-hint">Mantém histórico e protege contra exclusão.</span></span>
       </label>
       <label class="checkbox-row">
         <input id="bucket-sse-input" type="checkbox" />
-        <span><strong>Criptografia padrão SSE-S3 (AES256)</strong><br><span class="field-hint">Criptografa automaticamente os arquivos gravados em disco usando AES-256-GCM.</span></span>
+        <span><strong>SSE-S3 (AES256)</strong> — <span class="field-hint">Criptografia automática AES-256-GCM em disco.</span></span>
       </label>
-      <div class="modal-actions">
+      <label class="checkbox-row">
+        <input id="bucket-zstd-input" type="checkbox" />
+        <span><strong>Compressão transparente zstd</strong> — <span class="field-hint">Texto, JSON e logs (ignora JPEG/PNG/ZIP/MP4).</span></span>
+      </label>
+      <label class="checkbox-row">
+        <input id="bucket-lock-input" type="checkbox" />
+        <span><strong>Ativar Object Lock (WORM)</strong> — <span class="field-hint">Retenção imutável e Legal Hold (ativa versionamento).</span></span>
+      </label>
+      <div class="modal-actions" style="margin-top:10px;">
         <button id="cancel-create-bucket" type="button" class="btn btn-secondary">Cancelar</button>
         <button id="submit-create-bucket" type="submit" class="btn btn-primary">Criar bucket</button>
       </div>
@@ -395,6 +604,9 @@ function openCreateBucketModal() {
       hint.style.color = 'var(--danger)';
     }
   });
+  el('bucket-lock-input').addEventListener('change', (e) => {
+    if (e.target.checked) el('bucket-versioning-input').checked = true;
+  });
 
   el('cancel-create-bucket').addEventListener('click', closeModal);
   el('create-bucket-form').addEventListener('submit', async (e) => {
@@ -418,6 +630,8 @@ function openCreateBucketModal() {
           is_public: el('bucket-public-input').checked,
           versioning_status: el('bucket-versioning-input').checked ? 'Enabled' : 'Unversioned',
           default_encryption: el('bucket-sse-input').checked ? 'AES256' : '',
+          compression: el('bucket-zstd-input').checked ? 'zstd' : '',
+          object_lock_enabled: el('bucket-lock-input').checked,
           quota_bytes: Math.round(quotaGB * GB),
         },
       });
@@ -478,14 +692,23 @@ async function renderExplorerView() {
     <button id="btn-back-buckets" type="button" class="btn btn-secondary btn-sm">Voltar</button>
     <button id="btn-bucket-settings" type="button" class="btn btn-secondary btn-sm">Configurações</button>
     <button id="btn-new-folder" type="button" class="btn btn-secondary btn-sm">Nova pasta</button>
+    <button id="btn-upload-folder" type="button" class="btn btn-secondary btn-sm">Enviar pasta</button>
     <button id="btn-upload-files" type="button" class="btn btn-primary btn-sm">Enviar arquivos</button>
     <input id="file-input-hidden" type="file" multiple class="hidden" />
+    <input id="folder-input-hidden" type="file" webkitdirectory directory multiple class="hidden" />
   `);
   el('btn-back-buckets').addEventListener('click', () => navigate('buckets'));
   el('btn-bucket-settings').addEventListener('click', () => openBucketSettingsModal('general'));
   el('btn-new-folder').addEventListener('click', openCreateFolderModal);
   el('btn-upload-files').addEventListener('click', () => el('file-input-hidden').click());
+  el('btn-upload-folder').addEventListener('click', () => el('folder-input-hidden').click());
   el('file-input-hidden').addEventListener('change', (e) => {
+    if (e.target.files?.length) {
+      enqueueUploads(Array.from(e.target.files));
+      e.target.value = '';
+    }
+  });
+  el('folder-input-hidden').addEventListener('change', (e) => {
     if (e.target.files?.length) {
       enqueueUploads(Array.from(e.target.files));
       e.target.value = '';
@@ -519,6 +742,12 @@ async function renderExplorerView() {
     const encBadge = bucket.default_encryption === 'AES256'
       ? `<span class="badge badge-accent">SSE-S3 AES256</span>`
       : '';
+    const compBadge = bucket.compression === 'zstd'
+      ? `<span class="badge badge-comp">Compressão zstd</span>`
+      : '';
+    const lockBadge = bucket.object_lock_enabled
+      ? `<span class="badge badge-lock">Object Lock</span>`
+      : '';
 
     let quotaHtml = '';
     if (bucket.quota_bytes > 0) {
@@ -533,9 +762,7 @@ async function renderExplorerView() {
     }
 
     const breadcrumbs = buildBreadcrumbs(bucket.name, state.prefix);
-    const tableBody = state.showVersions
-      ? buildVersionsTableRows(listResp)
-      : buildObjectsTableRows(listResp);
+    const isGrid = !state.showVersions && state.viewMode === 'grid';
 
     const selCount = state.selectedKeys.size;
     const batchBarHtml = !state.showVersions && selCount > 0
@@ -549,12 +776,30 @@ async function renderExplorerView() {
         </div>`
       : '';
 
+    const contentHtml = isGrid
+      ? buildObjectsGridHtml(bucket.name, listResp)
+      : `<div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                ${!state.showVersions ? `<th class="col-check"><input id="select-all-objs" type="checkbox" aria-label="Selecionar todos" /></th>` : ''}
+                <th>Chave / Nome</th>
+                ${state.showVersions ? '<th>Versão</th>' : ''}
+                <th>Tamanho</th>
+                <th>Modificado em</th>
+                <th class="col-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody>${state.showVersions ? buildVersionsTableRows(listResp) : buildObjectsTableRows(listResp)}</tbody>
+          </table>
+        </div>`;
+
     main.innerHTML = `
       <div class="page-head">
         <div>
           <h1 class="page-title">${escapeHtml(bucket.name)}</h1>
           <p class="page-desc" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
-            ${visBadge} ${verBadge} ${encBadge}
+            ${visBadge} ${verBadge} ${encBadge} ${compBadge} ${lockBadge}
             <span class="cell-mono">${bucket.object_count} ${bucket.object_count === 1 ? 'objeto' : 'objetos'} · ${formatBytes(bucket.total_size)}</span>
           </p>
           ${quotaHtml}
@@ -563,8 +808,8 @@ async function renderExplorerView() {
 
       <div id="drop-zone" class="drop-hint">
         <div class="drop-hint-text">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="hsl(208, 86%, 38%)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>Arraste e solte arquivos aqui para enviar para <code style="font-family:var(--font-mono);color:var(--text);">/${escapeHtml(state.prefix)}</code> (multipart automático ≥ 5 MB).</span>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>Arraste arquivos ou <strong>pastas inteiras</strong> para <code style="font-family:var(--font-mono);color:var(--text);">/${escapeHtml(state.prefix)}</code> (multipart automático ≥ 5 MB).</span>
         </div>
         <button id="btn-drop-select" type="button" class="btn btn-secondary btn-sm">Selecionar arquivos</button>
       </div>
@@ -578,6 +823,10 @@ async function renderExplorerView() {
                 <input id="explorer-search" type="search" class="search-input" placeholder="Buscar chave..." value="${escapeHtml(state.searchQuery)}" />
                 <button id="explorer-search-btn" type="submit" class="btn btn-secondary btn-sm">Buscar</button>
               </form>
+              <div class="view-toggle" role="group" aria-label="Modo de visualização">
+                <button id="view-btn-list" type="button" class="view-toggle-btn ${state.viewMode !== 'grid' ? 'active' : ''}">Lista</button>
+                <button id="view-btn-grid" type="button" class="view-toggle-btn ${state.viewMode === 'grid' ? 'active' : ''}">Grade</button>
+              </div>
             ` : ''}
             <label class="toggle-label">
               <input id="toggle-show-versions" type="checkbox" ${state.showVersions ? 'checked' : ''} />
@@ -586,22 +835,15 @@ async function renderExplorerView() {
           </div>
         </div>
         ${batchBarHtml}
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                ${!state.showVersions ? `<th class="col-check"><input id="select-all-objs" type="checkbox" aria-label="Selecionar todos" /></th>` : ''}
-                <th>Chave / Nome</th>
-                ${state.showVersions ? '<th>Versão</th>' : ''}
-                <th>Tamanho</th>
-                <th>Modificado em</th>
-                <th class="col-right">Ações</th>
-              </tr>
-            </thead>
-            <tbody>${tableBody}</tbody>
-          </table>
-        </div>
+        ${contentHtml}
       </section>
+      <div class="shortcuts-bar" aria-label="Atalhos de teclado">
+        <span><kbd>/</kbd> Buscar</span>
+        <span><kbd>u</kbd> Upload</span>
+        <span><kbd>n</kbd> Nova pasta</span>
+        <span><kbd>g</kbd> Alternar Lista/Grade</span>
+        <span><kbd>Esc</kbd> Fechar painel</span>
+      </div>
     `;
 
     el('btn-drop-select').addEventListener('click', () => el('file-input-hidden').click());
@@ -610,6 +852,11 @@ async function renderExplorerView() {
       state.selectedKeys.clear();
       renderExplorerView();
     });
+
+    const vList = el('view-btn-list');
+    const vGrid = el('view-btn-grid');
+    if (vList) vList.addEventListener('click', () => { state.viewMode = 'list'; localStorage.setItem('kloud-view-mode', 'list'); renderExplorerView(); });
+    if (vGrid) vGrid.addEventListener('click', () => { state.viewMode = 'grid'; localStorage.setItem('kloud-view-mode', 'grid'); renderExplorerView(); });
 
     const searchForm = el('explorer-search-form');
     if (searchForm) {
@@ -633,6 +880,7 @@ async function renderExplorerView() {
     }
 
     main.querySelectorAll('[data-select-key]').forEach((cb) => {
+      cb.addEventListener('click', (e) => e.stopPropagation());
       cb.addEventListener('change', (e) => {
         const k = cb.dataset.selectKey;
         if (e.target.checked) state.selectedKeys.add(k);
@@ -664,8 +912,9 @@ async function renderExplorerView() {
         dz.classList.remove('drag-active');
       });
     });
-    dz.addEventListener('drop', (e) => {
-      if (e.dataTransfer?.files?.length) enqueueUploads(Array.from(e.dataTransfer.files));
+    dz.addEventListener('drop', async (e) => {
+      const dropped = await extractDroppedFiles(e.dataTransfer);
+      if (dropped.length) enqueueUploads(dropped);
     });
 
     main.querySelectorAll('[data-prefix]').forEach((btn) => {
@@ -708,6 +957,42 @@ async function renderExplorerView() {
   } catch (err) {
     main.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message)}</div>`;
   }
+}
+
+async function extractDroppedFiles(dataTransfer) {
+  if (!dataTransfer) return [];
+  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const entries = items.map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+  if (entries.length === 0) {
+    return dataTransfer.files ? Array.from(dataTransfer.files) : [];
+  }
+  const files = [];
+  const traverse = async (entry, parentPath = '') => {
+    if (entry.isFile) {
+      await new Promise((resolve) => {
+        entry.file((f) => {
+          f._relPath = parentPath ? `${parentPath}/${f.name}` : f.name;
+          files.push(f);
+          resolve();
+        }, () => resolve());
+      });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const nextParent = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+      await new Promise((resolve) => {
+        const readBatch = () => {
+          reader.readEntries(async (batch) => {
+            if (!batch.length) { resolve(); return; }
+            for (const child of batch) await traverse(child, nextParent);
+            readBatch();
+          }, () => resolve());
+        };
+        readBatch();
+      });
+    }
+  };
+  for (const en of entries) await traverse(en, '');
+  return files;
 }
 
 async function batchDownloadZip() {
@@ -766,6 +1051,60 @@ function buildBreadcrumbs(bucketName, prefix) {
   return html;
 }
 
+function objectBadgesHtml(obj) {
+  let out = '';
+  if (obj.sse_algorithm === 'AES256') out += ` <span class="badge badge-accent" style="font-size:10px;padding:1px 5px;">AES256</span>`;
+  if (obj.compression === 'zstd') out += ` <span class="badge badge-comp" style="font-size:10px;padding:1px 5px;">zstd</span>`;
+  if (obj.legal_hold) out += ` <span class="badge badge-lock" style="font-size:10px;padding:1px 5px;">Hold</span>`;
+  else if (obj.retention_mode) out += ` <span class="badge badge-lock" style="font-size:10px;padding:1px 5px;">${escapeHtml(obj.retention_mode)}</span>`;
+  return out;
+}
+
+function buildObjectsGridHtml(bucketName, resp) {
+  const prefixes = resp.common_prefixes || [];
+  const objects = (resp.objects || []).filter((o) => !(o.key === state.prefix && o.size === 0));
+  if (prefixes.length === 0 && objects.length === 0) {
+    const msg = state.searchQuery ? `Nenhum resultado para "${escapeHtml(state.searchQuery)}".` : 'Arraste arquivos acima ou clique em "Enviar arquivos".';
+    return `<div class="empty-state"><h3>${state.searchQuery ? 'Nada encontrado' : 'Esta pasta está vazia'}</h3><p>${msg}</p></div>`;
+  }
+  const folderCards = prefixes.map((cp) => {
+    const label = baseName(cp) + '/';
+    return `
+      <div class="obj-card" data-prefix="${escapeHtml(cp)}">
+        <div class="obj-card-thumb">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        </div>
+        <div class="obj-card-body">
+          <div class="obj-card-name" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+          <div class="obj-card-meta"><span>Pasta</span></div>
+        </div>
+      </div>`;
+  }).join('');
+
+  const objCards = objects.map((obj) => {
+    const label = !state.searchQuery && obj.key.startsWith(state.prefix) ? obj.key.slice(state.prefix.length) : obj.key;
+    const checked = state.selectedKeys.has(obj.key) ? 'checked' : '';
+    const isImg = canPreviewImage(obj.content_type, obj.key);
+    const thumbUrl = `/api/v1/buckets/${encodeURIComponent(bucketName)}/objects/thumbnail?key=${encodeURIComponent(obj.key)}&w=320`;
+    const thumbInner = isImg
+      ? `<img src="${thumbUrl}" alt="${escapeHtml(label)}" loading="lazy" />`
+      : `<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+    return `
+      <div class="obj-card" data-inspect-key="${escapeHtml(obj.key)}">
+        <div class="obj-card-thumb">
+          <input type="checkbox" class="obj-card-check" data-select-key="${escapeHtml(obj.key)}" ${checked} aria-label="Selecionar ${escapeHtml(obj.key)}" />
+          ${thumbInner}
+        </div>
+        <div class="obj-card-body">
+          <div class="obj-card-name" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+          <div class="obj-card-meta"><span>${formatBytes(obj.size)}</span><span>${obj.compression === 'zstd' ? 'zstd' : ''}</span></div>
+        </div>
+      </div>`;
+  }).join('');
+
+  return `<div class="grid-view">${folderCards}${objCards}</div>`;
+}
+
 function buildObjectsTableRows(resp) {
   const prefixes = resp.common_prefixes || [];
   const objects = (resp.objects || []).filter((o) => !(o.key === state.prefix && o.size === 0));
@@ -780,7 +1119,7 @@ function buildObjectsTableRows(resp) {
         <td class="col-check"></td>
         <td>
           <button type="button" class="cell-link" data-prefix="${escapeHtml(cp)}">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="hsl(208, 70%, 90%)" stroke="hsl(208, 86%, 38%)" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span>${escapeHtml(label)}</span>
           </button>
         </td>
@@ -795,7 +1134,6 @@ function buildObjectsTableRows(resp) {
   const objRows = objects.map((obj) => {
     const label = !state.searchQuery && obj.key.startsWith(state.prefix) ? obj.key.slice(state.prefix.length) : obj.key;
     const checked = state.selectedKeys.has(obj.key) ? 'checked' : '';
-    const encTag = obj.sse_algorithm === 'AES256' ? ` <span class="badge badge-accent" style="font-size:10px;padding:1px 5px;">AES256</span>` : '';
     return `
       <tr>
         <td class="col-check"><input type="checkbox" data-select-key="${escapeHtml(obj.key)}" ${checked} aria-label="Selecionar ${escapeHtml(obj.key)}" /></td>
@@ -803,7 +1141,7 @@ function buildObjectsTableRows(resp) {
           <button type="button" class="cell-link" data-inspect-key="${escapeHtml(obj.key)}">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
             <span>${escapeHtml(label)}</span>
-          </button>${encTag}
+          </button>${objectBadgesHtml(obj)}
         </td>
         <td class="cell-mono">${formatBytes(obj.size)}</td>
         <td class="cell-mono">${formatDate(obj.created_at)}</td>
@@ -943,6 +1281,9 @@ async function openBucketSettingsModal(activeTab = 'general') {
       <button id="stab-policy" type="button" class="tab-btn ${activeTab === 'policy' ? 'active' : ''}" data-stab="policy">Política JSON</button>
       <button id="stab-cors" type="button" class="tab-btn ${activeTab === 'cors' ? 'active' : ''}" data-stab="cors">CORS</button>
       <button id="stab-lifecycle" type="button" class="tab-btn ${activeTab === 'lifecycle' ? 'active' : ''}" data-stab="lifecycle">Lifecycle</button>
+      <button id="stab-webhooks" type="button" class="tab-btn ${activeTab === 'webhooks' ? 'active' : ''}" data-stab="webhooks">Webhooks</button>
+      <button id="stab-website" type="button" class="tab-btn ${activeTab === 'website' ? 'active' : ''}" data-stab="website">Site Estático</button>
+      <button id="stab-replication" type="button" class="tab-btn ${activeTab === 'replication' ? 'active' : ''}" data-stab="replication">Replicação</button>
     </div>
     <div id="stab-content">Carregando...</div>
   `;
@@ -957,32 +1298,62 @@ async function openBucketSettingsModal(activeTab = 'general') {
     content.innerHTML = `
       <div id="settings-err" class="inline-alert inline-alert-danger hidden"></div>
       <form id="bucket-settings-form" class="form-stack">
-        <label class="field">
-          <span class="field-label">Visibilidade do bucket</span>
-          <select id="settings-visibility" class="select">
-            <option value="private" ${!b.is_public ? 'selected' : ''}>Privado (somente autenticado)</option>
-            <option value="public" ${b.is_public ? 'selected' : ''}>Público (leitura anônima liberada)</option>
-          </select>
-        </label>
-        <label class="field">
-          <span class="field-label">Versionamento de objetos</span>
-          <select id="settings-versioning" class="select">
-            ${b.versioning_status === 'Unversioned' ? '<option value="Unversioned" selected>Desativado (nunca habilitado)</option>' : ''}
-            <option value="Enabled" ${b.versioning_status === 'Enabled' ? 'selected' : ''}>Ativo (Enabled)</option>
-            <option value="Suspended" ${b.versioning_status === 'Suspended' ? 'selected' : ''}>Suspenso (Suspended)</option>
-          </select>
-        </label>
-        <label class="field">
-          <span class="field-label">Criptografia padrão em disco (SSE-S3)</span>
-          <select id="settings-sse" class="select">
-            <option value="" ${!b.default_encryption ? 'selected' : ''}>Desativada</option>
-            <option value="AES256" ${b.default_encryption === 'AES256' ? 'selected' : ''}>AES256 (AES-256-GCM por chunk)</option>
-          </select>
-        </label>
+        <div class="config-grid">
+          <label class="field">
+            <span class="field-label">Visibilidade do bucket</span>
+            <select id="settings-visibility" class="select">
+              <option value="private" ${!b.is_public ? 'selected' : ''}>Privado (autenticado)</option>
+              <option value="public" ${b.is_public ? 'selected' : ''}>Público (leitura anônima)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Versionamento de objetos</span>
+            <select id="settings-versioning" class="select">
+              ${b.versioning_status === 'Unversioned' ? '<option value="Unversioned" selected>Desativado</option>' : ''}
+              <option value="Enabled" ${b.versioning_status === 'Enabled' ? 'selected' : ''}>Ativo (Enabled)</option>
+              <option value="Suspended" ${b.versioning_status === 'Suspended' ? 'selected' : ''}>Suspenso (Suspended)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Criptografia padrão SSE-S3</span>
+            <select id="settings-sse" class="select">
+              <option value="" ${!b.default_encryption ? 'selected' : ''}>Desativada</option>
+              <option value="AES256" ${b.default_encryption === 'AES256' ? 'selected' : ''}>AES256 (AES-256-GCM)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Compressão padrão</span>
+            <select id="settings-compression" class="select">
+              <option value="" ${!b.compression ? 'selected' : ''}>Desativada</option>
+              <option value="zstd" ${b.compression === 'zstd' ? 'selected' : ''}>zstd transparente</option>
+            </select>
+          </label>
+        </div>
         <label class="field">
           <span class="field-label">Cota de armazenamento em GB (0 = ilimitado)</span>
           <input id="settings-quota-gb" type="number" min="0" step="0.1" value="${quotaGB}" class="input" />
         </label>
+        <div class="config-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong>Object Lock (WORM / Imutabilidade)</strong>
+            ${b.object_lock_enabled ? '<span class="badge badge-lock">Ativo</span>' : '<span class="badge badge-neutral">Desativado</span>'}
+          </div>
+          <div class="config-grid">
+            <label class="field">
+              <span class="field-label">Retenção padrão</span>
+              <select id="settings-lock-mode" class="select">
+                <option value="" ${!b.default_retention_mode ? 'selected' : ''}>Nenhuma</option>
+                <option value="GOVERNANCE" ${b.default_retention_mode === 'GOVERNANCE' ? 'selected' : ''}>GOVERNANCE</option>
+                <option value="COMPLIANCE" ${b.default_retention_mode === 'COMPLIANCE' ? 'selected' : ''}>COMPLIANCE</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Dias de retenção</span>
+              <input id="settings-lock-days" type="number" min="0" value="${b.default_retention_days || 0}" class="input" />
+            </label>
+          </div>
+          ${!b.object_lock_enabled ? `<label class="checkbox-row" style="margin-top:8px;"><input id="settings-enable-lock" type="checkbox" /><span>Habilitar Object Lock neste bucket (ativa versionamento automaticamente).</span></label>` : ''}
+        </div>
         <div class="modal-actions">
           <button id="cancel-settings" type="button" class="btn btn-secondary">Fechar</button>
           <button id="save-settings" type="submit" class="btn btn-primary">Salvar alterações</button>
@@ -997,12 +1368,25 @@ async function openBucketSettingsModal(activeTab = 'general') {
       const payload = {
         is_public: el('settings-visibility').value === 'public',
         default_encryption: el('settings-sse').value,
+        compression: el('settings-compression').value,
         quota_bytes: Math.round((Number(el('settings-quota-gb').value) || 0) * GB),
       };
       const ver = el('settings-versioning').value;
       if (ver === 'Enabled' || ver === 'Suspended') payload.versioning_status = ver;
       try {
-        state.currentBucket = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}`, { method: 'PATCH', body: payload });
+        let updated = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}`, { method: 'PATCH', body: payload });
+        const lockMode = el('settings-lock-mode').value;
+        const lockDays = Number(el('settings-lock-days').value) || 0;
+        const enableLockEl = el('settings-enable-lock');
+        const wantLock = b.object_lock_enabled || (enableLockEl && enableLockEl.checked) || lockMode !== '';
+        if (wantLock) {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/object-lock`, {
+            method: 'PUT',
+            body: { enabled: true, default_retention_mode: lockMode, default_retention_days: lockMode ? Math.max(1, lockDays) : 0 },
+          });
+          updated = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}`);
+        }
+        state.currentBucket = updated;
         closeModal();
         showToast('Configurações do bucket atualizadas');
         renderExplorerView();
@@ -1192,6 +1576,241 @@ async function openBucketSettingsModal(activeTab = 'general') {
       });
     };
     renderRules();
+    return;
+  }
+
+  if (activeTab === 'webhooks') {
+    const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/webhooks`);
+    let rules = res.rules ? [...res.rules] : [];
+
+    const renderHooks = () => {
+      const listHtml = rules.length === 0
+        ? `<p class="field-hint">Nenhum webhook configurado. Receba notificações HTTP assinadas com HMAC-SHA256 (<code style="font-family:var(--font-mono);">X-Kloud-Signature-256</code>).</p>`
+        : rules.map((wh, i) => `
+            <div class="config-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong>Webhook ${escapeHtml(wh.id || String(i + 1))}</strong>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <label class="toggle-label"><input type="checkbox" data-wh-enabled="${i}" ${wh.enabled ? 'checked' : ''} /><span>Ativo</span></label>
+                  <button type="button" class="btn btn-danger-ghost btn-sm" data-rm-wh="${i}">Remover</button>
+                </div>
+              </div>
+              <div class="config-grid">
+                <label class="field" style="grid-column:span 2;"><span class="field-label">URL de destino</span><input type="url" class="input input-sm" style="width:100%" data-wh-field="url" data-idx="${i}" value="${escapeHtml(wh.url || '')}" placeholder="https://api.exemplo.com/webhook" /></label>
+                <label class="field"><span class="field-label">Segredo HMAC</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="secret" data-idx="${i}" value="${escapeHtml(wh.secret || '')}" placeholder="opcional" /></label>
+                <label class="field"><span class="field-label">Prefixo</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="prefix" data-idx="${i}" value="${escapeHtml(wh.prefix || '')}" placeholder="uploads/" /></label>
+                <label class="field"><span class="field-label">Sufixo</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="suffix" data-idx="${i}" value="${escapeHtml(wh.suffix || '')}" placeholder=".png" /></label>
+                <label class="field"><span class="field-label">Eventos (CSV)</span><input type="text" class="input input-sm" style="width:100%" data-wh-events="${i}" value="${escapeHtml((wh.events || []).join(', '))}" /></label>
+              </div>
+            </div>
+          `).join('');
+
+      content.innerHTML = `
+        <div id="wh-err" class="inline-alert inline-alert-danger hidden"></div>
+        ${listHtml}
+        <button id="btn-add-wh" type="button" class="btn btn-secondary btn-sm">+ Adicionar webhook</button>
+        <div class="modal-actions">
+          <button id="btn-save-wh" type="button" class="btn btn-primary">Salvar webhooks</button>
+        </div>
+      `;
+      el('btn-add-wh').addEventListener('click', () => {
+        rules.push({ id: `wh-${rules.length + 1}`, url: '', secret: '', events: ['s3:ObjectCreated:*', 's3:ObjectRemoved:*'], prefix: '', suffix: '', enabled: true });
+        renderHooks();
+      });
+      content.querySelectorAll('[data-rm-wh]').forEach((btn) => {
+        btn.addEventListener('click', () => { rules.splice(Number(btn.dataset.rmWh), 1); renderHooks(); });
+      });
+      content.querySelectorAll('[data-wh-enabled]').forEach((cb) => {
+        cb.addEventListener('change', () => { rules[Number(cb.dataset.whEnabled)].enabled = cb.checked; });
+      });
+      content.querySelectorAll('[data-wh-field]').forEach((inp) => {
+        inp.addEventListener('input', () => { rules[Number(inp.dataset.idx)][inp.dataset.whField] = inp.value; });
+      });
+      content.querySelectorAll('[data-wh-events]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          rules[Number(inp.dataset.whEvents)].events = inp.value.split(',').map((s) => s.trim()).filter(Boolean);
+        });
+      });
+      el('btn-save-wh').addEventListener('click', async () => {
+        const errBox = el('wh-err');
+        errBox.classList.add('hidden');
+        try {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/webhooks`, { method: 'PUT', body: { rules } });
+          showToast('Webhooks salvos');
+          openBucketSettingsModal('webhooks');
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove('hidden');
+        }
+      });
+    };
+    renderHooks();
+    return;
+  }
+
+  if (activeTab === 'website') {
+    const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/website`);
+    const ws = res.website || { index_document: 'index.html', error_document: '', spa_fallback: false };
+    const previewUrl = res.preview_url || `/web/${encodeURIComponent(b.name)}/`;
+    content.innerHTML = `
+      <div id="ws-err" class="inline-alert inline-alert-danger hidden"></div>
+      ${res.website ? `<div class="inline-alert inline-alert-info">Site estático ativo em: <a href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${escapeHtml(previewUrl)}</a></div>` : ''}
+      <form id="ws-form" class="form-stack">
+        <div class="config-grid">
+          <label class="field">
+            <span class="field-label">Documento de índice</span>
+            <input id="ws-index" type="text" class="input" value="${escapeHtml(ws.index_document || 'index.html')}" required />
+          </label>
+          <label class="field">
+            <span class="field-label">Documento de erro (opcional)</span>
+            <input id="ws-error" type="text" class="input" value="${escapeHtml(ws.error_document || '')}" placeholder="404.html" />
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input id="ws-spa" type="checkbox" ${ws.spa_fallback ? 'checked' : ''} />
+          <span><strong>Fallback SPA</strong><br><span class="field-hint">Redireciona rotas inexistentes para o documento de índice com HTTP 200 (ideal para React/Vue/SPA).</span></span>
+        </label>
+        <div class="modal-actions">
+          ${res.website ? '<button id="btn-disable-ws" type="button" class="btn btn-danger-ghost">Desativar site</button>' : ''}
+          <button id="btn-save-ws" type="submit" class="btn btn-primary">Salvar site estático</button>
+        </div>
+      </form>
+    `;
+    const disBtn = el('btn-disable-ws');
+    if (disBtn) disBtn.addEventListener('click', async () => {
+      await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/website`, { method: 'DELETE' });
+      showToast('Hospedagem estática desativada');
+      openBucketSettingsModal('website');
+    });
+    el('ws-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = el('ws-err');
+      errBox.classList.add('hidden');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/website`, {
+          method: 'PUT',
+          body: {
+            index_document: el('ws-index').value.trim(),
+            error_document: el('ws-error').value.trim(),
+            spa_fallback: el('ws-spa').checked,
+          },
+        });
+        showToast('Site estático configurado');
+        openBucketSettingsModal('website');
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      }
+    });
+    return;
+  }
+
+  if (activeTab === 'replication') {
+    const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication`);
+    const rules = res.rules || [];
+    const listHtml = rules.length === 0
+      ? `<p class="field-hint">Nenhuma regra de replicação configurada.</p>`
+      : rules.map((rl) => `
+          <div class="config-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <strong>${escapeHtml(rl.name)}</strong>
+                <span class="badge ${rl.dest_type === 's3' ? 'badge-accent' : 'badge-neutral'}">${escapeHtml(rl.dest_type)}</span>
+                <div class="field-hint">Destino: <code>${escapeHtml(rl.dest_bucket)}</code>${rl.dest_endpoint ? ` (${escapeHtml(rl.dest_endpoint)})` : ''}${rl.prefix ? ` · Prefixo: <code>${escapeHtml(rl.prefix)}</code>` : ''}</div>
+                ${rl.last_error ? `<div style="color:var(--danger);font-size:11.5px;margin-top:3px;">Erro: ${escapeHtml(rl.last_error)}</div>` : rl.last_synced_at ? `<div class="field-hint">Último sync: ${formatDate(rl.last_synced_at)}</div>` : ''}
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-sync-rep="${escapeHtml(rl.id)}">Sincronizar agora</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" data-del-rep="${escapeHtml(rl.id)}">Excluir</button>
+              </div>
+            </div>
+          </div>
+        `).join('');
+
+    content.innerHTML = `
+      <div id="rep-err" class="inline-alert inline-alert-danger hidden"></div>
+      ${listHtml}
+      <hr class="section-divider" />
+      <h3 class="section-heading">Nova regra de replicação</h3>
+      <form id="rep-form" class="form-stack">
+        <div class="config-grid">
+          <label class="field"><span class="field-label">Nome</span><input id="rep-name" type="text" class="input input-sm" style="width:100%" placeholder="Backup DR" /></label>
+          <label class="field"><span class="field-label">Prefixo (opcional)</span><input id="rep-prefix" type="text" class="input input-sm" style="width:100%" placeholder="dados/" /></label>
+          <label class="field">
+            <span class="field-label">Tipo de destino</span>
+            <select id="rep-type" class="select select-sm" style="width:100%">
+              <option value="local">Bucket local</option>
+              <option value="s3">Endpoint S3 remoto</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">Bucket destino</span><input id="rep-bucket" type="text" class="input input-sm" style="width:100%" placeholder="bucket-backup" required /></label>
+        </div>
+        <div id="rep-remote-fields" class="config-grid hidden">
+          <label class="field"><span class="field-label">Endpoint S3 remoto</span><input id="rep-endpoint" type="url" class="input input-sm" style="width:100%" placeholder="https://s3.exemplo.com" /></label>
+          <label class="field"><span class="field-label">Região</span><input id="rep-region" type="text" class="input input-sm" style="width:100%" value="us-east-1" /></label>
+          <label class="field"><span class="field-label">Access Key</span><input id="rep-ak" type="text" class="input input-sm" style="width:100%" /></label>
+          <label class="field"><span class="field-label">Secret Key</span><input id="rep-sk" type="password" class="input input-sm" style="width:100%" /></label>
+        </div>
+        <label class="checkbox-row">
+          <input id="rep-deletes" type="checkbox" />
+          <span>Replicar exclusões (DeleteObject)</span>
+        </label>
+        <div class="modal-actions">
+          <button id="btn-create-rep" type="submit" class="btn btn-primary">Adicionar regra</button>
+        </div>
+      </form>
+    `;
+    el('rep-type').addEventListener('change', (e) => {
+      el('rep-remote-fields').classList.toggle('hidden', e.target.value !== 's3');
+    });
+    content.querySelectorAll('[data-sync-rep]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Sincronizando...';
+        try {
+          const out = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication/${btn.dataset.syncRep}/sync`, { method: 'POST' });
+          showToast(`${out.synced} objeto(s) sincronizado(s)`);
+          openBucketSettingsModal('replication');
+        } catch (err) {
+          showToast(err.message, 'error');
+          btn.disabled = false;
+          btn.textContent = 'Sincronizar agora';
+        }
+      });
+    });
+    content.querySelectorAll('[data-del-rep]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication/${btn.dataset.delRep}`, { method: 'DELETE' });
+        showToast('Regra removida');
+        openBucketSettingsModal('replication');
+      });
+    });
+    el('rep-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = el('rep-err');
+      errBox.classList.add('hidden');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication`, {
+          method: 'POST',
+          body: {
+            name: el('rep-name').value.trim(),
+            prefix: el('rep-prefix').value.trim(),
+            dest_type: el('rep-type').value,
+            dest_bucket: el('rep-bucket').value.trim(),
+            dest_endpoint: el('rep-endpoint').value.trim(),
+            dest_region: el('rep-region').value.trim(),
+            dest_access_key: el('rep-ak').value.trim(),
+            dest_secret_key: el('rep-sk').value,
+            replicate_deletes: el('rep-deletes').checked,
+          },
+        });
+        showToast('Regra de replicação criada');
+        openBucketSettingsModal('replication');
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      }
+    });
   }
 }
 
@@ -1234,16 +1853,17 @@ async function enqueueUploads(files) {
   const prefix = state.prefix;
   clearUploadAutoClose();
   const tasks = files.map((file) => {
+    const rel = (file._relPath || file.webkitRelativePath || file.name).replace(/^\/+/, '');
     const item = {
       id: state.uploadSeq++,
-      name: file.name,
+      name: rel,
       size: file.size,
       progress: 0,
       status: 'uploading',
       error: '',
     };
     state.uploads.unshift(item);
-    return { item, file, key: prefix + file.name };
+    return { item, file, key: prefix + rel };
   });
   renderUploadTray();
 
@@ -1346,6 +1966,10 @@ async function renderDrawerDetails() {
   let previewHtml = '';
   if (canPreviewImage(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><img src="${inlineUrl}" alt="${escapeHtml(obj.key)}" /></div>`;
+  } else if (canPreviewVideo(obj.content_type, obj.key)) {
+    previewHtml = `<div class="preview-box"><video class="media-player" controls preload="metadata" src="${inlineUrl}"></video></div>`;
+  } else if (canPreviewAudio(obj.content_type, obj.key)) {
+    previewHtml = `<div class="preview-box"><audio class="audio-player" controls preload="metadata" src="${inlineUrl}"></audio></div>`;
   } else if (canPreviewPDF(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><iframe src="${inlineUrl}" title="${escapeHtml(obj.key)}"></iframe></div>`;
   } else if (canPreviewText(obj.content_type, obj.key) && obj.size <= 512 * 1024) {
@@ -1362,6 +1986,55 @@ async function renderDrawerDetails() {
     ? `<span class="badge badge-accent">SSE-S3 (AES256)</span>`
     : 'Não criptografado';
 
+  let compRow = '';
+  if (obj.compression === 'zstd') {
+    const savedPct = obj.stored_size > 0 && obj.size > 0 && obj.stored_size < obj.size
+      ? Math.round((1 - obj.stored_size / obj.size) * 100)
+      : 0;
+    const savedTxt = savedPct > 0 ? ` (${formatBytes(obj.stored_size)} em disco, -${savedPct}%)` : (obj.stored_size > 0 ? ` (${formatBytes(obj.stored_size)} em disco)` : '');
+    compRow = `<div class="meta-key">Compressão</div><div class="meta-val"><span class="badge badge-comp">zstd</span>${escapeHtml(savedTxt)}</div>`;
+  }
+
+  let lockStatusRow = '';
+  if (obj.retention_mode || obj.legal_hold) {
+    const parts = [];
+    if (obj.retention_mode) {
+      parts.push(`<span class="badge badge-lock">${escapeHtml(obj.retention_mode)}</span>${obj.retain_until ? ` até ${escapeHtml(formatDate(obj.retain_until))}` : ''}`);
+    }
+    if (obj.legal_hold) {
+      parts.push(`<span class="badge badge-lock">Legal Hold ON</span>`);
+    }
+    lockStatusRow = `<div class="meta-key">Object Lock</div><div class="meta-val">${parts.join(' · ')}</div>`;
+  }
+
+  const showObjectLockSection = state.currentBucket.object_lock_enabled || obj.retention_mode || obj.legal_hold;
+  const retainDateVal = obj.retain_until ? new Date(obj.retain_until).toISOString().slice(0, 10) : '';
+  const lockSectionHtml = showObjectLockSection ? `
+    <hr class="section-divider" />
+    <h3 class="section-heading">Object Lock & Legal Hold</h3>
+    <div class="form-stack">
+      <label class="checkbox-row">
+        <input id="drawer-legal-hold" type="checkbox" ${obj.legal_hold ? 'checked' : ''} />
+        <span><strong>Legal Hold</strong> — impede exclusão permanente enquanto estiver ativado.</span>
+      </label>
+      <div class="config-grid">
+        <label class="field">
+          <span class="field-label">Modo de retenção</span>
+          <select id="drawer-retention-mode" class="select select-sm" style="width:100%">
+            <option value="" ${!obj.retention_mode ? 'selected' : ''}>Nenhum</option>
+            <option value="GOVERNANCE" ${obj.retention_mode === 'GOVERNANCE' ? 'selected' : ''}>GOVERNANCE</option>
+            <option value="COMPLIANCE" ${obj.retention_mode === 'COMPLIANCE' ? 'selected' : ''}>COMPLIANCE</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Reter até</span>
+          <input id="drawer-retain-until" type="date" class="input input-sm" style="width:100%" value="${escapeHtml(retainDateVal)}" />
+        </label>
+      </div>
+      <button id="btn-save-retention" type="button" class="btn btn-secondary btn-sm">Salvar retenção</button>
+    </div>
+  ` : '';
+
   body.innerHTML = `
     ${previewHtml}
     ${publicUrlHtml}
@@ -1372,6 +2045,8 @@ async function renderDrawerDetails() {
       <div class="meta-key">Tipo MIME</div><div class="meta-val cell-mono">${escapeHtml(obj.content_type)}</div>
       <div class="meta-key">ETag</div><div class="meta-val cell-mono">${escapeHtml(obj.etag)}</div>
       <div class="meta-key">Criptografia</div><div class="meta-val">${sseLabel}</div>
+      ${compRow}
+      ${lockStatusRow}
       <div class="meta-key">Versão</div><div class="meta-val cell-mono">${escapeHtml(obj.version_id)}</div>
       <div class="meta-key">Criado em</div><div class="meta-val">${formatDate(obj.created_at)}</div>
     </div>
@@ -1382,9 +2057,50 @@ async function renderDrawerDetails() {
       <button id="drawer-delete-btn" type="button" class="btn btn-danger-ghost btn-sm">Excluir</button>
     </div>
 
+    ${lockSectionHtml}
+
+    <hr class="section-divider" />
+    <h3 class="section-heading">Metadados & Content-Type</h3>
+    <div id="drawer-meta-wrap" class="form-stack">
+      <label class="field">
+        <span class="field-label">Content-Type</span>
+        <input id="meta-content-type" type="text" class="input input-sm" style="width:100%" value="${escapeHtml(obj.content_type || 'application/octet-stream')}" />
+      </label>
+      <div id="meta-kv-list"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btn-add-meta-kv" type="button" class="btn btn-secondary btn-sm">+ Adicionar campo</button>
+        <button id="btn-save-meta" type="button" class="btn btn-primary btn-sm">Salvar metadados</button>
+      </div>
+    </div>
+
     <hr class="section-divider" />
     <h3 class="section-heading">Tags do Objeto (até 10)</h3>
     <div id="drawer-tags-wrap">Carregando tags...</div>
+
+    <hr class="section-divider" />
+    <h3 class="section-heading">Compartilhamento Rápido (/s/&lt;slug&gt;)</h3>
+    <div class="form-stack">
+      <div class="config-grid">
+        <label class="field">
+          <span class="field-label">Slug personalizado (opcional)</span>
+          <input id="share-slug-input" type="text" class="input input-sm" style="width:100%" placeholder="ex: relatorio-q4" />
+        </label>
+        <label class="field">
+          <span class="field-label">Senha (opcional)</span>
+          <input id="share-pwd-input" type="password" class="input input-sm" style="width:100%" placeholder="Deixe vazio para livre" />
+        </label>
+        <label class="field">
+          <span class="field-label">Máx. downloads (0 = ilimit.)</span>
+          <input id="share-maxdl-input" type="number" min="0" value="0" class="input input-sm" style="width:100%" />
+        </label>
+        <label class="field">
+          <span class="field-label">Expiração (horas, 0 = nunca)</span>
+          <input id="share-exp-input" type="number" min="0" value="24" class="input input-sm" style="width:100%" />
+        </label>
+      </div>
+      <button id="btn-create-share" type="button" class="btn btn-secondary btn-sm">Criar link curto</button>
+      <div id="share-output"></div>
+    </div>
 
     <hr class="section-divider" />
     <h3 class="section-heading">Gerar Presigned URL</h3>
@@ -1415,6 +2131,132 @@ async function renderDrawerDetails() {
 
   el('drawer-move-btn').addEventListener('click', () => openMoveObjectModal(obj.key));
   el('drawer-delete-btn').addEventListener('click', () => deleteObjectAction(obj.key));
+
+  // Object Lock Legal Hold & Retention handlers
+  const lhCb = el('drawer-legal-hold');
+  if (lhCb) {
+    lhCb.addEventListener('change', async () => {
+      try {
+        const updated = await apiRequest(`/api/v1/buckets/${encodeURIComponent(bucketName)}/objects/legal-hold`, {
+          method: 'PUT',
+          body: { key: obj.key, version_id: obj.version_id, legal_hold: lhCb.checked },
+        });
+        obj.legal_hold = updated.legal_hold;
+        showToast(lhCb.checked ? 'Legal Hold ativado' : 'Legal Hold desativado');
+        renderExplorerView();
+      } catch (err) {
+        lhCb.checked = !lhCb.checked;
+        showToast(err.message, 'error');
+      }
+    });
+  }
+  const retBtn = el('btn-save-retention');
+  if (retBtn) {
+    retBtn.addEventListener('click', async () => {
+      try {
+        const updated = await apiRequest(`/api/v1/buckets/${encodeURIComponent(bucketName)}/objects/retention`, {
+          method: 'PUT',
+          body: {
+            key: obj.key,
+            version_id: obj.version_id,
+            retention_mode: el('drawer-retention-mode').value,
+            retain_until: el('drawer-retain-until').value,
+          },
+        });
+        obj.retention_mode = updated.retention_mode;
+        obj.retain_until = updated.retain_until;
+        showToast('Retenção atualizada');
+        renderDrawerDetails();
+        renderExplorerView();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  }
+
+  // Metadata & Content-Type editor
+  const metaEntries = Object.entries(obj.user_metadata || {}).map(([k, v]) => ({ k, v }));
+  const renderMetaRows = () => {
+    const list = el('meta-kv-list');
+    if (!list) return;
+    list.innerHTML = metaEntries.length === 0
+      ? `<span class="field-hint">Nenhum metadado personalizado (x-amz-meta-*).</span>`
+      : metaEntries.map((row, i) => `
+          <div class="kv-row">
+            <input type="text" class="input input-sm" data-meta-k="${i}" placeholder="chave" value="${escapeHtml(row.k)}" />
+            <input type="text" class="input input-sm" data-meta-v="${i}" placeholder="valor" value="${escapeHtml(row.v)}" />
+            <button type="button" class="btn btn-danger-ghost btn-sm" data-meta-rm="${i}">&times;</button>
+          </div>
+        `).join('');
+    list.querySelectorAll('[data-meta-k]').forEach((inp) => inp.addEventListener('input', () => { metaEntries[Number(inp.dataset.metaK)].k = inp.value; }));
+    list.querySelectorAll('[data-meta-v]').forEach((inp) => inp.addEventListener('input', () => { metaEntries[Number(inp.dataset.metaV)].v = inp.value; }));
+    list.querySelectorAll('[data-meta-rm]').forEach((btn) => btn.addEventListener('click', () => {
+      metaEntries.splice(Number(btn.dataset.metaRm), 1);
+      renderMetaRows();
+    }));
+  };
+  renderMetaRows();
+  el('btn-add-meta-kv').addEventListener('click', () => { metaEntries.push({ k: '', v: '' }); renderMetaRows(); });
+  el('btn-save-meta').addEventListener('click', async () => {
+    const user_metadata = {};
+    metaEntries.forEach(({ k, v }) => {
+      const ck = k.trim().toLowerCase();
+      if (ck) user_metadata[ck] = v;
+    });
+    try {
+      const updated = await apiRequest(`/api/v1/buckets/${encodeURIComponent(bucketName)}/objects/metadata`, {
+        method: 'PUT',
+        body: {
+          key: obj.key,
+          version_id: obj.version_id,
+          content_type: el('meta-content-type').value.trim(),
+          user_metadata,
+        },
+      });
+      obj.content_type = updated.content_type;
+      obj.user_metadata = updated.user_metadata || {};
+      showToast('Metadados salvos');
+      renderDrawerDetails();
+      renderExplorerView();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Short Share Link creator
+  el('btn-create-share').addEventListener('click', async () => {
+    const out = el('share-output');
+    out.innerHTML = '';
+    try {
+      const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(bucketName)}/shares`, {
+        method: 'POST',
+        body: {
+          key: obj.key,
+          version_id: obj.version_id,
+          slug: el('share-slug-input').value.trim(),
+          password: el('share-pwd-input').value,
+          max_downloads: Number(el('share-maxdl-input').value) || 0,
+          expires_hours: Number(el('share-exp-input').value) || 0,
+        },
+      });
+      out.innerHTML = `
+        <div class="presign-result">
+          <div class="secret-box">
+            <code id="share-url-text">${escapeHtml(res.url)}</code>
+            <button id="btn-copy-share-url" type="button" class="btn btn-secondary btn-sm">Copiar</button>
+          </div>
+          <span class="field-hint">Link criado. Gerencie em Compartilhamentos.</span>
+        </div>
+      `;
+      el('btn-copy-share-url').addEventListener('click', async () => {
+        await copyText(res.url);
+        showToast('Link curto copiado');
+      });
+      showToast('Link de compartilhamento criado');
+    } catch (err) {
+      out.innerHTML = `<div class="inline-alert inline-alert-danger" style="margin-top:8px;">${escapeHtml(err.message)}</div>`;
+    }
+  });
 
   // Load & edit tags
   let currentTags = { ...(obj.tags || {}) };
@@ -1572,6 +2414,114 @@ async function renderDrawerVersions() {
 
 /* ==================== ACCESS KEYS ==================== */
 
+/* ==================== SHARE LINKS ==================== */
+
+async function renderSharesView() {
+  setTopbar('Compartilhamentos');
+  const main = el('main-content');
+  main.innerHTML = `<div class="empty-state"><p>Carregando links compartilhados...</p></div>`;
+
+  try {
+    const res = await apiRequest('/api/v1/shares');
+    const shares = res.shares || [];
+
+    const rowsHtml = shares.length === 0
+      ? `<tr><td colspan="6"><div class="empty-state"><h3>Nenhum link curto criado</h3><p>Abra um arquivo dentro de qualquer bucket para criar um link amigável <code>/s/&lt;slug&gt;</code> com senha, expiração e limite de downloads.</p></div></td></tr>`
+      : shares.map((s) => {
+          const prot = s.has_password
+            ? '<span class="badge badge-lock">Com senha</span>'
+            : '<span class="badge badge-success">Livre</span>';
+          const dlLimit = s.max_downloads > 0 ? `${s.download_count} / ${s.max_downloads}` : `${s.download_count} / ∞`;
+          const exp = s.expires_at ? formatDate(s.expires_at) : 'Nunca';
+          return `
+            <tr>
+              <td class="cell-mono"><a href="${escapeHtml(s.url)}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">/s/${escapeHtml(s.slug)}</a></td>
+              <td class="cell-mono">${escapeHtml(s.bucket_name || '')}/${escapeHtml(s.object_key)}</td>
+              <td>${prot}</td>
+              <td class="cell-mono">${dlLimit}</td>
+              <td class="cell-mono">${exp}</td>
+              <td class="col-right">
+                <div class="row-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" data-copy-share="${escapeHtml(s.url)}">Copiar link</button>
+                  <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="text-decoration:none;">Abrir</a>
+                  <button type="button" class="btn btn-danger-ghost btn-sm" data-del-share="${escapeHtml(s.id)}">Revogar</button>
+                </div>
+              </td>
+            </tr>`;
+        }).join('');
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Compartilhamentos</h1>
+          <p class="page-desc">Links curtos amigáveis (<code>/s/&lt;slug&gt;</code>) com proteção opcional por senha, limite de downloads e expiração.</p>
+        </div>
+      </div>
+      <section class="panel">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Slug / Link</th>
+                <th>Bucket / Objeto</th>
+                <th>Proteção</th>
+                <th>Downloads</th>
+                <th>Expira em</th>
+                <th class="col-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </section>
+    `;
+
+    main.querySelectorAll('[data-copy-share]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await copyText(btn.dataset.copyShare);
+        showToast('Link copiado');
+      });
+    });
+    main.querySelectorAll('[data-del-share]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!window.confirm('Revogar este link de compartilhamento?')) return;
+        try {
+          await apiRequest(`/api/v1/shares/${btn.dataset.delShare}`, { method: 'DELETE' });
+          showToast('Link revogado');
+          renderSharesView();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+  } catch (err) {
+    main.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ==================== ACCESS KEYS ==================== */
+
+function keyScopeBadges(k) {
+  const permMap = {
+    read: ['Leitura', 'badge-neutral'],
+    write: ['Escrita', 'badge-warning'],
+    readwrite: ['Leitura/Escrita', 'badge-accent'],
+  };
+  const [label, cls] = permMap[k.permissions] || permMap.readwrite;
+  let html = `<span class="badge ${cls}">${label}</span>`;
+  if (k.allowed_buckets && k.allowed_buckets.length > 0) {
+    html += ` <span class="badge badge-neutral" title="Buckets permitidos">${escapeHtml(k.allowed_buckets.join(', '))}</span>`;
+  }
+  if (k.allowed_prefix) {
+    html += ` <span class="badge badge-neutral" title="Prefixo permitido">${escapeHtml(k.allowed_prefix)}*</span>`;
+  }
+  if (k.expires_at) {
+    const expired = new Date(k.expires_at) < new Date();
+    html += ` <span class="badge ${expired ? 'badge-danger' : 'badge-warning'}">${expired ? 'Expirada' : 'Exp: ' + formatDate(k.expires_at)}</span>`;
+  }
+  return html;
+}
+
 async function renderKeysView() {
   setTopbar('Chaves de Acesso', `<button id="btn-new-key" type="button" class="btn btn-primary btn-sm">Nova chave S3</button>`);
   el('btn-new-key').addEventListener('click', openCreateKeyModal);
@@ -1584,11 +2534,12 @@ async function renderKeysView() {
     const keys = resp.access_keys || [];
 
     const rowsHtml = keys.length === 0
-      ? `<tr><td colspan="6"><div class="empty-state"><h3>Nenhuma chave S3 gerada</h3><p>Gere um par Access Key / Secret Key para conectar AWS CLI, rclone ou SDKs.</p><button id="btn-empty-new-key" type="button" class="btn btn-primary">Criar chave de acesso</button></div></td></tr>`
+      ? `<tr><td colspan="7"><div class="empty-state"><h3>Nenhuma chave S3 gerada</h3><p>Gere um par Access Key / Secret Key para conectar AWS CLI, rclone ou SDKs.</p><button id="btn-empty-new-key" type="button" class="btn btn-primary">Criar chave de acesso</button></div></td></tr>`
       : keys.map((k) => `
           <tr>
             <td class="cell-primary">${escapeHtml(k.name || 'Sem descrição')}</td>
             <td class="cell-mono">${escapeHtml(k.access_key_id)}</td>
+            <td>${keyScopeBadges(k)}</td>
             <td>${escapeHtml(k.username || state.user.username)}</td>
             <td>${k.is_active ? '<span class="badge badge-success">Ativa</span>' : '<span class="badge badge-neutral">Inativa</span>'}</td>
             <td class="cell-mono">${k.last_used_at ? formatDate(k.last_used_at) : 'Nunca'}</td>
@@ -1605,7 +2556,7 @@ async function renderKeysView() {
       <div class="page-head">
         <div>
           <h1 class="page-title">Chaves de Acesso S3</h1>
-          <p class="page-desc">Credenciais compatíveis com AWS Signature V4. A Secret Key é exibida apenas uma vez na criação.</p>
+          <p class="page-desc">Credenciais compatíveis com AWS Signature V4 com suporte a escopo por bucket, prefixo, permissão e expiração.</p>
         </div>
       </div>
 
@@ -1616,6 +2567,7 @@ async function renderKeysView() {
               <tr>
                 <th>Descrição</th>
                 <th>Access Key ID</th>
+                <th>Escopo</th>
                 <th>Usuário</th>
                 <th>Status</th>
                 <th>Último uso</th>
@@ -1665,10 +2617,33 @@ async function renderKeysView() {
 
 function openCreateKeyModal() {
   openModal('Nova chave de acesso S3', `
+    <div id="create-key-err" class="inline-alert inline-alert-danger hidden"></div>
     <form id="create-key-form" class="form-stack">
       <label class="field">
         <span class="field-label">Descrição da chave</span>
         <input id="key-name-input" type="text" class="input" placeholder="Ex.: CLI notebook, Backup servidor" required />
+      </label>
+      <div class="config-grid">
+        <label class="field">
+          <span class="field-label">Permissões</span>
+          <select id="key-perm-input" class="select">
+            <option value="readwrite" selected>Leitura e Escrita (readwrite)</option>
+            <option value="read">Somente Leitura (read)</option>
+            <option value="write">Somente Escrita (write)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Expira em dias (0 = nunca)</span>
+          <input id="key-expdays-input" type="number" min="0" value="0" class="input" />
+        </label>
+      </div>
+      <label class="field">
+        <span class="field-label">Buckets permitidos (CSV, vazio = todos)</span>
+        <input id="key-buckets-input" type="text" class="input" placeholder="ex: backups, logs" />
+      </label>
+      <label class="field">
+        <span class="field-label">Prefixo permitido (opcional)</span>
+        <input id="key-prefix-input" type="text" class="input" placeholder="ex: equipe-a/" />
       </label>
       <div class="modal-actions">
         <button id="cancel-create-key" type="button" class="btn btn-secondary">Cancelar</button>
@@ -1680,9 +2655,19 @@ function openCreateKeyModal() {
   el('cancel-create-key').addEventListener('click', closeModal);
   el('create-key-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const errBox = el('create-key-err');
+    errBox.classList.add('hidden');
     const name = el('key-name-input').value.trim();
+    const rawBuckets = el('key-buckets-input').value.trim();
+    const allowed_buckets = rawBuckets ? rawBuckets.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const allowed_prefix = el('key-prefix-input').value.trim();
+    const permissions = el('key-perm-input').value;
+    const expires_days = Number(el('key-expdays-input').value) || 0;
     try {
-      const res = await apiRequest('/api/v1/access-keys', { method: 'POST', body: { name } });
+      const res = await apiRequest('/api/v1/access-keys', {
+        method: 'POST',
+        body: { name, allowed_buckets, allowed_prefix, permissions, expires_days },
+      });
       const ak = res.access_key.access_key_id;
       const sk = res.secret_access_key;
       const cliSnippet = `aws configure set aws_access_key_id ${ak}\naws configure set aws_secret_access_key ${sk}\naws configure set region ${state.region}\naws --endpoint-url ${state.s3PublicURL} s3 ls`;
@@ -1721,7 +2706,8 @@ function openCreateKeyModal() {
       el('copy-cli-snippet').addEventListener('click', async () => { await copyText(cliSnippet); showToast('Snippet copiado'); });
       el('done-create-key').addEventListener('click', () => { closeModal(); renderKeysView(); });
     } catch (err) {
-      showToast(err.message, 'error');
+      errBox.textContent = err.message;
+      errBox.classList.remove('hidden');
     }
   });
 }
@@ -1914,9 +2900,25 @@ function openCreateUserModal() {
 async function renderMonitoringView() {
   setTopbar('Monitoramento', `
     <a href="/metrics" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="text-decoration:none;">Abrir /metrics</a>
+    <button id="btn-run-scrub" type="button" class="btn btn-secondary btn-sm">Verificar Integridade (Scrub)</button>
     <button id="btn-run-lifecycle" type="button" class="btn btn-secondary btn-sm">Executar Lifecycle</button>
     <button id="btn-run-gc" type="button" class="btn btn-primary btn-sm">Executar GC</button>
   `);
+  el('btn-run-scrub').addEventListener('click', async () => {
+    const btn = el('btn-run-scrub');
+    btn.disabled = true;
+    btn.textContent = 'Verificando...';
+    try {
+      const rep = await apiRequest('/api/v1/admin/maintenance/scrub', { method: 'POST' });
+      const issues = (rep.corrupted || 0) + (rep.missing || 0);
+      showToast(`Scrub: ${rep.verified}/${rep.checked} íntegros${issues > 0 ? ` (${rep.corrupted} corrompidos, ${rep.missing} ausentes)` : ''}`, issues > 0 ? 'error' : 'default');
+      renderMonitoringView();
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Verificar Integridade (Scrub)';
+    }
+  });
   el('btn-run-lifecycle').addEventListener('click', async () => {
     try {
       const rep = await apiRequest('/api/v1/admin/maintenance/lifecycle', { method: 'POST' });
@@ -1954,6 +2956,18 @@ async function renderMonitoringView() {
     const logs = auditRes.logs || [];
     const pct = Math.round(disk.used_pct || 0);
     const barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
+    const ls = health.last_scrub;
+    const scrubTile = ls
+      ? `<div class="stat-tile">
+          <div class="stat-label">Último Scrub</div>
+          <div class="stat-value" style="color:${(ls.corrupted + ls.missing) > 0 ? 'var(--danger)' : 'var(--success)'};">${ls.verified}/${ls.checked}</div>
+          <span class="field-hint">${ls.corrupted || 0} corrompidos · ${ls.missing || 0} ausentes · ${formatDate(ls.ran_at)}</span>
+        </div>`
+      : `<div class="stat-tile">
+          <div class="stat-label">Último Scrub</div>
+          <div class="stat-value" style="font-size:16px;color:var(--text-muted);">Não executado</div>
+          <span class="field-hint">Valide SHA-256 de todos os blobs</span>
+        </div>`;
 
     const auditRows = logs.length === 0
       ? `<tr><td colspan="6"><div class="empty-state"><p>Nenhum evento registrado para os filtros atuais.</p></div></td></tr>`
@@ -1976,7 +2990,7 @@ async function renderMonitoringView() {
       <div class="page-head">
         <div>
           <h1 class="page-title">Monitoramento & Auditoria</h1>
-          <p class="page-desc">Capacidade do disco, estatísticas em tempo real, manutenção e trilha de auditoria.</p>
+          <p class="page-desc">Capacidade do disco, estatísticas em tempo real, integridade, manutenção e trilha de auditoria.</p>
         </div>
       </div>
 
@@ -1990,6 +3004,7 @@ async function renderMonitoringView() {
         <div class="stat-tile"><div class="stat-label">Buckets / Objetos</div><div class="stat-value">${stats.bucket_count ?? 0} / ${stats.object_count ?? 0}</div></div>
         <div class="stat-tile"><div class="stat-label">Versões Totais</div><div class="stat-value">${stats.version_count ?? 0}</div></div>
         <div class="stat-tile"><div class="stat-label">Dados Armazenados</div><div class="stat-value">${formatBytes(stats.total_size ?? 0)}</div></div>
+        ${scrubTile}
       </section>
 
       <section class="panel">

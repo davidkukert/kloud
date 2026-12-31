@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3auth"
@@ -45,8 +47,8 @@ func makeChunkReader(r *http.Request, authRes *s3auth.AuthResult) io.Reader {
 	return s3auth.NewAWSChunkedReader(r.Body)
 }
 
-func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *model.User, authRes *s3auth.AuthResult, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObject", key, "")
+func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, authRes *s3auth.AuthResult, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObject", key, "")
 	if err != nil {
 		return
 	}
@@ -57,7 +59,50 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 
+	reqRetMode := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Object-Lock-Mode")))
+	reqRetUntilStr := strings.TrimSpace(r.Header.Get("X-Amz-Object-Lock-Retain-Until-Date"))
+	reqLegalHoldStr := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Object-Lock-Legal-Hold")))
+	var reqRetUntil *time.Time
+	legalHold := false
+
+	if reqRetMode != "" || reqRetUntilStr != "" || reqLegalHoldStr != "" {
+		if !bucket.ObjectLockEnabled {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidRequest", "Bucket is missing Object Lock Configuration.", "/"+bucketName+"/"+key)
+			return
+		}
+		if reqRetMode != "" {
+			if reqRetMode != model.RetentionGovernance && reqRetMode != model.RetentionCompliance {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-object-lock-mode.", "/"+bucketName+"/"+key)
+				return
+			}
+			if reqRetUntilStr == "" {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "x-amz-object-lock-retain-until-date is required with mode.", "/"+bucketName+"/"+key)
+				return
+			}
+			t, err := parseRetentionDate(reqRetUntilStr)
+			if err != nil {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-object-lock-retain-until-date.", "/"+bucketName+"/"+key)
+				return
+			}
+			reqRetUntil = &t
+		}
+		if reqLegalHoldStr != "" {
+			if reqLegalHoldStr != "ON" && reqLegalHoldStr != "OFF" {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "x-amz-object-lock-legal-hold must be ON or OFF.", "/"+bucketName+"/"+key)
+				return
+			}
+			legalHold = reqLegalHoldStr == "ON"
+		}
+	}
+
+	contentType := r.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	userMeta := extractUserMetadata(r.Header)
+
 	sseAlgo := s.svc.ResolveSSEAlgorithm(bucket, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	comp := s.svc.ResolveCompression(bucket, contentType, key)
 	dataKey, encKey, err := s.svc.PrepareDataKey(sseAlgo)
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
@@ -65,7 +110,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 	}
 
 	body := makeChunkReader(r, authRes)
-	wr, err := s.svc.Store.PutEncrypted(body, s.svc.Cfg.MaxUploadSize, dataKey)
+	wr, err := s.svc.Store.PutAdvanced(body, s.svc.Cfg.MaxUploadSize, dataKey, comp)
 	if err != nil {
 		if errors.Is(err, s3auth.ErrChunkSignatureMismatch) {
 			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
@@ -93,9 +138,21 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
+	reused := false
+	if s.svc.Cfg.DedupEnabled && sseAlgo == "" {
+		if existingKey, existingStored, _, ok := s.svc.Objects.FindReusableBlob(r.Context(), wr.SHA256Hex, comp); ok && existingKey != wr.StorageKey {
+			_ = s.svc.Store.Delete(wr.StorageKey)
+			wr.StorageKey = existingKey
+			wr.StoredSize = existingStored
+			reused = true
+		}
+	}
+
 	replacing := s.svc.ReplacingSize(r.Context(), bucket, key)
 	if err := s.svc.CheckQuota(r.Context(), bucket, wr.Size, replacing); err != nil {
-		_ = s.svc.Store.Delete(wr.StorageKey)
+		if !reused {
+			_ = s.svc.Store.Delete(wr.StorageKey)
+		}
 		if errors.Is(err, service.ErrQuotaExceeded) {
 			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+bucketName+"/"+key)
 			return
@@ -104,17 +161,13 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 
-	contentType := r.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	userMeta := extractUserMetadata(r.Header)
-
+	retMode, retainUntil := s.svc.ResolveDefaultRetention(bucket, reqRetMode, reqRetUntil)
 	res, err := s.svc.Objects.PutObjectVersion(r.Context(), repo.PutObjectParams{
 		BucketID:         bucket.ID,
 		Key:              key,
 		VersioningStatus: bucket.VersioningStatus,
 		Size:             wr.Size,
+		StoredSize:       wr.StoredSize,
 		ETag:             wr.ETag,
 		ContentType:      contentType,
 		StorageKey:       wr.StorageKey,
@@ -122,15 +175,36 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		ChecksumSHA256:   wr.SHA256Hex,
 		SSEAlgorithm:     sseAlgo,
 		SSEKeyEnc:        encKey,
+		Compression:      comp,
+		RetentionMode:    retMode,
+		RetainUntil:      retainUntil,
+		LegalHold:        legalHold,
 		Tags:             tags,
 	})
 	if err != nil {
-		_ = s.svc.Store.Delete(wr.StorageKey)
+		if !reused {
+			_ = s.svc.Store.Delete(wr.StorageKey)
+		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
 	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != wr.StorageKey {
 		_ = s.svc.Store.Delete(res.ObsoleteStorageKey)
+	}
+
+	if s.svc.Events != nil {
+		s.svc.Events.Emit(bucket, events.Notification{
+			EventName: "s3:ObjectCreated:Put",
+			Bucket:    bucket.Name,
+			Key:       res.Version.Key,
+			VersionID: res.Version.VersionID,
+			Size:      res.Version.Size,
+			ETag:      res.Version.ETag,
+			Metadata:  res.Version.UserMetadata,
+		})
+	}
+	if s.svc.Replicator != nil {
+		s.svc.Replicator.NotifyPut(bucket, res.Version.Key)
 	}
 
 	w.Header().Set("ETag", model.QuotedETag(res.Version.ETag))
@@ -143,13 +217,13 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string, headOnly bool) {
+func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string, headOnly bool) {
 	action := "s3:GetObject"
 	versionID := r.URL.Query().Get("versionId")
 	if versionID != "" {
 		action = "s3:GetObjectVersion"
 	}
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, action, key, "")
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, action, key, "")
 	if err != nil {
 		return
 	}
@@ -225,6 +299,15 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	if obj.SSEAlgorithm != "" {
 		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
 	}
+	if obj.RetentionMode != "" {
+		w.Header().Set("x-amz-object-lock-mode", obj.RetentionMode)
+	}
+	if obj.RetainUntil != nil {
+		w.Header().Set("x-amz-object-lock-retain-until-date", obj.RetainUntil.UTC().Format(time.RFC3339))
+	}
+	if obj.LegalHold {
+		w.Header().Set("x-amz-object-lock-legal-hold", "ON")
+	}
 	if len(obj.Tags) > 0 {
 		w.Header().Set("x-amz-tagging-count", strconv.Itoa(len(obj.Tags)))
 	}
@@ -292,14 +375,19 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	_, _ = io.Copy(w, rc)
 }
 
-func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:DeleteObject", key, "")
+func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:DeleteObject", key, "")
 	if err != nil {
 		return
 	}
 	versionID := r.URL.Query().Get("versionId")
-	res, err := s.svc.DeleteObject(r.Context(), bucket, key, versionID)
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && user != nil && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
+	res, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, key, versionID, bypass)
 	if err != nil {
+		if errors.Is(err, service.ErrObjectLocked) {
+			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is protected by Object Lock retention or legal hold.", "/"+bucketName+"/"+key)
+			return
+		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
@@ -315,8 +403,8 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *model.User, dstBucketName, dstKey string) {
-	dstBucket, err := s.loadBucketForAction(w, r, user, dstBucketName, "s3:PutObject", dstKey, "")
+func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, dstBucketName, dstKey string) {
+	dstBucket, err := s.loadBucketForActionKey(w, r, user, ak, dstBucketName, "s3:PutObject", dstKey, "")
 	if err != nil {
 		return
 	}
@@ -327,7 +415,7 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
-	srcBucket, err := s.loadBucketForAction(w, r, user, srcBucketName, "s3:GetObject", srcKey, "")
+	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, "s3:GetObject", srcKey, "")
 	if err != nil {
 		return
 	}
@@ -369,6 +457,8 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
 		case errors.Is(err, service.ErrQuotaExceeded):
 			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+dstBucketName+"/"+dstKey)
+		case errors.Is(err, service.ErrObjectLocked):
+			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is locked.", "/"+dstBucketName+"/"+dstKey)
 		default:
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
 		}

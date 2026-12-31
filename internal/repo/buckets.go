@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// BucketRepo manages bucket metadata, policies, CORS, lifecycle, quotas, and aggregate stats.
+// BucketRepo manages bucket metadata, policies, CORS, lifecycle, encryption, Object Lock, compression, website, and webhooks.
 type BucketRepo struct {
 	pool *pgxpool.Pool
 }
@@ -27,11 +27,20 @@ func (r *BucketRepo) CreateBucket(ctx context.Context, b *model.Bucket) error {
 	if b.VersioningStatus == "" {
 		b.VersioningStatus = model.VersioningUnversioned
 	}
+	if b.ObjectLockEnabled {
+		b.VersioningStatus = model.VersioningEnabled
+	}
 	err := r.pool.QueryRow(ctx, `
-		INSERT INTO buckets (id, name, owner_id, region, is_public, versioning_status, quota_bytes, default_encryption)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO buckets (
+			id, name, owner_id, region, is_public, versioning_status,
+			quota_bytes, default_encryption, object_lock_enabled,
+			default_retention_mode, default_retention_days, compression
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING created_at
-	`, b.ID, b.Name, b.OwnerID, b.Region, b.IsPublic, b.VersioningStatus, b.QuotaBytes, b.DefaultEncryption).Scan(&b.CreatedAt)
+	`, b.ID, b.Name, b.OwnerID, b.Region, b.IsPublic, b.VersioningStatus,
+		b.QuotaBytes, b.DefaultEncryption, b.ObjectLockEnabled,
+		b.DefaultRetentionMode, b.DefaultRetentionDays, b.Compression).Scan(&b.CreatedAt)
 	if isUniqueViolation(err) {
 		return ErrAlreadyExists
 	}
@@ -41,6 +50,8 @@ func (r *BucketRepo) CreateBucket(ctx context.Context, b *model.Bucket) error {
 const bucketSelectSQL = `
 	SELECT b.id, b.name, b.owner_id, u.username, b.region, b.is_public, b.versioning_status,
 	       b.quota_bytes, b.policy_json, b.cors_json, b.lifecycle_json, b.default_encryption,
+	       b.object_lock_enabled, b.default_retention_mode, b.default_retention_days,
+	       b.compression, b.website_json, b.webhooks_json,
 	       b.created_at, COALESCE(agg.obj_count, 0), COALESCE(agg.total_size, 0)
 	FROM buckets b
 	JOIN users u ON u.id = b.owner_id
@@ -54,10 +65,12 @@ const bucketSelectSQL = `
 
 func scanBucket(row rowScanner) (*model.Bucket, error) {
 	b := &model.Bucket{}
-	var policyRaw, corsRaw, lifecycleRaw []byte
+	var policyRaw, corsRaw, lifecycleRaw, websiteRaw, webhooksRaw []byte
 	err := row.Scan(
 		&b.ID, &b.Name, &b.OwnerID, &b.OwnerUsername, &b.Region, &b.IsPublic, &b.VersioningStatus,
 		&b.QuotaBytes, &policyRaw, &corsRaw, &lifecycleRaw, &b.DefaultEncryption,
+		&b.ObjectLockEnabled, &b.DefaultRetentionMode, &b.DefaultRetentionDays,
+		&b.Compression, &websiteRaw, &webhooksRaw,
 		&b.CreatedAt, &b.ObjectCount, &b.TotalSize,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -75,11 +88,22 @@ func scanBucket(row rowScanner) (*model.Bucket, error) {
 	if len(lifecycleRaw) > 0 {
 		b.LifecycleJSON = json.RawMessage(lifecycleRaw)
 	}
+	if len(websiteRaw) > 0 {
+		b.WebsiteJSON = json.RawMessage(websiteRaw)
+	}
+	if len(webhooksRaw) > 0 {
+		b.WebhooksJSON = json.RawMessage(webhooksRaw)
+	}
 	return b, nil
 }
 
 func (r *BucketRepo) GetBucketByName(ctx context.Context, name string) (*model.Bucket, error) {
 	row := r.pool.QueryRow(ctx, bucketSelectSQL+` WHERE b.name = $1`, name)
+	return scanBucket(row)
+}
+
+func (r *BucketRepo) GetBucketByID(ctx context.Context, id uuid.UUID) (*model.Bucket, error) {
+	row := r.pool.QueryRow(ctx, bucketSelectSQL+` WHERE b.id = $1`, id)
 	return scanBucket(row)
 }
 
@@ -110,73 +134,57 @@ func (r *BucketRepo) ListBuckets(ctx context.Context, ownerID *uuid.UUID) ([]mod
 }
 
 func (r *BucketRepo) UpdateBucketPublic(ctx context.Context, id uuid.UUID, isPublic bool) error {
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET is_public = $2 WHERE id = $1`, id, isPublic)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdate(ctx, `UPDATE buckets SET is_public = $2 WHERE id = $1`, id, isPublic)
 }
 
 func (r *BucketRepo) UpdateBucketVersioning(ctx context.Context, id uuid.UUID, status string) error {
 	if status != model.VersioningEnabled && status != model.VersioningSuspended {
 		return ErrInvalidTransition
 	}
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET versioning_status = $2 WHERE id = $1`, id, status)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdate(ctx, `UPDATE buckets SET versioning_status = $2 WHERE id = $1`, id, status)
 }
 
 func (r *BucketRepo) UpdateBucketQuota(ctx context.Context, id uuid.UUID, quotaBytes int64) error {
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET quota_bytes = $2 WHERE id = $1`, id, quotaBytes)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdate(ctx, `UPDATE buckets SET quota_bytes = $2 WHERE id = $1`, id, quotaBytes)
 }
 
 func (r *BucketRepo) UpdateBucketEncryption(ctx context.Context, id uuid.UUID, algorithm string) error {
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET default_encryption = $2 WHERE id = $1`, id, algorithm)
-	if err != nil {
-		return err
+	return r.execUpdate(ctx, `UPDATE buckets SET default_encryption = $2 WHERE id = $1`, id, algorithm)
+}
+
+func (r *BucketRepo) UpdateBucketCompression(ctx context.Context, id uuid.UUID, compression string) error {
+	return r.execUpdate(ctx, `UPDATE buckets SET compression = $2 WHERE id = $1`, id, compression)
+}
+
+func (r *BucketRepo) UpdateBucketObjectLock(ctx context.Context, id uuid.UUID, enabled bool, mode string, days int) error {
+	if enabled {
+		return r.execUpdate(ctx, `UPDATE buckets SET object_lock_enabled = true, versioning_status = 'Enabled', default_retention_mode = $2, default_retention_days = $3 WHERE id = $1`, id, mode, days)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdate(ctx, `UPDATE buckets SET default_retention_mode = $2, default_retention_days = $3 WHERE id = $1`, id, mode, days)
 }
 
 func (r *BucketRepo) UpdateBucketPolicy(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
-	var arg any
-	if len(raw) > 0 {
-		arg = []byte(raw)
-	}
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET policy_json = $2 WHERE id = $1`, id, arg)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdateJSON(ctx, `UPDATE buckets SET policy_json = $2 WHERE id = $1`, id, raw)
 }
 
 func (r *BucketRepo) UpdateBucketCORS(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
-	var arg any
-	if len(raw) > 0 {
-		arg = []byte(raw)
-	}
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET cors_json = $2 WHERE id = $1`, id, arg)
+	return r.execUpdateJSON(ctx, `UPDATE buckets SET cors_json = $2 WHERE id = $1`, id, raw)
+}
+
+func (r *BucketRepo) UpdateBucketLifecycle(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
+	return r.execUpdateJSON(ctx, `UPDATE buckets SET lifecycle_json = $2 WHERE id = $1`, id, raw)
+}
+
+func (r *BucketRepo) UpdateBucketWebsite(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
+	return r.execUpdateJSON(ctx, `UPDATE buckets SET website_json = $2 WHERE id = $1`, id, raw)
+}
+
+func (r *BucketRepo) UpdateBucketWebhooks(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
+	return r.execUpdateJSON(ctx, `UPDATE buckets SET webhooks_json = $2 WHERE id = $1`, id, raw)
+}
+
+func (r *BucketRepo) execUpdate(ctx context.Context, q string, args ...any) error {
+	tag, err := r.pool.Exec(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -186,19 +194,12 @@ func (r *BucketRepo) UpdateBucketCORS(ctx context.Context, id uuid.UUID, raw jso
 	return nil
 }
 
-func (r *BucketRepo) UpdateBucketLifecycle(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
+func (r *BucketRepo) execUpdateJSON(ctx context.Context, q string, id uuid.UUID, raw json.RawMessage) error {
 	var arg any
 	if len(raw) > 0 {
 		arg = []byte(raw)
 	}
-	tag, err := r.pool.Exec(ctx, `UPDATE buckets SET lifecycle_json = $2 WHERE id = $1`, id, arg)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return r.execUpdate(ctx, q, id, arg)
 }
 
 func (r *BucketRepo) GetBucketTotalStoredBytes(ctx context.Context, bucketID uuid.UUID) (int64, error) {
@@ -221,7 +222,6 @@ func (r *BucketRepo) GetUserTotalStoredBytes(ctx context.Context, ownerID uuid.U
 	return total, err
 }
 
-// DeleteBucket removes a bucket only if it has no objects/versions and no active multipart uploads.
 func (r *BucketRepo) DeleteBucket(ctx context.Context, id uuid.UUID) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -251,7 +251,6 @@ func (r *BucketRepo) DeleteBucket(ctx context.Context, id uuid.UUID) error {
 	return tx.Commit(ctx)
 }
 
-// ForceDeleteBucket deletes a bucket and returns all object and multipart part storage keys to remove from disk.
 func (r *BucketRepo) ForceDeleteBucket(ctx context.Context, id uuid.UUID) (storageKeys []string, uploadIDs []string, err error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -259,7 +258,14 @@ func (r *BucketRepo) ForceDeleteBucket(ctx context.Context, id uuid.UUID) (stora
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `SELECT storage_key FROM objects WHERE bucket_id = $1 AND storage_key <> ''`, id)
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT o.storage_key FROM objects o
+		WHERE o.bucket_id = $1 AND o.storage_key <> ''
+		  AND NOT EXISTS (
+		      SELECT 1 FROM objects other
+		      WHERE other.storage_key = o.storage_key AND other.bucket_id <> $1
+		  )
+	`, id)
 	if err != nil {
 		return nil, nil, err
 	}

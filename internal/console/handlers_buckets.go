@@ -17,6 +17,7 @@ import (
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
+	"github.com/davidkukert/kloud/internal/storage"
 	"github.com/google/uuid"
 )
 
@@ -44,14 +45,21 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 		IsPublic          bool   `json:"is_public"`
 		VersioningStatus  string `json:"versioning_status"`
 		DefaultEncryption string `json:"default_encryption"`
+		Compression       string `json:"compression"`
+		ObjectLockEnabled bool   `json:"object_lock_enabled"`
 		QuotaBytes        int64  `json:"quota_bytes"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
+	comp := strings.TrimSpace(req.Compression)
+	if comp != "" && comp != model.CompressionZstd {
+		writeJSONError(w, http.StatusBadRequest, "compressão inválida (use '' ou 'zstd')")
+		return
+	}
 	name := strings.TrimSpace(req.Name)
-	b, err := s.svc.CreateBucket(r.Context(), name, user.ID, strings.TrimSpace(req.Region), req.IsPublic)
+	b, err := s.svc.CreateBucketWithOptions(r.Context(), name, user.ID, strings.TrimSpace(req.Region), req.IsPublic, req.ObjectLockEnabled, comp, req.QuotaBytes)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidBucketName):
@@ -63,7 +71,7 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if req.VersioningStatus == model.VersioningEnabled {
+	if req.VersioningStatus == model.VersioningEnabled && b.VersioningStatus != model.VersioningEnabled {
 		if err := s.svc.Buckets.UpdateBucketVersioning(r.Context(), b.ID, model.VersioningEnabled); err == nil {
 			b.VersioningStatus = model.VersioningEnabled
 		}
@@ -71,11 +79,6 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 	if req.DefaultEncryption == model.SSEAES256 {
 		if err := s.svc.Buckets.UpdateBucketEncryption(r.Context(), b.ID, model.SSEAES256); err == nil {
 			b.DefaultEncryption = model.SSEAES256
-		}
-	}
-	if req.QuotaBytes > 0 {
-		if err := s.svc.Buckets.UpdateBucketQuota(r.Context(), b.ID, req.QuotaBytes); err == nil {
-			b.QuotaBytes = req.QuotaBytes
 		}
 	}
 	b.OwnerUsername = user.Username
@@ -112,6 +115,7 @@ func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
 		VersioningStatus  *string `json:"versioning_status"`
 		QuotaBytes        *int64  `json:"quota_bytes"`
 		DefaultEncryption *string `json:"default_encryption"`
+		Compression       *string `json:"compression"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -152,6 +156,17 @@ func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.svc.Buckets.UpdateBucketEncryption(r.Context(), b.ID, enc); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar criptografia")
+			return
+		}
+	}
+	if req.Compression != nil {
+		comp := strings.TrimSpace(*req.Compression)
+		if comp != "" && comp != model.CompressionZstd {
+			writeJSONError(w, http.StatusBadRequest, "compressão inválida (use '' ou 'zstd')")
+			return
+		}
+		if err := s.svc.Buckets.UpdateBucketCompression(r.Context(), b.ID, comp); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar compressão")
 			return
 		}
 	}
@@ -400,14 +415,281 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", obj.ContentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, strings.ReplaceAll(filename, `"`, `\"`)))
-	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.Header().Set("x-amz-version-id", obj.VersionID)
 	if obj.SSEAlgorithm != "" {
 		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
 	}
+
+	if rangeHdr := strings.TrimSpace(r.Header.Get("Range")); rangeHdr != "" {
+		start, end, ok := parseConsoleByteRange(rangeHdr, obj.Size)
+		if !ok {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", obj.Size))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if _, err := rc.Seek(start, io.SeekStart); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao posicionar leitura")
+			return
+		}
+		length := end - start + 1
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, obj.Size))
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.CopyN(w, rc, length)
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
+}
+
+func parseConsoleByteRange(header string, size int64) (start, end int64, ok bool) {
+	if size <= 0 || !strings.HasPrefix(header, "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimPrefix(header, "bytes=")
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	sStr, eStr, found := strings.Cut(spec, "-")
+	if !found {
+		return 0, 0, false
+	}
+	sStr, eStr = strings.TrimSpace(sStr), strings.TrimSpace(eStr)
+	if sStr == "" && eStr == "" {
+		return 0, 0, false
+	}
+	if sStr == "" {
+		suf, err := strconv.ParseInt(eStr, 10, 64)
+		if err != nil || suf <= 0 {
+			return 0, 0, false
+		}
+		if suf >= size {
+			return 0, size - 1, true
+		}
+		return size - suf, size - 1, true
+	}
+	sv, err := strconv.ParseInt(sStr, 10, 64)
+	if err != nil || sv < 0 || sv >= size {
+		return 0, 0, false
+	}
+	if eStr == "" {
+		return sv, size - 1, true
+	}
+	ev, err := strconv.ParseInt(eStr, 10, 64)
+	if err != nil || ev < sv {
+		return 0, 0, false
+	}
+	if ev >= size {
+		ev = size - 1
+	}
+	return sv, ev, true
+}
+
+func (s *Server) handleObjectThumbnail(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanReadBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	key := r.URL.Query().Get("key")
+	if key == "" {
+		writeJSONError(w, http.StatusBadRequest, "parâmetro key obrigatório")
+		return
+	}
+	maxW := 320
+	if rawW := r.URL.Query().Get("w"); rawW != "" {
+		if parsed, err := strconv.Atoi(rawW); err == nil && parsed >= 32 && parsed <= 1024 {
+			maxW = parsed
+		}
+	}
+	obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
+	if err != nil || obj.IsDeleteMarker {
+		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+		return
+	}
+	if obj.Size > 25*1024*1024 {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "imagem muito grande para miniatura")
+		return
+	}
+	rc, err := s.svc.OpenObject(obj)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao abrir imagem")
+		return
+	}
+	defer rc.Close()
+
+	thumb, err := storage.GenerateThumbnailJPEG(rc, maxW)
+	if err != nil {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "formato não suportado para miniatura")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Content-Length", strconv.Itoa(len(thumb)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(thumb)
+}
+
+func (s *Server) handleUpdateObjectMetadata(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		Key          string            `json:"key"`
+		VersionID    string            `json:"version_id"`
+		ContentType  string            `json:"content_type"`
+		UserMetadata map[string]string `json:"user_metadata"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
+		return
+	}
+	ct := strings.TrimSpace(req.ContentType)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	cleanMeta := make(map[string]string, len(req.UserMetadata))
+	for k, v := range req.UserMetadata {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			cleanMeta[lk] = v
+		}
+	}
+	updated, err := s.svc.Objects.UpdateObjectMetadata(r.Context(), b.ID, req.Key, req.VersionID, ct, cleanMeta)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar metadados")
+		return
+	}
+	s.recordConsoleAudit(r, "UpdateObjectMetadata", b.Name, req.Key, http.StatusOK)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleUpdateObjectLegalHold(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		Key       string `json:"key"`
+		VersionID string `json:"version_id"`
+		LegalHold bool   `json:"legal_hold"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
+		return
+	}
+	updated, err := s.svc.Objects.UpdateObjectLegalHold(r.Context(), b.ID, req.Key, req.VersionID, req.LegalHold)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar legal hold")
+		return
+	}
+	s.recordConsoleAudit(r, "PutObjectLegalHold", b.Name, req.Key, http.StatusOK)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	name := r.PathValue("name")
+	b, err := s.svc.Buckets.GetBucketByName(r.Context(), name)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	if !service.CanWriteBucket(user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		Key           string `json:"key"`
+		VersionID     string `json:"version_id"`
+		RetentionMode string `json:"retention_mode"`
+		RetainUntil   string `json:"retain_until"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
+		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
+		return
+	}
+	mode := strings.ToUpper(strings.TrimSpace(req.RetentionMode))
+	if mode != "" && mode != model.RetentionGovernance && mode != model.RetentionCompliance {
+		writeJSONError(w, http.StatusBadRequest, "modo inválido (GOVERNANCE ou COMPLIANCE)")
+		return
+	}
+	var until *time.Time
+	if strings.TrimSpace(req.RetainUntil) != "" {
+		t, err := time.Parse(time.RFC3339, strings.TrimSpace(req.RetainUntil))
+		if err != nil {
+			t, err = time.Parse("2006-01-02T15:04", strings.TrimSpace(req.RetainUntil))
+			if err != nil {
+				t, err = time.Parse("2006-01-02", strings.TrimSpace(req.RetainUntil))
+			}
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "retain_until inválido (use RFC3339 ou YYYY-MM-DD)")
+			return
+		}
+		u := t.UTC()
+		until = &u
+	}
+	var existing *model.ObjectVersion
+	if req.VersionID != "" {
+		existing, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID)
+	} else {
+		existing, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key)
+	}
+	if err != nil || existing.IsDeleteMarker {
+		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+		return
+	}
+	if existing.RetentionMode == model.RetentionCompliance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
+		if mode != model.RetentionCompliance || until == nil || until.Before(*existing.RetainUntil) {
+			writeJSONError(w, http.StatusForbidden, "retenção COMPLIANCE não pode ser reduzida ou removida antes do vencimento")
+			return
+		}
+	}
+	updated, err := s.svc.Objects.UpdateObjectRetention(r.Context(), b.ID, req.Key, req.VersionID, mode, until)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar retenção")
+		return
+	}
+	s.recordConsoleAudit(r, "PutObjectRetention", b.Name, req.Key, http.StatusOK)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
@@ -428,8 +710,13 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	versionID := r.URL.Query().Get("versionId")
-	res, err := s.svc.DeleteObject(r.Context(), b, key, versionID)
+	bypass := r.URL.Query().Get("bypass") == "1" && (user.Role == model.RoleAdmin || b.OwnerID == user.ID)
+	res, err := s.svc.DeleteObjectWithBypass(r.Context(), b, key, versionID, bypass)
 	if err != nil {
+		if errors.Is(err, service.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir objeto")
 		return
 	}

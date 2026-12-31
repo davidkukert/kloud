@@ -2,19 +2,41 @@ package console
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/crypto"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const sessionDuration = 7 * 24 * time.Hour
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, rawToken string, expiresAt time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    rawToken,
+		Path:     "/",
+		Expires:  expiresAt,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.svc.Cfg.CookieSecure,
+	})
+}
+
+func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"oidc_enabled":       s.svc.Cfg.OIDCEnabled(),
+		"oidc_provider_name": s.svc.Cfg.OIDCProviderName,
+	})
+}
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Identifier string `json:"identifier"`
 		Username   string `json:"username"`
 		Password   string `json:"password"`
+		TOTPCode   string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -29,11 +51,39 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
+	limitKey := s.realIP(r) + ":" + strings.ToLower(identifier)
+	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de login; aguarde alguns minutos")
+		return
+	}
+
 	user, err := s.svc.AuthenticateUser(r.Context(), identifier, req.Password)
 	if err != nil {
+		s.loginLimiter.RecordFailure(limitKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "credenciais inválidas ou conta desativada")
 		return
 	}
+
+	if user.TOTPEnabled {
+		code := strings.TrimSpace(req.TOTPCode)
+		if code == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"mfa_required": true,
+				"message":      "informe o código de 6 dígitos do aplicativo autenticador",
+			})
+			return
+		}
+		secret, decErr := s.svc.Cipher.Decrypt(user.TOTPSecretEnc)
+		if decErr != nil || !crypto.ValidateTOTP(secret, code, now) {
+			s.loginLimiter.RecordFailure(limitKey, now)
+			writeJSONError(w, http.StatusUnauthorized, "código 2FA inválido")
+			return
+		}
+	}
+
+	s.loginLimiter.Reset(limitKey)
 
 	rawToken, expiresAt, err := s.svc.CreateSession(r.Context(), user.ID, sessionDuration)
 	if err != nil {
@@ -41,21 +91,105 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    rawToken,
-		Path:     "/",
-		Expires:  expiresAt,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   s.svc.Cfg.CookieSecure,
-	})
+	s.setSessionCookie(w, rawToken, expiresAt)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":          user,
 		"s3_public_url": s.svc.Cfg.S3PublicURL,
 		"region":        s.svc.Cfg.Region,
 	})
+}
+
+func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user.TOTPEnabled {
+		writeJSONError(w, http.StatusConflict, "2FA já está ativado nesta conta")
+		return
+	}
+	secret, err := crypto.GenerateTOTPSecret()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar segredo TOTP")
+		return
+	}
+	enc, err := s.svc.Cipher.Encrypt(secret)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao proteger segredo TOTP")
+		return
+	}
+	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, enc, false); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao salvar configuração 2FA")
+		return
+	}
+	uri := crypto.BuildOTPAuthURI("Kloud", user.Username, secret)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret":      secret,
+		"otpauth_uri": uri,
+	})
+}
+
+func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Code) == "" {
+		writeJSONError(w, http.StatusBadRequest, "informe o código de 6 dígitos")
+		return
+	}
+	fresh, err := s.svc.Users.GetUserByID(r.Context(), user.ID)
+	if err != nil || fresh.TOTPSecretEnc == "" {
+		writeJSONError(w, http.StatusBadRequest, "inicie a configuração 2FA primeiro")
+		return
+	}
+	secret, err := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc)
+	if err != nil || !crypto.ValidateTOTP(secret, req.Code, time.Now()) {
+		writeJSONError(w, http.StatusUnauthorized, "código inválido; verifique o horário do dispositivo")
+		return
+	}
+	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, fresh.TOTPSecretEnc, true); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao ativar 2FA")
+		return
+	}
+	s.recordConsoleAudit(r, "Enable2FA", "", "", http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": true})
+}
+
+func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var req struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	fresh, err := s.svc.Users.GetUserByID(r.Context(), user.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar usuário")
+		return
+	}
+	verified := false
+	if req.Code != "" && fresh.TOTPSecretEnc != "" {
+		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && crypto.ValidateTOTP(secret, req.Code, time.Now()) {
+			verified = true
+		}
+	}
+	if !verified && req.Password != "" {
+		if bcrypt.CompareHashAndPassword([]byte(fresh.PasswordHash), []byte(req.Password)) == nil {
+			verified = true
+		}
+	}
+	if !verified {
+		writeJSONError(w, http.StatusUnauthorized, "informe a senha atual ou um código 2FA válido")
+		return
+	}
+	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, "", false); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao desativar 2FA")
+		return
+	}
+	s.recordConsoleAudit(r, "Disable2FA", "", "", http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": false})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -77,10 +211,12 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":          user,
-		"s3_public_url": s.svc.Cfg.S3PublicURL,
-		"region":        s.svc.Cfg.Region,
-		"s3_domain":     s.svc.Cfg.S3Domain,
+		"user":               user,
+		"s3_public_url":      s.svc.Cfg.S3PublicURL,
+		"console_public_url": s.svc.Cfg.ConsolePublicURL,
+		"region":             s.svc.Cfg.Region,
+		"s3_domain":          s.svc.Cfg.S3Domain,
+		"website_domain":     s.svc.Cfg.WebsiteDomain,
 	})
 }
 

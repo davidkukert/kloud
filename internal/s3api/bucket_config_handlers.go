@@ -16,8 +16,8 @@ import (
 
 /* ========== Bucket Policy (?policy) ========== */
 
-func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:GetBucketPolicy", "", "")
+func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketPolicy", "", "")
 	if err != nil {
 		return
 	}
@@ -30,8 +30,8 @@ func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request, u
 	_, _ = w.Write(bucket.PolicyJSON)
 }
 
-func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutBucketPolicy", "", "")
+func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketPolicy", "", "")
 	if err != nil {
 		return
 	}
@@ -51,8 +51,8 @@ func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request, u
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleDeleteBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:DeleteBucketPolicy", "", "")
+func (s *Server) handleDeleteBucketPolicy(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:DeleteBucketPolicy", "", "")
 	if err != nil {
 		return
 	}
@@ -65,8 +65,8 @@ func (s *Server) handleDeleteBucketPolicy(w http.ResponseWriter, r *http.Request
 
 /* ========== Bucket CORS (?cors) ========== */
 
-func (s *Server) handleGetBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:GetBucketCORS", "", "")
+func (s *Server) handleGetBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketCORS", "", "")
 	if err != nil {
 		return
 	}
@@ -93,8 +93,8 @@ func (s *Server) handleGetBucketCORS(w http.ResponseWriter, r *http.Request, use
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePutBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutBucketCORS", "", "")
+func (s *Server) handlePutBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketCORS", "", "")
 	if err != nil {
 		return
 	}
@@ -131,8 +131,8 @@ func (s *Server) handlePutBucketCORS(w http.ResponseWriter, r *http.Request, use
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleDeleteBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutBucketCORS", "", "")
+func (s *Server) handleDeleteBucketCORS(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketCORS", "", "")
 	if err != nil {
 		return
 	}
@@ -145,8 +145,8 @@ func (s *Server) handleDeleteBucketCORS(w http.ResponseWriter, r *http.Request, 
 
 /* ========== Bucket Lifecycle (?lifecycle) ========== */
 
-func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:GetLifecycleConfiguration", "", "")
+func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetLifecycleConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -183,8 +183,8 @@ func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePutBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutLifecycleConfiguration", "", "")
+func (s *Server) handlePutBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutLifecycleConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -234,8 +234,8 @@ func (s *Server) handlePutBucketLifecycle(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleDeleteBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutLifecycleConfiguration", "", "")
+func (s *Server) handleDeleteBucketLifecycle(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutLifecycleConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -248,8 +248,8 @@ func (s *Server) handleDeleteBucketLifecycle(w http.ResponseWriter, r *http.Requ
 
 /* ========== Bucket Encryption (?encryption) ========== */
 
-func (s *Server) handleGetBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:GetEncryptionConfiguration", "", "")
+func (s *Server) handleGetBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetEncryptionConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -263,8 +263,8 @@ func (s *Server) handleGetBucketEncryption(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (s *Server) handlePutBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutEncryptionConfiguration", "", "")
+func (s *Server) handlePutBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutEncryptionConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -290,8 +290,8 @@ func (s *Server) handlePutBucketEncryption(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleDeleteBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutEncryptionConfiguration", "", "")
+func (s *Server) handleDeleteBucketEncryption(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutEncryptionConfiguration", "", "")
 	if err != nil {
 		return
 	}
@@ -304,8 +304,8 @@ func (s *Server) handleDeleteBucketEncryption(w http.ResponseWriter, r *http.Req
 
 /* ========== Object Tagging (?tagging) ========== */
 
-func (s *Server) handleGetObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:GetObjectTagging", key, "")
+func (s *Server) handleGetObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetObjectTagging", key, "")
 	if err != nil {
 		return
 	}
@@ -328,8 +328,8 @@ func (s *Server) handleGetObjectTagging(w http.ResponseWriter, r *http.Request, 
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePutObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:PutObjectTagging", key, "")
+func (s *Server) handlePutObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObjectTagging", key, "")
 	if err != nil {
 		return
 	}
@@ -367,8 +367,8 @@ func (s *Server) handlePutObjectTagging(w http.ResponseWriter, r *http.Request, 
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleDeleteObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, key string) {
-	bucket, err := s.loadBucketForAction(w, r, user, bucketName, "s3:DeleteObjectTagging", key, "")
+func (s *Server) handleDeleteObjectTagging(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:DeleteObjectTagging", key, "")
 	if err != nil {
 		return
 	}

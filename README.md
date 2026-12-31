@@ -4,38 +4,55 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 
 ## Arquitetura
 
-- **Listener S3 API (`:9000`)** — roteador HTTP próprio (sem `http.ServeMux`, preservando `//`, barra final e percent-encoding nas chaves S3). Suporta **Path-Style** (`http://host:9000/<bucket>/<key>`) e **Virtual-Hosted-Style** opcional via `KLOUD_S3_DOMAIN`.
-- **Listener Console Web & API Admin (`:9001`)** — serve o SPA embutido via `//go:embed`, a API JSON `/api/v1/...`, `/healthz` e métricas **Prometheus** em `/metrics`.
-- **Armazenamento de objetos em disco (`KLOUD_DATA_DIR`)** — blobs imutáveis endereçados por UUID (`objects/<h0:2>/<h2:4>/<uuid>`) com escrita atômica (`tmp` → `fsync` → `rename`) e criptografia opcional **SSE-S3 (AES-256-GCM em chunks de 64 KiB com random-access para Range)**.
-- **Metadados em PostgreSQL** — migrations automáticas na inicialização, controle transacional de versões com `pg_advisory_xact_lock`, trilha de auditoria (`audit_logs`) e ordenação lexicográfica compatível com S3 (`COLLATE "C"`).
-- **Workers em background** — **Lifecycle Rules** (expiração de objetos atuais, versões antigas, delete markers solitários e multiparts abandonados) e **Garbage Collector** (limpeza de blobs órfãos, diretórios multipart sem registro, arquivos temporários, sessões expiradas e logs antigos).
-- **Segurança** — senhas com `bcrypt`, `secret_access_key` e DEKs SSE-S3 criptografadas em repouso com AES-256-GCM, sessões opacas com hash SHA-256 em cookie `HttpOnly; SameSite=Lax`, múltiplos usuários (`admin` / `user`), políticas JSON estilo IAM por bucket, cotas por usuário/bucket e revogação de chaves.
+- **Listener S3 API (`:9000`)** — roteador HTTP próprio (sem `http.ServeMux`, preservando `//`, barra final e percent-encoding nas chaves S3). Suporta **Path-Style**, **Virtual-Hosted-Style** (`KLOUD_S3_DOMAIN`), **Static Website Hosting** (`KLOUD_WEBSITE_DOMAIN`) e **rate limiting por IP** (`503 SlowDown`).
+- **Listener Console Web & API Admin (`:9001`)** — serve o SPA embutido via `//go:embed`, API JSON `/api/v1/...`, preview de sites estáticos (`/web/{bucket}/`), links curtos de compartilhamento (`/s/{slug}`), `/healthz` e métricas **Prometheus** em `/metrics`.
+- **Armazenamento de objetos em disco (`KLOUD_DATA_DIR`)** — blobs imutáveis endereçados por UUID (`objects/<h0:2>/<h2:4>/<uuid>`) com escrita atômica (`tmp` → `fsync` → `rename`), **compressão transparente `zstd`** (por bucket ou global), **deduplicação segura por SHA-256** (com contagem de referência transacional) e **SSE-S3 (AES-256-GCM em chunks de 64 KiB com random-access para Range)**.
+- **Metadados em PostgreSQL 16** — migrations automáticas com `pg_advisory_lock`, controle transacional de versões, trilha de auditoria (`audit_logs`), links compartilhados (`share_links`), regras de replicação (`replication_rules`) e ordenação lexicográfica compatível com S3 (`COLLATE "C"`).
+- **Workers em background** — **Lifecycle Rules**, **Garbage Collector**, **Integrity Scrub** (verificação periódica de SHA-256 de todos os blobs), **Webhooks HMAC-SHA256** (com retry/backoff) e **Replicação assíncrona** (bucket local ou S3 remoto).
+- **Segurança** — senhas `bcrypt`, chaves secretas/DEKs/TOTP/credenciais de replicação criptografadas com AES-256-GCM, **rotação da chave mestra** sem reescrever blobs, **2FA TOTP (RFC 6238)**, **SSO / OpenID Connect (OIDC)**, **chaves S3 com escopo** (buckets, prefixo, read/write/readwrite, expiração), proteção contra força bruta no login (`429`), **Trusted Proxies** (`X-Forwarded-For`), e **TLS nativo / Let's Encrypt ACME**.
 
 ## Recursos Compatíveis com S3
 
 | Categoria | Operações / Recursos |
 | --- | --- |
-| **Autenticação** | AWS Signature V4 (header), Presigned URLs (`GET`/`PUT`), `aws-chunked` com **verificação de assinatura por chunk** (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`), acesso anônimo via ACL pública ou Bucket Policy |
-| **Buckets** | `ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`, `Location`, `ACL` (`private`, `public-read`), `Versioning`, `Policy` (`?policy`), `CORS` (`?cors`), `Lifecycle` (`?lifecycle`), `Encryption` (`?encryption` `AES256`) |
+| **Autenticação** | AWS Signature V4 (header), Presigned URLs (`GET`/`PUT`), **Presigned POST** (`multipart/form-data` com validação de condições e `${filename}`), `aws-chunked` com **verificação de assinatura por chunk**, acesso anônimo via ACL pública ou Bucket Policy, **chaves de acesso com escopo** |
+| **Buckets** | `ListBuckets` (filtrado por escopo), `CreateBucket` (`x-amz-bucket-object-lock-enabled`), `HeadBucket`, `DeleteBucket`, `Location`, `ACL`, `Versioning`, `Policy` (`?policy`), `CORS` (`?cors`), `Lifecycle` (`?lifecycle`), `Encryption` (`?encryption`), **Object Lock (`?object-lock`)**, **Static Website (`?website`)** |
 | **Listagem** | `ListObjectsV2`, `ListObjects` (v1), `ListObjectVersions` — com `prefix`, `delimiter`, `CommonPrefixes`, `max-keys`, `encoding-type=url` e paginação exata |
-| **Objetos** | `PutObject` (`Content-MD5`, `X-Amz-Content-Sha256`, `x-amz-meta-*`, `x-amz-tagging`, `x-amz-server-side-encryption: AES256`), `GetObject` / `HeadObject` (`Range` `206`/`416` inclusive em SSE-S3, headers condicionais, `response-content-*`), `CopyObject` (`COPY`/`REPLACE` para metadata e tagging), `DeleteObject`, `DeleteObjects` (batch) |
+| **Objetos** | `PutObject` (`Content-MD5`, `X-Amz-Content-Sha256`, `x-amz-meta-*`, `x-amz-tagging`, `x-amz-server-side-encryption`, `x-amz-object-lock-*`), `GetObject`/`HeadObject` (`Range` `206`/`416` inclusive com SSE-S3 e `zstd`, headers condicionais, `response-content-*`), `CopyObject`, `DeleteObject`/`DeleteObjects` (`x-amz-bypass-governance-retention`) |
+| **Object Lock (WORM)** | `Get/PutBucketObjectLock`, `Get/PutObjectRetention` (`GOVERNANCE` e `COMPLIANCE` com bloqueio de redução antes do vencimento), `Get/PutObjectLegalHold` (`ON`/`OFF`) |
 | **Object Tagging** | `GetObjectTagging`, `PutObjectTagging`, `DeleteObjectTagging` (até 10 tags), `x-amz-tagging-count` |
-| **Políticas & CORS** | Políticas JSON estilo IAM (`Allow`/`Deny` explícito, wildcards, `Principal`, `IpAddress`/`NotIpAddress` `aws:SourceIp`, `StringEquals`/`StringLike` `s3:prefix`), CORS dinâmico por bucket com validação em preflight `OPTIONS` |
-| **Quotas** | Limites configuráveis por bucket e por usuário (`400 QuotaExceeded` na S3 API e `413` no Console) |
-| **Versionamento** | Modos `Unversioned`, `Enabled` e `Suspended`, `DeleteMarker` (`404`/`405`), exclusão definitiva por `versionId` com promoção da versão anterior |
-| **Multipart** | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` (ETag `<md5>-<N>`, SSE-S3 e tags), `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads` |
-| **Observabilidade** | Endpoint Prometheus `GET :9001/metrics` (latência, status, throughput, uso de disco, contadores de lifecycle/GC) e tabela `audit_logs` |
+| **Multipart** | `CreateMultipartUpload`, `UploadPart`, **`UploadPartCopy`** (com `X-Amz-Copy-Source-Range`), `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads` |
+| **Políticas, CORS & Quotas** | Políticas JSON estilo IAM (`Allow`/`Deny`, `IpAddress`/`NotIpAddress`, `s3:prefix`), CORS dinâmico por bucket, cotas por bucket/usuário (`400 QuotaExceeded` na S3 API / `413` no Console) |
+| **Eventos & Replicação** | **Webhooks HTTP** assinados com HMAC-SHA256 (`X-Kloud-Signature-256`, filtro por evento/prefixo/sufixo, 3 tentativas com backoff), **replicação assíncrona** para outro bucket local ou endpoint S3 remoto |
+| **Observabilidade** | Prometheus `GET :9001/metrics` + dashboard Grafana pronto em [`deploy/grafana-dashboard.json`](deploy/grafana-dashboard.json) + `audit_logs` |
 
 ## Painel Web (Console)
 
-- Buckets com badges de visibilidade, versionamento, **SSE-S3 AES256** e indicador de **Cota**
-- Explorador com breadcrumbs, **busca instantânea por chave**, **seleção múltipla** (**Baixar ZIP** e **Excluir em lote**), **Mover / Renomear**, drag-and-drop com multipart automático (≥ 5 MB) e fila de uploads com **auto-fechamento** após conclusão
-- Painel lateral de detalhes com preview inline (imagem, texto/código, JSON, PDF), **editor de Tags**, indicador de criptografia, **Presigned URLs** (`GET`/`PUT`) e histórico de versões com restauração
-- Modal de **Configurações do Bucket** com 4 abas: **Geral** (visibilidade, versionamento, SSE-S3, cota), **Política JSON** (com presets prontos), **CORS** e **Lifecycle**
-- Gestão de **Chaves de Acesso S3** (exibição única da Secret Key + comando `aws configure`)
-- Gestão de **Usuários** (admin) com visualização de uso e edição de **Cota por usuário**
-- Aba **Monitoramento** (admin) com capacidade do disco, botão para `/metrics`, disparo manual de **Lifecycle** e **Garbage Collector**, e **Trilha de Auditoria** filtrável
+- **Modo Escuro / Claro** (grafite + azul celeste) persistido em `localStorage`
+- **Atalhos de teclado** no explorador: `/` (busca), `u` (upload), `n` (nova pasta), `g` (alternar Lista/Grade), `Esc` (fechar modal/painel)
+- **Buckets** com badges de visibilidade, versionamento, **SSE-S3 AES256**, **zstd** e **Object Lock**
+- **Explorador** com breadcrumbs, **Visualização em Lista ou Grade** com **miniaturas JPEG reais** (`/objects/thumbnail`), **upload de pastas** (`webkitdirectory` e drag-and-drop recursivo), busca por chave, seleção múltipla (**Baixar ZIP** / **Excluir em lote**), **Mover / Renomear** e fila de uploads com auto-fechamento
+- **Painel lateral do objeto** com preview inline (imagem, **vídeo/áudio HTML5 com seek via Range 206**, texto/código, JSON, PDF), economia de **compressão `zstd`**, **Object Lock / Retenção / Legal Hold**, **editor de Metadados & Content-Type**, **editor de Tags**, **criação de Link Curto (`/s/<slug>`)**, **Presigned URLs** (`GET`/`PUT`) e histórico de versões com restauração
+- **Configurações do Bucket (7 abas)**: **Geral** (visibilidade, versionamento, SSE-S3, compressão `zstd`, cota, Object Lock), **Política JSON**, **CORS**, **Lifecycle**, **Webhooks**, **Site Estático** (com preview `/web/<bucket>/` e fallback SPA) e **Replicação** (local ou S3 remoto + botão **Sincronizar agora**)
+- **Aba Compartilhamentos**: gerenciamento central de links curtos (`/s/<slug>`) com status de senha, downloads e revogação
+- **Chaves de Acesso S3**: criação de chaves **com escopo** (permissões, buckets permitidos, prefixo, expiração) e exibição de badges de escopo
+- **Segurança 2FA (TOTP)** no rodapé da barra lateral + suporte a **SSO / OIDC** na tela de login
+- **Monitoramento** (admin): capacidade do disco, `/metrics`, **Verificar Integridade (Scrub)**, **Lifecycle**, **Garbage Collector** e **Trilha de Auditoria** filtrável
 - **Guia S3 / CLI** pronto para AWS CLI, Go, Python (`boto3`), Node.js e `rclone`
+
+## CLI Administrativo (`kloud admin`)
+
+O mesmo binário oferece subcomandos operacionais sem subir os servidores HTTP:
+
+```bash
+kloud admin reset-password --user admin --password nova-senha-segura
+kloud admin create-key --user admin --name ci-readonly --buckets backups --prefix app/ --permissions read --expires-days 30
+kloud admin rotate-key --old-key "$OLD_KEY" --new-key "$NEW_KEY"
+kloud admin gc
+kloud admin lifecycle
+kloud admin scrub          # retorna exit code 2 se detectar blob corrompido ou ausente
+kloud admin export-config  # exporta buckets e regras de replicação (sem segredos) em JSON
+```
 
 ## Início Rápido com Docker Compose
 
@@ -50,24 +67,15 @@ docker compose up --build -d
 - **Healthcheck**: <http://localhost:9001/healthz>
 - **Métricas Prometheus**: <http://localhost:9001/metrics>
 
-## Execução Local (Desenvolvimento)
+## TLS Nativo & Let's Encrypt (ACME)
 
-Requer Go 1.25+ e PostgreSQL 16.
+- **Certificados manuais**: defina `KLOUD_TLS_CERT` e `KLOUD_TLS_KEY`.
+- **Let's Encrypt automático**: defina `KLOUD_ACME_DOMAINS` (ex.: `s3.exemplo.com,console.exemplo.com`), `KLOUD_ACME_EMAIL` e `KLOUD_ACME_CACHE_DIR` (expõe desafio HTTP-01 na porta `:80`).
 
-```bash
-docker compose up -d postgres
+## Grafana & CI/CD
 
-export KLOUD_DATABASE_URL="postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable"
-export KLOUD_DATA_DIR="./data"
-go run ./cmd/kloud
-```
-
-Ou gerar o binário único:
-
-```bash
-make build
-./bin/kloud
-```
+- **Grafana**: importe [`deploy/grafana-dashboard.json`](deploy/grafana-dashboard.json) apontando para seu datasource Prometheus que coleta `GET :9001/metrics`.
+- **GitHub Actions**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa `node --check`, `go vet ./...`, `go test -p 1 -race -v ./...` com PostgreSQL 16, build do binário e build/publicação da imagem Docker no GHCR em pushes para `main`/tags `v*`.
 
 ## Variáveis de Ambiente
 
@@ -76,17 +84,36 @@ make build
 | `KLOUD_S3_ADDR` | `:9000` | Endereço de escuta da API S3 |
 | `KLOUD_CONSOLE_ADDR` | `:9001` | Endereço de escuta do Console Web |
 | `KLOUD_S3_PUBLIC_URL` | `http://localhost:9000` | URL pública usada em Presigned URLs e snippets |
+| `KLOUD_CONSOLE_PUBLIC_URL` | `http://localhost:9001` | URL pública usada em links `/s/<slug>` e `/web/<bucket>/` |
 | `KLOUD_S3_DOMAIN` | `""` | Domínio base opcional para Virtual-Hosted-Style |
+| `KLOUD_WEBSITE_DOMAIN` | `""` | Domínio base opcional para sites estáticos (`*.dominio`) |
 | `KLOUD_REGION` | `us-east-1` | Região padrão |
 | `KLOUD_DATABASE_URL` | `postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable` | String de conexão PostgreSQL |
 | `KLOUD_DATA_DIR` | `./data` | Diretório local para armazenamento dos blobs |
-| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (secret keys e DEKs SSE-S3) |
+| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (chaves, DEKs, TOTP e replicação) |
 | `KLOUD_DEFAULT_SSE` | `""` | Criptografia padrão de novos objetos (`""` ou `"AES256"`) |
+| `KLOUD_DEFAULT_COMPRESSION` | `""` | Compressão padrão de novos objetos (`""` ou `"zstd"`) |
+| `KLOUD_DEDUP_ENABLED` | `false` | Deduplicação segura por SHA-256 para objetos não criptografados |
 | `KLOUD_LIFECYCLE_INTERVAL` | `15m` | Intervalo de execução das regras de lifecycle |
 | `KLOUD_GC_INTERVAL` | `1h` | Intervalo de execução do garbage collector |
 | `KLOUD_GC_GRACE_PERIOD` | `1h` | Período de carência antes de remover blobs órfãos |
+| `KLOUD_SCRUB_INTERVAL` | `24h` | Intervalo de verificação automática de integridade (Scrub) |
 | `KLOUD_AUDIT_RETENTION_DAYS` | `90` | Retenção de logs de auditoria em dias |
 | `KLOUD_METRICS_ENABLED` | `true` | Habilita `GET :9001/metrics` (Prometheus) |
+| `KLOUD_TRUSTED_PROXIES` | `""` | CIDRs/IPs CSV autorizados a informar `X-Forwarded-For` / `X-Real-IP` |
+| `KLOUD_TLS_CERT` / `KLOUD_TLS_KEY` | `""` | Certificado e chave TLS manuais |
+| `KLOUD_ACME_DOMAINS` | `""` | Domínios CSV para certificados Let's Encrypt automáticos |
+| `KLOUD_ACME_CACHE_DIR` | `./acme-cache` | Diretório de cache dos certificados ACME |
+| `KLOUD_ACME_EMAIL` | `""` | E-mail de contato ACME / Let's Encrypt |
+| `KLOUD_LOGIN_MAX_ATTEMPTS` | `10` | Limite de tentativas falhas de login na janela |
+| `KLOUD_LOGIN_WINDOW` | `5m` | Janela deslizante do rate limit de login |
+| `KLOUD_S3_RATE_LIMIT_RPS` | `0` | Limite de requisições S3 por IP/segundo (`0` = desativado) |
+| `KLOUD_S3_RATE_LIMIT_BURST` | `50` | Burst permitido no token bucket S3 |
+| `KLOUD_OIDC_ISSUER` | `""` | URL do emissor OpenID Connect (ex.: Keycloak, Authentik, Google) |
+| `KLOUD_OIDC_CLIENT_ID` | `""` | Client ID OIDC |
+| `KLOUD_OIDC_CLIENT_SECRET` | `""` | Client Secret OIDC |
+| `KLOUD_OIDC_REDIRECT_URL` | `""` | Redirect URL explícito (opcional) |
+| `KLOUD_OIDC_PROVIDER_NAME` | `SSO` | Rótulo exibido no botão de login SSO |
 | `KLOUD_COOKIE_SECURE` | `false` | Defina `true` quando servido atrás de HTTPS |
 | `KLOUD_CORS_ALLOWED_ORIGINS` | `*` | Origens CORS fallback na API S3 |
 | `KLOUD_MAX_UPLOAD_SIZE` | `5368709120` | Limite máximo de upload por objeto/parte (bytes) |
@@ -100,5 +127,5 @@ make build
 
 ```bash
 make test
-TEST_DATABASE_URL="postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable" go test -race -v ./...
+TEST_DATABASE_URL="postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable" go test -p 1 -race -v ./...
 ```

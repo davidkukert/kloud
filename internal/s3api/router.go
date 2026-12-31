@@ -5,23 +5,32 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
+	"github.com/davidkukert/kloud/internal/ratelimit"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
 )
 
 // Server serves the S3-compatible HTTP API without http.ServeMux normalization.
 type Server struct {
-	svc *service.StorageService
+	svc            *service.StorageService
+	trustedProxies []netip.Prefix
+	rateLimiter    *ratelimit.TokenBucketLimiter
 }
 
 func NewServer(svc *service.StorageService) *Server {
-	return &Server{svc: svc}
+	return &Server{
+		svc:            svc,
+		trustedProxies: netutil.ParseCIDRs(svc.Cfg.TrustedProxies),
+		rateLimiter:    ratelimit.NewTokenBucketLimiter(svc.Cfg.S3RateLimitRPS, svc.Cfg.S3RateLimitBurst),
+	}
 }
 
 type authCaller struct {
@@ -49,16 +58,28 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
+func (s *Server) realIP(r *http.Request) string {
+	return netutil.RealClientIP(r, s.trustedProxies)
+}
+
+func (s *Server) matchWebsiteBucket(r *http.Request) (string, bool) {
+	domain := strings.ToLower(strings.TrimSpace(s.svc.Cfg.WebsiteDomain))
+	if domain == "" {
+		return "", false
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	return r.RemoteAddr
+	host = strings.ToLower(host)
+	suffix := "." + domain
+	if strings.HasSuffix(host, suffix) {
+		candidate := strings.TrimSuffix(host, suffix)
+		if candidate != "" && !strings.Contains(candidate, ".") {
+			return candidate, true
+		}
+	}
+	return "", false
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,14 +90,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw.Header().Set("x-amz-id-2", reqID)
 	sw.Header().Set("Server", "kloud")
 
+	// Static website virtual-host routing (*.KLOUD_WEBSITE_DOMAIN) before S3 auth.
+	if webBucket, ok := s.matchWebsiteBucket(r); ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		decodedPath, err := url.PathUnescape(r.URL.EscapedPath())
+		if err != nil {
+			decodedPath = r.URL.Path
+		}
+		ServeStaticWebsite(s.svc, sw, r, webBucket, decodedPath)
+		return
+	}
+
 	bucket, key := s.extractBucketAndKey(r)
 	q := r.URL.Query()
 	op := classifyS3Operation(r, bucket, key)
+	ip := s.realIP(r)
 
 	var actor *model.User
 	var bytesUp int64
 	defer func() {
-		if op == "PutObject" || op == "UploadPart" {
+		if op == "PutObject" || op == "UploadPart" || op == "PostObject" {
 			if r.ContentLength > 0 {
 				bytesUp = r.ContentLength
 			}
@@ -96,7 +128,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				BucketName:    bucket,
 				ObjectKey:     key,
 				StatusCode:    sw.status,
-				RemoteIP:      clientIP(r),
+				RemoteIP:      ip,
 				RequestID:     reqID,
 			}
 			if actor != nil {
@@ -143,6 +175,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Per-IP token-bucket rate limit (exempting /healthz).
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(ip, time.Now()) {
+		sw.Header().Set("Retry-After", "1")
+		writeS3Error(sw, r, http.StatusServiceUnavailable, "SlowDown", "Please reduce your request rate.", r.URL.Path)
+		return
+	}
+
+	// Presigned POST multipart/form-data upload (auth carried inside form policy fields).
+	if bucket != "" && key == "" && r.Method == http.MethodPost && !q.Has("delete") &&
+		r.Header.Get("Authorization") == "" &&
+		strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		s.handlePostObject(sw, r, bucket)
+		return
+	}
+
 	authRes, err := s3auth.VerifyRequest(r, func(accessKeyID string) (string, any, error) {
 		secret, user, ak, err := s.svc.LookupAccessKeySecret(r.Context(), accessKeyID)
 		if err != nil {
@@ -156,11 +203,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var ak *model.AccessKey
 	if !authRes.Anonymous && authRes.Caller != nil {
 		caller := authRes.Caller.(*authCaller)
 		actor = caller.User
-		if caller.AccessKey != nil {
-			keyID := caller.AccessKey.ID
+		ak = caller.AccessKey
+		if ak != nil {
+			keyID := ak.ID
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
@@ -172,7 +221,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Service-level operation: ListBuckets
 	if bucket == "" {
 		if r.Method == http.MethodGet {
-			s.handleListBuckets(sw, r, actor)
+			s.handleListBuckets(sw, r, actor, ak)
 			return
 		}
 		writeS3Error(sw, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The specified method is not allowed against this resource.", r.URL.RequestURI())
@@ -185,63 +234,73 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPut:
 			switch {
 			case q.Has("versioning"):
-				s.handlePutBucketVersioning(sw, r, actor, bucket)
+				s.handlePutBucketVersioning(sw, r, actor, ak, bucket)
 			case q.Has("acl"):
-				s.handlePutBucketAcl(sw, r, actor, bucket)
+				s.handlePutBucketAcl(sw, r, actor, ak, bucket)
 			case q.Has("policy"):
-				s.handlePutBucketPolicy(sw, r, actor, bucket)
+				s.handlePutBucketPolicy(sw, r, actor, ak, bucket)
 			case q.Has("cors"):
-				s.handlePutBucketCORS(sw, r, actor, bucket)
+				s.handlePutBucketCORS(sw, r, actor, ak, bucket)
 			case q.Has("lifecycle"):
-				s.handlePutBucketLifecycle(sw, r, actor, bucket)
+				s.handlePutBucketLifecycle(sw, r, actor, ak, bucket)
 			case q.Has("encryption"):
-				s.handlePutBucketEncryption(sw, r, actor, bucket)
+				s.handlePutBucketEncryption(sw, r, actor, ak, bucket)
+			case q.Has("object-lock"):
+				s.handlePutBucketObjectLock(sw, r, actor, ak, bucket)
+			case q.Has("website"):
+				s.handlePutBucketWebsite(sw, r, actor, ak, bucket)
 			default:
-				s.handleCreateBucket(sw, r, actor, bucket)
+				s.handleCreateBucket(sw, r, actor, ak, bucket)
 			}
 		case http.MethodHead:
-			s.handleHeadBucket(sw, r, actor, bucket)
+			s.handleHeadBucket(sw, r, actor, ak, bucket)
 		case http.MethodDelete:
 			switch {
 			case q.Has("policy"):
-				s.handleDeleteBucketPolicy(sw, r, actor, bucket)
+				s.handleDeleteBucketPolicy(sw, r, actor, ak, bucket)
 			case q.Has("cors"):
-				s.handleDeleteBucketCORS(sw, r, actor, bucket)
+				s.handleDeleteBucketCORS(sw, r, actor, ak, bucket)
 			case q.Has("lifecycle"):
-				s.handleDeleteBucketLifecycle(sw, r, actor, bucket)
+				s.handleDeleteBucketLifecycle(sw, r, actor, ak, bucket)
 			case q.Has("encryption"):
-				s.handleDeleteBucketEncryption(sw, r, actor, bucket)
+				s.handleDeleteBucketEncryption(sw, r, actor, ak, bucket)
+			case q.Has("website"):
+				s.handleDeleteBucketWebsite(sw, r, actor, ak, bucket)
 			default:
-				s.handleDeleteBucket(sw, r, actor, bucket)
+				s.handleDeleteBucket(sw, r, actor, ak, bucket)
 			}
 		case http.MethodGet:
 			switch {
 			case q.Has("location"):
-				s.handleGetBucketLocation(sw, r, actor, bucket)
+				s.handleGetBucketLocation(sw, r, actor, ak, bucket)
 			case q.Has("versioning"):
-				s.handleGetBucketVersioning(sw, r, actor, bucket)
+				s.handleGetBucketVersioning(sw, r, actor, ak, bucket)
 			case q.Has("acl"):
-				s.handleGetBucketAcl(sw, r, actor, bucket)
+				s.handleGetBucketAcl(sw, r, actor, ak, bucket)
 			case q.Has("policy"):
-				s.handleGetBucketPolicy(sw, r, actor, bucket)
+				s.handleGetBucketPolicy(sw, r, actor, ak, bucket)
 			case q.Has("cors"):
-				s.handleGetBucketCORS(sw, r, actor, bucket)
+				s.handleGetBucketCORS(sw, r, actor, ak, bucket)
 			case q.Has("lifecycle"):
-				s.handleGetBucketLifecycle(sw, r, actor, bucket)
+				s.handleGetBucketLifecycle(sw, r, actor, ak, bucket)
 			case q.Has("encryption"):
-				s.handleGetBucketEncryption(sw, r, actor, bucket)
+				s.handleGetBucketEncryption(sw, r, actor, ak, bucket)
+			case q.Has("object-lock"):
+				s.handleGetBucketObjectLock(sw, r, actor, ak, bucket)
+			case q.Has("website"):
+				s.handleGetBucketWebsite(sw, r, actor, ak, bucket)
 			case q.Has("versions"):
-				s.handleListObjectVersions(sw, r, actor, bucket)
+				s.handleListObjectVersions(sw, r, actor, ak, bucket)
 			case q.Has("uploads"):
-				s.handleListMultipartUploads(sw, r, actor, bucket)
+				s.handleListMultipartUploads(sw, r, actor, ak, bucket)
 			case q.Get("list-type") == "2":
-				s.handleListObjectsV2(sw, r, actor, bucket)
+				s.handleListObjectsV2(sw, r, actor, ak, bucket)
 			default:
-				s.handleListObjectsV1(sw, r, actor, bucket)
+				s.handleListObjectsV1(sw, r, actor, ak, bucket)
 			}
 		case http.MethodPost:
 			if q.Has("delete") {
-				s.handleDeleteObjects(sw, r, actor, bucket)
+				s.handleDeleteObjects(sw, r, actor, ak, bucket)
 				return
 			}
 			writeS3Error(sw, r, http.StatusNotImplemented, "NotImplemented", "Operation not implemented.", "/"+bucket)
@@ -251,54 +310,74 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Object-level operations (handle ?tagging BEFORE generic Put/Get/DeleteObject).
+	// Object-level operations (handle subresources BEFORE generic Put/Get/DeleteObject).
 	switch r.Method {
 	case http.MethodPut:
 		if q.Has("tagging") {
-			s.handlePutObjectTagging(sw, r, actor, bucket, key)
+			s.handlePutObjectTagging(sw, r, actor, ak, bucket, key)
+			return
+		}
+		if q.Has("retention") {
+			s.handlePutObjectRetention(sw, r, actor, ak, bucket, key)
+			return
+		}
+		if q.Has("legal-hold") {
+			s.handlePutObjectLegalHold(sw, r, actor, ak, bucket, key)
 			return
 		}
 		if q.Has("uploadId") && q.Has("partNumber") {
-			s.handleUploadPart(sw, r, actor, authRes, bucket, key)
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				s.handleUploadPartCopy(sw, r, actor, ak, bucket, key)
+				return
+			}
+			s.handleUploadPart(sw, r, actor, ak, authRes, bucket, key)
 			return
 		}
 		if r.Header.Get("X-Amz-Copy-Source") != "" {
-			s.handleCopyObject(sw, r, actor, bucket, key)
+			s.handleCopyObject(sw, r, actor, ak, bucket, key)
 			return
 		}
-		s.handlePutObject(sw, r, actor, authRes, bucket, key)
+		s.handlePutObject(sw, r, actor, ak, authRes, bucket, key)
 	case http.MethodPost:
 		if q.Has("uploads") {
-			s.handleCreateMultipartUpload(sw, r, actor, bucket, key)
+			s.handleCreateMultipartUpload(sw, r, actor, ak, bucket, key)
 			return
 		}
 		if q.Has("uploadId") {
-			s.handleCompleteMultipartUpload(sw, r, actor, bucket, key)
+			s.handleCompleteMultipartUpload(sw, r, actor, ak, bucket, key)
 			return
 		}
 		writeS3Error(sw, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The specified method is not allowed against this resource.", "/"+bucket+"/"+key)
 	case http.MethodGet:
 		if q.Has("tagging") {
-			s.handleGetObjectTagging(sw, r, actor, bucket, key)
+			s.handleGetObjectTagging(sw, r, actor, ak, bucket, key)
+			return
+		}
+		if q.Has("retention") {
+			s.handleGetObjectRetention(sw, r, actor, ak, bucket, key)
+			return
+		}
+		if q.Has("legal-hold") {
+			s.handleGetObjectLegalHold(sw, r, actor, ak, bucket, key)
 			return
 		}
 		if q.Has("uploadId") {
-			s.handleListParts(sw, r, actor, bucket, key)
+			s.handleListParts(sw, r, actor, ak, bucket, key)
 			return
 		}
-		s.handleGetObject(sw, r, actor, bucket, key, false)
+		s.handleGetObject(sw, r, actor, ak, bucket, key, false)
 	case http.MethodHead:
-		s.handleGetObject(sw, r, actor, bucket, key, true)
+		s.handleGetObject(sw, r, actor, ak, bucket, key, true)
 	case http.MethodDelete:
 		if q.Has("tagging") {
-			s.handleDeleteObjectTagging(sw, r, actor, bucket, key)
+			s.handleDeleteObjectTagging(sw, r, actor, ak, bucket, key)
 			return
 		}
 		if q.Has("uploadId") {
-			s.handleAbortMultipartUpload(sw, r, actor, bucket, key)
+			s.handleAbortMultipartUpload(sw, r, actor, ak, bucket, key)
 			return
 		}
-		s.handleDeleteObject(sw, r, actor, bucket, key)
+		s.handleDeleteObject(sw, r, actor, ak, bucket, key)
 	default:
 		writeS3Error(sw, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The specified method is not allowed against this resource.", "/"+bucket+"/"+key)
 	}
@@ -318,24 +397,27 @@ func classifyS3Operation(r *http.Request, bucket, key string) string {
 	if key == "" {
 		switch r.Method {
 		case http.MethodPut:
-			for _, sub := range []string{"versioning", "acl", "policy", "cors", "lifecycle", "encryption"} {
+			for _, sub := range []string{"versioning", "acl", "policy", "cors", "lifecycle", "encryption", "object-lock", "website"} {
 				if q.Has(sub) {
-					return "PutBucket" + strings.ToUpper(sub[:1]) + sub[1:]
+					return "PutBucket" + subresourceOpName(sub)
 				}
 			}
 			return "CreateBucket"
 		case http.MethodHead:
 			return "HeadBucket"
 		case http.MethodDelete:
-			for _, sub := range []string{"policy", "cors", "lifecycle", "encryption"} {
+			for _, sub := range []string{"policy", "cors", "lifecycle", "encryption", "website"} {
 				if q.Has(sub) {
-					return "DeleteBucket" + strings.ToUpper(sub[:1]) + sub[1:]
+					return "DeleteBucket" + subresourceOpName(sub)
 				}
 			}
 			return "DeleteBucket"
 		case http.MethodPost:
 			if q.Has("delete") {
 				return "DeleteObjects"
+			}
+			if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+				return "PostObject"
 			}
 		case http.MethodGet:
 			switch {
@@ -353,6 +435,10 @@ func classifyS3Operation(r *http.Request, bucket, key string) string {
 				return "GetBucketLifecycle"
 			case q.Has("encryption"):
 				return "GetBucketEncryption"
+			case q.Has("object-lock"):
+				return "GetBucketObjectLock"
+			case q.Has("website"):
+				return "GetBucketWebsite"
 			case q.Has("versions"):
 				return "ListObjectVersions"
 			case q.Has("uploads"):
@@ -370,7 +456,16 @@ func classifyS3Operation(r *http.Request, bucket, key string) string {
 		if q.Has("tagging") {
 			return "PutObjectTagging"
 		}
+		if q.Has("retention") {
+			return "PutObjectRetention"
+		}
+		if q.Has("legal-hold") {
+			return "PutObjectLegalHold"
+		}
 		if q.Has("uploadId") && q.Has("partNumber") {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				return "UploadPartCopy"
+			}
 			return "UploadPart"
 		}
 		if r.Header.Get("X-Amz-Copy-Source") != "" {
@@ -387,6 +482,12 @@ func classifyS3Operation(r *http.Request, bucket, key string) string {
 	case http.MethodGet:
 		if q.Has("tagging") {
 			return "GetObjectTagging"
+		}
+		if q.Has("retention") {
+			return "GetObjectRetention"
+		}
+		if q.Has("legal-hold") {
+			return "GetObjectLegalHold"
 		}
 		if q.Has("uploadId") {
 			return "ListParts"
@@ -406,6 +507,15 @@ func classifyS3Operation(r *http.Request, bucket, key string) string {
 	return "ObjectOp"
 }
 
+func subresourceOpName(sub string) string {
+	switch sub {
+	case "object-lock":
+		return "ObjectLock"
+	default:
+		return strings.ToUpper(sub[:1]) + sub[1:]
+	}
+}
+
 func shouldAuditS3Op(op string, status int) bool {
 	if op == "Health" || op == "OptionsPreflight" {
 		return false
@@ -417,8 +527,10 @@ func shouldAuditS3Op(op string, status int) bool {
 	case "CreateBucket", "DeleteBucket", "PutBucketVersioning", "PutBucketAcl",
 		"PutBucketPolicy", "DeleteBucketPolicy", "PutBucketCORS", "DeleteBucketCORS",
 		"PutBucketLifecycle", "DeleteBucketLifecycle", "PutBucketEncryption", "DeleteBucketEncryption",
-		"PutObject", "CopyObject", "DeleteObject", "DeleteObjects",
-		"CompleteMultipartUpload", "AbortMultipartUpload", "PutObjectTagging", "DeleteObjectTagging":
+		"PutBucketObjectLock", "PutBucketWebsite", "DeleteBucketWebsite",
+		"PutObject", "PostObject", "CopyObject", "UploadPartCopy", "DeleteObject", "DeleteObjects",
+		"CompleteMultipartUpload", "AbortMultipartUpload", "PutObjectTagging", "DeleteObjectTagging",
+		"PutObjectRetention", "PutObjectLegalHold":
 		return true
 	default:
 		return false
@@ -443,8 +555,8 @@ func (s *Server) setCORSHeaders(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Content-Length, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Copy-Source, X-Amz-Metadata-Directive, X-Amz-Tagging, X-Amz-Tagging-Directive, X-Amz-Server-Side-Encryption, X-Amz-Acl, X-Amz-User-Agent, Range, If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since, x-amz-meta-*")
-	w.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Length, Content-Range, x-amz-request-id, x-amz-version-id, x-amz-delete-marker, x-amz-tagging-count, x-amz-server-side-encryption")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Content-Length, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Copy-Source, X-Amz-Copy-Source-Range, X-Amz-Metadata-Directive, X-Amz-Tagging, X-Amz-Tagging-Directive, X-Amz-Server-Side-Encryption, X-Amz-Acl, X-Amz-User-Agent, X-Amz-Bucket-Object-Lock-Enabled, X-Amz-Object-Lock-Mode, X-Amz-Object-Lock-Retain-Until-Date, X-Amz-Object-Lock-Legal-Hold, X-Amz-Bypass-Governance-Retention, Range, If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since, x-amz-meta-*")
+	w.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Length, Content-Range, x-amz-request-id, x-amz-version-id, x-amz-delete-marker, x-amz-tagging-count, x-amz-server-side-encryption, x-amz-object-lock-mode, x-amz-object-lock-retain-until-date, x-amz-object-lock-legal-hold")
 }
 
 func (s *Server) handleAuthError(w http.ResponseWriter, r *http.Request, err error) {

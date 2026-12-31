@@ -141,6 +141,13 @@ type copyObjectResultXML struct {
 	LastModified string   `xml:"LastModified"`
 }
 
+type copyPartResultXML struct {
+	XMLName      xml.Name `xml:"CopyPartResult"`
+	XMLNS        string   `xml:"xmlns,attr"`
+	ETag         string   `xml:"ETag"`
+	LastModified string   `xml:"LastModified"`
+}
+
 type deleteRequestXML struct {
 	XMLName xml.Name `xml:"Delete"`
 	Quiet   bool     `xml:"Quiet"`

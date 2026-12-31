@@ -3,8 +3,10 @@ package s3api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,9 +23,11 @@ import (
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/events"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3api"
+	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/davidkukert/kloud/internal/storage"
 	"github.com/google/uuid"
@@ -42,6 +46,11 @@ type testEnv struct {
 
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return setupTestEnvWithConfig(t, nil)
+}
+
+func setupTestEnvWithConfig(t *testing.T, tweak func(*config.Config)) *testEnv {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL não definida; pulando teste de integração")
@@ -57,7 +66,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("db.Migrate: %v", err)
 	}
 	// Clean tables for isolated test run.
-	_, err = pool.Exec(ctx, `TRUNCATE TABLE multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
+	_, err = pool.Exec(ctx, `TRUNCATE TABLE replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
 	if err != nil {
 		pool.Close()
 		t.Fatalf("truncate tables: %v", err)
@@ -83,6 +92,9 @@ func setupTestEnv(t *testing.T) *testEnv {
 		RootEmail:          "admin@test.local",
 		RootPassword:       "secret123",
 	}
+	if tweak != nil {
+		tweak(cfg)
+	}
 
 	svc := service.NewStorageService(
 		cfg, cipher, store,
@@ -91,17 +103,23 @@ func setupTestEnv(t *testing.T) *testEnv {
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
+	svc.Shares = repo.NewShareRepo(pool)
+	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Events = events.NewDispatcher(64, 2)
 	if err := svc.Bootstrap(ctx); err != nil {
+		svc.Events.Close()
 		pool.Close()
 		t.Fatalf("Bootstrap: %v", err)
 	}
 	admin, err := svc.Users.GetUserByUsernameOrEmail(ctx, "admin")
 	if err != nil {
+		svc.Events.Close()
 		pool.Close()
 		t.Fatalf("get admin: %v", err)
 	}
 	ak, sk, err := svc.CreateAccessKey(ctx, admin.ID, "test-admin")
 	if err != nil {
+		svc.Events.Close()
 		pool.Close()
 		t.Fatalf("CreateAccessKey: %v", err)
 	}
@@ -111,6 +129,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	t.Cleanup(func() {
 		ts.Close()
+		svc.Events.Close()
 		pool.Close()
 	})
 
@@ -759,3 +778,511 @@ func TestS3PolicyCORSLifecycleQuotaAndAudit(t *testing.T) {
 		t.Fatalf("expected audit logs for %s, got %d err=%v", bucket, len(logs), err)
 	}
 }
+
+func TestS3ObjectLockAndComplianceGuard(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "worm-bucket"
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket:                     aws.String(bucket),
+		ObjectLockEnabledForBucket: aws.Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket object-lock: %v", err)
+	}
+
+	// Configure default GOVERNANCE retention.
+	_, err = client.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
+		Bucket: aws.String(bucket),
+		ObjectLockConfiguration: &types.ObjectLockConfiguration{
+			ObjectLockEnabled: types.ObjectLockEnabledEnabled,
+			Rule: &types.ObjectLockRule{
+				DefaultRetention: &types.DefaultRetention{
+					Mode: types.ObjectLockRetentionModeGovernance,
+					Days: aws.Int32(7),
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutObjectLockConfiguration: %v", err)
+	}
+	getCfg, err := client.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: aws.String(bucket)})
+	if err != nil || getCfg.ObjectLockConfiguration == nil || getCfg.ObjectLockConfiguration.ObjectLockEnabled != types.ObjectLockEnabledEnabled {
+		t.Fatalf("GetObjectLockConfiguration unexpected: %+v err=%v", getCfg, err)
+	}
+
+	// Upload object with explicit COMPLIANCE retention + legal hold ON.
+	retainUntil := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	compPut, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:                    aws.String(bucket),
+		Key:                       aws.String("immutable.txt"),
+		Body:                      strings.NewReader("locked-compliance"),
+		ObjectLockMode:            types.ObjectLockModeCompliance,
+		ObjectLockRetainUntilDate: aws.Time(retainUntil),
+		ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn,
+	})
+	if err != nil || compPut.VersionId == nil {
+		t.Fatalf("PutObject COMPLIANCE: %+v err=%v", compPut, err)
+	}
+	compVID := *compPut.VersionId
+
+	// Delete blocked even with bypass flag (legal hold + COMPLIANCE).
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:                    aws.String(bucket),
+		Key:                       aws.String("immutable.txt"),
+		VersionId:                 aws.String(compVID),
+		BypassGovernanceRetention: aws.Bool(true),
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// Downgrading COMPLIANCE -> GOVERNANCE rejected with 403.
+	_, err = client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String("immutable.txt"),
+		VersionId: aws.String(compVID),
+		Retention: &types.ObjectLockRetention{
+			Mode:            types.ObjectLockRetentionModeGovernance,
+			RetainUntilDate: aws.Time(retainUntil),
+		},
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// Shortening COMPLIANCE RetainUntilDate rejected with 403.
+	_, err = client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String("immutable.txt"),
+		VersionId: aws.String(compVID),
+		Retention: &types.ObjectLockRetention{
+			Mode:            types.ObjectLockRetentionModeCompliance,
+			RetainUntilDate: aws.Time(time.Now().UTC().Add(1 * time.Hour)),
+		},
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// LegalHold toggle OFF and verify.
+	_, err = client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String("immutable.txt"),
+		VersionId: aws.String(compVID),
+		LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff},
+	})
+	if err != nil {
+		t.Fatalf("PutObjectLegalHold OFF: %v", err)
+	}
+	lhOut, err := client.GetObjectLegalHold(ctx, &s3.GetObjectLegalHoldInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String("immutable.txt"),
+		VersionId: aws.String(compVID),
+	})
+	if err != nil || lhOut.LegalHold == nil || lhOut.LegalHold.Status != types.ObjectLockLegalHoldStatusOff {
+		t.Fatalf("GetObjectLegalHold unexpected: %+v err=%v", lhOut, err)
+	}
+
+	// Still blocked by COMPLIANCE retention even after legal hold is OFF.
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:                    aws.String(bucket),
+		Key:                       aws.String("immutable.txt"),
+		VersionId:                 aws.String(compVID),
+		BypassGovernanceRetention: aws.Bool(true),
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// Default GOVERNANCE object: blocked without bypass, succeeds with bypass.
+	govPut, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("gov.txt"),
+		Body:   strings.NewReader("locked-governance"),
+	})
+	if err != nil || govPut.VersionId == nil {
+		t.Fatalf("PutObject gov: %v", err)
+	}
+	govVID := *govPut.VersionId
+
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String("gov.txt"),
+		VersionId: aws.String(govVID),
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:                    aws.String(bucket),
+		Key:                       aws.String("gov.txt"),
+		VersionId:                 aws.String(govVID),
+		BypassGovernanceRetention: aws.Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("DeleteObject GOVERNANCE with bypass failed: %v", err)
+	}
+}
+
+func TestS3UploadPartCopy(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "copy-mp-bucket"
+	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	src := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("src.txt"),
+		Body:   strings.NewReader(src),
+	})
+	if err != nil {
+		t.Fatalf("PutObject src: %v", err)
+	}
+
+	initOut, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String("sliced.txt"),
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	p1, err := client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String("sliced.txt"),
+		UploadId:        initOut.UploadId,
+		PartNumber:      aws.Int32(1),
+		CopySource:      aws.String(bucket + "/src.txt"),
+		CopySourceRange: aws.String("bytes=0-9"),
+	})
+	if err != nil || p1.CopyPartResult == nil || p1.CopyPartResult.ETag == nil {
+		t.Fatalf("UploadPartCopy p1 failed: %+v err=%v", p1, err)
+	}
+	p2, err := client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String("sliced.txt"),
+		UploadId:        initOut.UploadId,
+		PartNumber:      aws.Int32(2),
+		CopySource:      aws.String(bucket + "/src.txt"),
+		CopySourceRange: aws.String("bytes=26-35"),
+	})
+	if err != nil || p2.CopyPartResult == nil || p2.CopyPartResult.ETag == nil {
+		t.Fatalf("UploadPartCopy p2 failed: %+v err=%v", p2, err)
+	}
+
+	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String(bucket),
+		Key:      aws.String("sliced.txt"),
+		UploadId: initOut.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{
+				{PartNumber: aws.Int32(1), ETag: p1.CopyPartResult.ETag},
+				{PartNumber: aws.Int32(2), ETag: p2.CopyPartResult.ETag},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("sliced.txt")})
+	if err != nil {
+		t.Fatalf("GetObject sliced: %v", err)
+	}
+	b, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if string(b) != "ABCDEFGHIJ0123456789" {
+		t.Fatalf("unexpected UploadPartCopy result: %q", string(b))
+	}
+}
+
+func TestS3PresignedPost(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "post-bucket"
+	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+
+	fields, err := s3auth.GeneratePresignedPost(s3auth.PresignedPostOptions{
+		Bucket:        bucket,
+		Region:        "us-east-1",
+		AccessKeyID:   env.adminAK,
+		SecretKey:     env.adminSK,
+		Expires:       5 * time.Minute,
+		MaxSizeBytes:  64,
+		KeyStartsWith: "uploads/",
+		ContentType:   "text/",
+	})
+	if err != nil {
+		t.Fatalf("GeneratePresignedPost: %v", err)
+	}
+
+	doPost := func(key, filename, contentType, body string) *http.Response {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		for k, v := range fields {
+			_ = mw.WriteField(k, v)
+		}
+		_ = mw.WriteField("key", key)
+		_ = mw.WriteField("Content-Type", contentType)
+		_ = mw.WriteField("success_action_status", "201")
+		fw, _ := mw.CreateFormFile("file", filename)
+		_, _ = fw.Write([]byte(body))
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/"+bucket, &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("presigned POST request failed: %v", err)
+		}
+		return resp
+	}
+
+	// Valid upload with ${filename} substitution.
+	okResp := doPost("uploads/${filename}", "hello.txt", "text/plain", "post-ok")
+	okBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusCreated || !strings.Contains(string(okBody), "<Key>uploads/hello.txt</Key>") {
+		t.Fatalf("expected 201 with uploads/hello.txt, got status=%d body=%s", okResp.StatusCode, string(okBody))
+	}
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("uploads/hello.txt")})
+	if err != nil {
+		t.Fatalf("GetObject after Presigned POST failed: %v", err)
+	}
+	gotBytes, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if string(gotBytes) != "post-ok" {
+		t.Fatalf("unexpected POST object body: %q", string(gotBytes))
+	}
+
+	// Policy violation: wrong key prefix.
+	badKeyResp := doPost("forbidden/x.txt", "x.txt", "text/plain", "nope")
+	_ = badKeyResp.Body.Close()
+	if badKeyResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong key prefix, got %d", badKeyResp.StatusCode)
+	}
+
+	// Policy violation: exceeds MaxSizeBytes (64).
+	bigResp := doPost("uploads/big.txt", "big.txt", "text/plain", strings.Repeat("Z", 128))
+	_ = bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for oversized file, got %d", bigResp.StatusCode)
+	}
+}
+
+func TestS3StaticWebsiteHosting(t *testing.T) {
+	env := setupTestEnvWithConfig(t, func(c *config.Config) {
+		c.WebsiteDomain = "web.test"
+	})
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bucket := "mysite"
+	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("index.html"), ContentType: aws.String("text/html"), Body: strings.NewReader("<h1>Home</h1>")})
+	_, _ = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("404.html"), ContentType: aws.String("text/html"), Body: strings.NewReader("<h1>Custom 404</h1>")})
+
+	_, err := client.PutBucketWebsite(ctx, &s3.PutBucketWebsiteInput{
+		Bucket: aws.String(bucket),
+		WebsiteConfiguration: &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+			ErrorDocument: &types.ErrorDocument{Key: aws.String("404.html")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutBucketWebsite: %v", err)
+	}
+
+	fetch := func(path string) (int, string) {
+		req, _ := http.NewRequest(http.MethodGet, env.server.URL+path, nil)
+		req.Host = "mysite.web.test"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("website GET %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+
+	code, body := fetch("/")
+	if code != http.StatusOK || body != "<h1>Home</h1>" {
+		t.Fatalf("website / unexpected: %d %q", code, body)
+	}
+	code, body = fetch("/missing")
+	if code != http.StatusNotFound || body != "<h1>Custom 404</h1>" {
+		t.Fatalf("website /missing unexpected: %d %q", code, body)
+	}
+
+	// Enable SPAFallback and confirm unknown route serves index.html with 200.
+	bMeta, _ := env.svc.Buckets.GetBucketByName(ctx, bucket)
+	raw, _ := json.Marshal(model.WebsiteConfig{IndexDocument: "index.html", ErrorDocument: "404.html", SPAFallback: true})
+	if err := env.svc.Buckets.UpdateBucketWebsite(ctx, bMeta.ID, raw); err != nil {
+		t.Fatalf("UpdateBucketWebsite SPA: %v", err)
+	}
+	code, body = fetch("/app/dashboard")
+	if code != http.StatusOK || body != "<h1>Home</h1>" {
+		t.Fatalf("website SPA fallback unexpected: %d %q", code, body)
+	}
+}
+
+func TestS3ScopedAccessKeys(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	adminClient := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	_, _ = adminClient.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("allowed-b")})
+	_, _ = adminClient.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("other-b")})
+	_, _ = adminClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("allowed-b"), Key: aws.String("team/ok.txt"), Body: strings.NewReader("team-ok")})
+	_, _ = adminClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("allowed-b"), Key: aws.String("secret/no.txt"), Body: strings.NewReader("secret")})
+	_, _ = adminClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("other-b"), Key: aws.String("team/no.txt"), Body: strings.NewReader("other")})
+
+	scopedAK, scopedSK, err := env.svc.CreateScopedAccessKey(ctx, env.admin.ID, "ro-team", []string{"allowed-b"}, "team/", model.KeyPermRead, nil)
+	if err != nil {
+		t.Fatalf("CreateScopedAccessKey: %v", err)
+	}
+	scopedClient := env.newS3Client(t, scopedAK.AccessKeyID, scopedSK)
+
+	// Allowed read.
+	got, err := scopedClient.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("allowed-b"), Key: aws.String("team/ok.txt")})
+	if err != nil {
+		t.Fatalf("scoped GET allowed failed: %v", err)
+	}
+	b, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if string(b) != "team-ok" {
+		t.Fatalf("unexpected scoped body: %q", string(b))
+	}
+
+	// Denied: wrong prefix.
+	_, err = scopedClient.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("allowed-b"), Key: aws.String("secret/no.txt")})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// Denied: wrong bucket.
+	_, err = scopedClient.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("other-b"), Key: aws.String("team/no.txt")})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// Denied: write with read-only key.
+	_, err = scopedClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("allowed-b"), Key: aws.String("team/write.txt"), Body: strings.NewReader("nope")})
+	assertAPIErrorCode(t, err, "AccessDenied")
+
+	// ListBuckets filters to allowlist only.
+	lb, err := scopedClient.ListBuckets(ctx, &s3.ListBucketsInput{})
+	if err != nil || len(lb.Buckets) != 1 || *lb.Buckets[0].Name != "allowed-b" {
+		t.Fatalf("scoped ListBuckets unexpected: %+v err=%v", lb.Buckets, err)
+	}
+
+	// Expired key rejected.
+	past := time.Now().UTC().Add(-1 * time.Hour)
+	expAK, expSK, err := env.svc.CreateScopedAccessKey(ctx, env.admin.ID, "expired", nil, "", model.KeyPermReadWrite, &past)
+	if err != nil {
+		t.Fatalf("CreateScopedAccessKey expired: %v", err)
+	}
+	expClient := env.newS3Client(t, expAK.AccessKeyID, expSK)
+	_, err = expClient.ListBuckets(ctx, &s3.ListBucketsInput{})
+	if err == nil {
+		t.Fatalf("expected error for expired key")
+	}
+}
+
+func TestS3CompressionRangeAndDedup(t *testing.T) {
+	env := setupTestEnvWithConfig(t, func(c *config.Config) {
+		c.DedupEnabled = true
+	})
+	ctx := context.Background()
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	bMeta, err := env.svc.CreateBucketWithOptions(ctx, "zstd-dedup", env.admin.ID, "us-east-1", false, false, model.CompressionZstd, 0)
+	if err != nil {
+		t.Fatalf("CreateBucketWithOptions: %v", err)
+	}
+	payload := bytes.Repeat([]byte("KloudZstdDedupLine-0123456789\n"), 1800) // ~54 KB highly compressible
+
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(bMeta.Name),
+		Key:         aws.String("dup-1.txt"),
+		ContentType: aws.String("text/plain"),
+		Body:        bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatalf("PutObject dup-1: %v", err)
+	}
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(bMeta.Name),
+		Key:         aws.String("dup-2.txt"),
+		ContentType: aws.String("text/plain"),
+		Body:        bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatalf("PutObject dup-2: %v", err)
+	}
+
+	obj1, err := env.svc.Objects.GetLatestObject(ctx, bMeta.ID, "dup-1.txt")
+	if err != nil {
+		t.Fatalf("GetLatestObject dup-1: %v", err)
+	}
+	obj2, err := env.svc.Objects.GetLatestObject(ctx, bMeta.ID, "dup-2.txt")
+	if err != nil {
+		t.Fatalf("GetLatestObject dup-2: %v", err)
+	}
+	if obj1.Compression != model.CompressionZstd || obj1.StoredSize >= obj1.Size {
+		t.Fatalf("expected zstd compression savings: comp=%q stored=%d orig=%d", obj1.Compression, obj1.StoredSize, obj1.Size)
+	}
+	if obj1.StorageKey != obj2.StorageKey {
+		t.Fatalf("expected dedup to reuse storage_key: %q vs %q", obj1.StorageKey, obj2.StorageKey)
+	}
+
+	// Range read over zstd-compressed blob.
+	rng, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bMeta.Name),
+		Key:    aws.String("dup-1.txt"),
+		Range:  aws.String("bytes=100-250"),
+	})
+	if err != nil {
+		t.Fatalf("GetObject zstd range: %v", err)
+	}
+	rngBytes, _ := io.ReadAll(rng.Body)
+	_ = rng.Body.Close()
+	if !bytes.Equal(rngBytes, payload[100:251]) {
+		t.Fatalf("zstd range payload mismatch")
+	}
+
+	// Deleting dup-1 must keep dup-2 intact on disk.
+	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bMeta.Name), Key: aws.String("dup-1.txt")}); err != nil {
+		t.Fatalf("DeleteObject dup-1: %v", err)
+	}
+	got2, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bMeta.Name), Key: aws.String("dup-2.txt")})
+	if err != nil {
+		t.Fatalf("GetObject dup-2 after deleting dup-1 failed: %v", err)
+	}
+	b2, _ := io.ReadAll(got2.Body)
+	_ = got2.Body.Close()
+	if !bytes.Equal(b2, payload) {
+		t.Fatalf("dup-2 payload corrupted after deleting dup-1")
+	}
+}
+
+func TestS3RateLimitSlowDown(t *testing.T) {
+	env := setupTestEnvWithConfig(t, func(c *config.Config) {
+		c.S3RateLimitRPS = 1
+		c.S3RateLimitBurst = 2
+	})
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+
+	var sawSlowDown bool
+	for i := 0; i < 6; i++ {
+		resp, err := http.Get(env.server.URL + "/nonexistent-rate-check")
+		if err != nil {
+			t.Fatalf("GET rate check: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(string(b), "SlowDown") {
+			sawSlowDown = true
+			break
+		}
+	}
+	_ = client
+	if !sawSlowDown {
+		t.Fatalf("expected 503 SlowDown under burst rate limit")
+	}
+}
+

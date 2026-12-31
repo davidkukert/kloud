@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/config"
+	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/lifecycle"
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/service"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, svc *service.StorageService, lcWorker *lifecycle.Worker, args []string) int {
+	if len(args) == 0 {
+		printAdminUsage()
+		return 1
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "reset-password":
+		fs := flag.NewFlagSet("admin reset-password", flag.ContinueOnError)
+		userID := fs.String("user", "", "username ou e-mail do usuário")
+		password := fs.String("password", "", "nova senha (mínimo 6 caracteres)")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*userID) == "" || len(*password) < 6 {
+			fmt.Fprintln(os.Stderr, "erro: informe --user e --password (mínimo 6 caracteres)")
+			return 1
+		}
+		u, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*userID))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro: usuário %q não encontrado: %v\n", *userID, err)
+			return 1
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(*password), bcrypt.DefaultCost)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao gerar hash: %v\n", err)
+			return 1
+		}
+		h := string(hash)
+		if _, err := svc.Users.UpdateUser(ctx, u.ID, nil, nil, &h, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao atualizar senha: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Senha atualizada para %s (%s)\n", u.Username, u.Email)
+		return 0
+
+	case "create-key":
+		fs := flag.NewFlagSet("admin create-key", flag.ContinueOnError)
+		username := fs.String("user", "", "username ou e-mail do usuário")
+		name := fs.String("name", "CLI Key", "descrição da chave")
+		bucketsCSV := fs.String("buckets", "", "lista de buckets permitidos separados por vírgula")
+		prefix := fs.String("prefix", "", "prefixo permitido (ex: equipe-a/)")
+		perms := fs.String("permissions", model.KeyPermReadWrite, "permissões: read, write ou readwrite")
+		expDays := fs.Int("expires-days", 0, "expiração em dias (0 = sem expiração)")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*username) == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --user")
+			return 1
+		}
+		u, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*username))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro: usuário %q não encontrado: %v\n", *username, err)
+			return 1
+		}
+		var allowed []string
+		if strings.TrimSpace(*bucketsCSV) != "" {
+			for _, b := range strings.Split(*bucketsCSV, ",") {
+				if trimmed := strings.TrimSpace(b); trimmed != "" {
+					allowed = append(allowed, trimmed)
+				}
+			}
+		}
+		var expiresAt *time.Time
+		if *expDays > 0 {
+			t := time.Now().UTC().Add(time.Duration(*expDays) * 24 * time.Hour)
+			expiresAt = &t
+		}
+		ak, sk, err := svc.CreateScopedAccessKey(ctx, u.ID, *name, allowed, *prefix, *perms, expiresAt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao criar chave: %v\n", err)
+			return 1
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"access_key_id":     ak.AccessKeyID,
+			"secret_access_key": sk,
+			"permissions":       ak.Permissions,
+			"allowed_buckets":   ak.AllowedBuckets,
+			"allowed_prefix":    ak.AllowedPrefix,
+			"expires_at":        ak.ExpiresAt,
+		})
+		return 0
+
+	case "rotate-key":
+		fs := flag.NewFlagSet("admin rotate-key", flag.ContinueOnError)
+		oldKey := fs.String("old-key", "", "chave mestra atual (KLOUD_ENCRYPTION_KEY)")
+		newKey := fs.String("new-key", "", "nova chave mestra")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if *oldKey == "" || *newKey == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --old-key e --new-key")
+			return 1
+		}
+		oldCipher, err := crypto.NewCipher(*oldKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao inicializar chave antiga: %v\n", err)
+			return 1
+		}
+		newCipher, err := crypto.NewCipher(*newKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao inicializar chave nova: %v\n", err)
+			return 1
+		}
+		counts, err := svc.RotateMasterKey(ctx, oldCipher, newCipher)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro na rotação da chave mestra: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(map[string]any{"status": "rotated", "counts": counts}, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "gc":
+		rep, err := lcWorker.RunGCOnce(ctx, cfg.GCGracePeriod)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro no GC: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "lifecycle":
+		rep, err := lcWorker.RunLifecycleOnce(ctx, time.Now().UTC())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro no lifecycle: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "scrub":
+		rep, err := lcWorker.RunScrubOnce(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro no scrub: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		if rep.Corrupted+rep.Missing > 0 {
+			return 2
+		}
+		return 0
+
+	case "export-config":
+		buckets, err := svc.Buckets.ListBuckets(ctx, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao listar buckets: %v\n", err)
+			return 1
+		}
+		type bucketExport struct {
+			model.Bucket
+			ReplicationRules []model.ReplicationRule `json:"replication_rules,omitempty"`
+		}
+		exported := make([]bucketExport, 0, len(buckets))
+		for _, b := range buckets {
+			var rules []model.ReplicationRule
+			if svc.Replication != nil {
+				if rr, rErr := svc.Replication.ListRulesByBucket(ctx, b.ID); rErr == nil {
+					for i := range rr {
+						rr[i].DestSecretEnc = ""
+					}
+					rules = rr
+				}
+			}
+			exported = append(exported, bucketExport{Bucket: b, ReplicationRules: rules})
+		}
+		_ = pool
+		payload := map[string]any{
+			"exported_at": time.Now().UTC(),
+			"region":      cfg.Region,
+			"buckets":     exported,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(payload); err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao serializar JSON: %v\n", err)
+			return 1
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "subcomando admin desconhecido: %q\n", sub)
+		printAdminUsage()
+		return 1
+	}
+}
+
+func printAdminUsage() {
+	fmt.Fprintln(os.Stderr, `Uso: kloud admin <comando> [opções]
+
+Comandos disponíveis:
+  reset-password --user <id> --password <nova_senha>
+  create-key     --user <id> [--name <desc>] [--buckets a,b] [--prefix p/] [--permissions read|write|readwrite] [--expires-days N]
+  rotate-key     --old-key <atual> --new-key <nova>
+  gc
+  lifecycle
+  scrub
+  export-config`)
+}

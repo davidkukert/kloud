@@ -18,7 +18,7 @@ import (
 
 const iso8601Time = "2006-01-02T15:04:05.000Z"
 
-func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, user *model.User) {
+func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey) {
 	if user == nil {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/")
 		return
@@ -38,6 +38,9 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, user 
 		Buckets: make([]bucketEntryXML, 0, len(buckets)),
 	}
 	for _, b := range buckets {
+		if ak != nil && len(ak.AllowedBuckets) > 0 && !bucketInAllowlist(b.Name, ak.AllowedBuckets) {
+			continue
+		}
 		resp.Buckets = append(resp.Buckets, bucketEntryXML{
 			Name:         b.Name,
 			CreationDate: b.CreatedAt.UTC().Format(iso8601Time),
@@ -46,12 +49,26 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, user 
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
+func bucketInAllowlist(name string, allow []string) bool {
+	for _, a := range allow {
+		if a == "*" || a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
 	if user == nil {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}
+	if ak != nil && !service.CheckAccessKeyScope(ak, "s3:CreateBucket", bucketName, "", "") {
+		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
+		return
+	}
 	isPublic := strings.EqualFold(r.Header.Get("X-Amz-Acl"), "public-read")
+	objectLock := strings.EqualFold(r.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"), "true")
 
 	// Check optional CreateBucketConfiguration body for region.
 	region := s.svc.Cfg.Region
@@ -66,7 +83,7 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user
 		}
 	}
 
-	_, err := s.svc.CreateBucket(r.Context(), bucketName, user.ID, region, isPublic)
+	_, err := s.svc.CreateBucketWithOptions(r.Context(), bucketName, user.ID, region, isPublic, objectLock, "", 0)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidBucketName):
@@ -87,7 +104,7 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request, user
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleHeadBucket(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
+func (s *Server) handleHeadBucket(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
 	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
@@ -97,7 +114,7 @@ func (s *Server) handleHeadBucket(w http.ResponseWriter, r *http.Request, user *
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
-	if !service.CanReadBucket(user, bucket) {
+	if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:ListBucket", "", s.realIP(r), "") {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}
@@ -105,7 +122,7 @@ func (s *Server) handleHeadBucket(w http.ResponseWriter, r *http.Request, user *
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
+func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
 	if user == nil {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
@@ -119,7 +136,7 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
-	if !service.CanManageBucket(user, bucket) {
+	if !service.CanManageBucket(user, bucket) || (ak != nil && !service.CheckAccessKeyScope(ak, "s3:DeleteBucket", bucket.Name, "", "")) {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}
@@ -134,8 +151,8 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleGetBucketLocation(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleGetBucketLocation(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketLocation", "", "")
 	if err != nil {
 		return
 	}
@@ -146,8 +163,8 @@ func (s *Server) handleGetBucketLocation(w http.ResponseWriter, r *http.Request,
 	writeXML(w, http.StatusOK, locationConstraintXML{XMLNS: s3XMLNS, Value: region})
 }
 
-func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -158,8 +175,8 @@ func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reques
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForWrite(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -180,8 +197,8 @@ func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleGetBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleGetBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -213,8 +230,8 @@ func (s *Server) handleGetBucketAcl(w http.ResponseWriter, r *http.Request, user
 	})
 }
 
-func (s *Server) handlePutBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, bucketName)
+func (s *Server) handlePutBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForWrite(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -240,8 +257,8 @@ func (s *Server) handlePutBucketAcl(w http.ResponseWriter, r *http.Request, user
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleListObjectsV2(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleListObjectsV2(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -303,8 +320,8 @@ func (s *Server) handleListObjectsV2(w http.ResponseWriter, r *http.Request, use
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleListObjectsV1(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleListObjectsV1(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
 	if err != nil {
 		return
 	}
@@ -379,8 +396,8 @@ func (s *Server) handleListObjectsV1(w http.ResponseWriter, r *http.Request, use
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, bucketName)
+func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:ListBucketVersions", "", r.URL.Query().Get("prefix"))
 	if err != nil {
 		return
 	}
@@ -456,7 +473,7 @@ func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request
 	writeXML(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) {
+func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
 	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
@@ -476,12 +493,13 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed.", "/"+bucketName)
 		return
 	}
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && user != nil && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
 	result := deleteResultXML{XMLNS: s3XMLNS}
 	for _, obj := range req.Objects {
 		if obj.Key == "" {
 			continue
 		}
-		if !s.svc.AuthorizeS3Action(user, bucket, "s3:DeleteObject", obj.Key, clientIP(r), "") {
+		if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:DeleteObject", obj.Key, s.realIP(r), "") {
 			result.Errors = append(result.Errors, deleteErrorXML{
 				Key:       obj.Key,
 				VersionId: obj.VersionId,
@@ -490,12 +508,16 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 			})
 			continue
 		}
-		delRes, err := s.svc.DeleteObject(r.Context(), bucket, obj.Key, obj.VersionId)
+		delRes, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, obj.Key, obj.VersionId, bypass)
 		if err != nil {
+			code := "InternalError"
+			if errors.Is(err, service.ErrObjectLocked) {
+				code = "AccessDenied"
+			}
 			result.Errors = append(result.Errors, deleteErrorXML{
 				Key:       obj.Key,
 				VersionId: obj.VersionId,
-				Code:      "InternalError",
+				Code:      code,
 				Message:   err.Error(),
 			})
 			continue
@@ -518,7 +540,7 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 	writeXML(w, http.StatusOK, result)
 }
 
-func (s *Server) loadBucketForAction(w http.ResponseWriter, r *http.Request, user *model.User, bucketName, action, key, prefix string) (*model.Bucket, error) {
+func (s *Server) loadBucketForActionKey(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, action, key, prefix string) (*model.Bucket, error) {
 	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
@@ -528,19 +550,19 @@ func (s *Server) loadBucketForAction(w http.ResponseWriter, r *http.Request, use
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return nil, err
 	}
-	if !s.svc.AuthorizeS3Action(user, bucket, action, key, clientIP(r), prefix) {
+	if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, action, key, s.realIP(r), prefix) {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return nil, service.ErrForbidden
 	}
 	return bucket, nil
 }
 
-func (s *Server) loadBucketForRead(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) (*model.Bucket, error) {
-	return s.loadBucketForAction(w, r, user, bucketName, "s3:ListBucket", "", r.URL.Query().Get("prefix"))
+func (s *Server) loadBucketForRead(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) (*model.Bucket, error) {
+	return s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:ListBucket", "", r.URL.Query().Get("prefix"))
 }
 
-func (s *Server) loadBucketForWrite(w http.ResponseWriter, r *http.Request, user *model.User, bucketName string) (*model.Bucket, error) {
-	return s.loadBucketForAction(w, r, user, bucketName, "s3:PutBucketPolicy", "", "")
+func (s *Server) loadBucketForWrite(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) (*model.Bucket, error) {
+	return s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketPolicy", "", "")
 }
 
 func parseMaxKeys(raw string, fallback int) int {
