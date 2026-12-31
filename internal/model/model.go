@@ -110,6 +110,7 @@ func OrgRoleCanManageOrg(role string) bool {
 type User struct {
 	ID              uuid.UUID  `json:"id"`
 	Username        string     `json:"username"`
+	DisplayName     string     `json:"display_name,omitempty"`
 	Email           string     `json:"email"`
 	EmailVerified   bool       `json:"email_verified"`
 	EmailVerifiedAt *time.Time `json:"email_verified_at,omitempty"`

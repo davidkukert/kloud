@@ -50,11 +50,16 @@ type Config struct {
 	LoginWindow        time.Duration
 	S3RateLimitRPS     float64
 	S3RateLimitBurst   int
-	OIDCIssuer         string
-	OIDCClientID       string
-	OIDCClientSecret   string
+	OIDCIssuer            string
+	OIDCClientID          string
+	OIDCClientSecret      string
 	OIDCRedirectURL       string
+	OIDCPostLogoutURL     string
 	OIDCProviderName      string
+	OIDCOnly              bool
+	OIDCAdminPermission   string
+	OIDCAudience          string
+	OIDCSessionTTL        time.Duration
 	BillingCurrency       string
 	BillingDueDays        int
 	UsageSnapshotInterval time.Duration
@@ -236,6 +241,27 @@ func Load() (*Config, error) {
 		paymentWebhookSecret = encKey + ":simulated-payments"
 	}
 
+	oidcSessionTTL, err := getEnvDuration("KLOUD_OIDC_SESSION_TTL", 8*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	oidcIssuer := strings.TrimRight(strings.TrimSpace(os.Getenv("KLOUD_OIDC_ISSUER")), "/")
+	oidcClientID := strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_ID"))
+	oidcClientSecret := strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_SECRET"))
+	oidcEnabled := oidcIssuer != "" && oidcClientID != "" && oidcClientSecret != ""
+	oidcOnly, err := getEnvBool("KLOUD_OIDC_ONLY", oidcEnabled)
+	if err != nil {
+		return nil, err
+	}
+	oidcAdminPerm := "kloud:admin"
+	if raw, ok := os.LookupEnv("KLOUD_OIDC_ADMIN_PERMISSION"); ok {
+		oidcAdminPerm = strings.TrimSpace(raw)
+	}
+	defaultOIDCName := "SSO"
+	if strings.Contains(strings.ToLower(oidcIssuer), "auth.kukert.com") {
+		defaultOIDCName = "Tifaages"
+	}
+
 	cfg := &Config{
 		S3Addr:                   getEnv("KLOUD_S3_ADDR", ":9000"),
 		ConsoleAddr:              getEnv("KLOUD_CONSOLE_ADDR", ":9001"),
@@ -274,11 +300,16 @@ func Load() (*Config, error) {
 		LoginWindow:              loginWindow,
 		S3RateLimitRPS:           s3RPS,
 		S3RateLimitBurst:         int(s3Burst),
-		OIDCIssuer:               strings.TrimRight(strings.TrimSpace(os.Getenv("KLOUD_OIDC_ISSUER")), "/"),
-		OIDCClientID:             strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_ID")),
-		OIDCClientSecret:         strings.TrimSpace(os.Getenv("KLOUD_OIDC_CLIENT_SECRET")),
+		OIDCIssuer:               oidcIssuer,
+		OIDCClientID:             oidcClientID,
+		OIDCClientSecret:         oidcClientSecret,
 		OIDCRedirectURL:          strings.TrimSpace(os.Getenv("KLOUD_OIDC_REDIRECT_URL")),
-		OIDCProviderName:         getEnv("KLOUD_OIDC_PROVIDER_NAME", "SSO"),
+		OIDCPostLogoutURL:        strings.TrimSpace(os.Getenv("KLOUD_OIDC_POST_LOGOUT_URL")),
+		OIDCProviderName:         getEnv("KLOUD_OIDC_PROVIDER_NAME", defaultOIDCName),
+		OIDCOnly:                 oidcOnly,
+		OIDCAdminPermission:      oidcAdminPerm,
+		OIDCAudience:             strings.TrimSpace(os.Getenv("KLOUD_OIDC_AUDIENCE")),
+		OIDCSessionTTL:           oidcSessionTTL,
 		BillingCurrency:          strings.ToUpper(getEnv("KLOUD_BILLING_CURRENCY", "BRL")),
 		BillingDueDays:           int(billingDueDays),
 		UsageSnapshotInterval:    usageSnapshotInterval,
@@ -321,6 +352,41 @@ func Load() (*Config, error) {
 
 func (c *Config) OIDCEnabled() bool {
 	return c.OIDCIssuer != "" && c.OIDCClientID != "" && c.OIDCClientSecret != ""
+}
+
+func (c *Config) OIDCOnlyMode() bool {
+	return c.OIDCEnabled() && c.OIDCOnly
+}
+
+func (c *Config) OIDCEffectiveAudience() string {
+	if c.OIDCAudience != "" {
+		return c.OIDCAudience
+	}
+	if c.OIDCClientID != "" {
+		return "api:" + c.OIDCClientID
+	}
+	return ""
+}
+
+func (c *Config) OIDCEffectiveRedirectURL() string {
+	if c.OIDCRedirectURL != "" {
+		return c.OIDCRedirectURL
+	}
+	return strings.TrimRight(c.ConsolePublicURL, "/") + "/api/v1/auth/oidc/callback"
+}
+
+func (c *Config) OIDCEffectivePostLogoutURL() string {
+	if c.OIDCPostLogoutURL != "" {
+		return c.OIDCPostLogoutURL
+	}
+	return strings.TrimRight(c.ConsolePublicURL, "/") + "/"
+}
+
+func (c *Config) OIDCEffectiveSessionTTL() time.Duration {
+	if c.OIDCSessionTTL > 0 {
+		return c.OIDCSessionTTL
+	}
+	return 8 * time.Hour
 }
 
 func getEnv(key, fallback string) string {

@@ -1119,12 +1119,23 @@ func (s *StorageService) AuthenticateUser(ctx context.Context, identifier, passw
 }
 
 func (s *StorageService) CreateSession(ctx context.Context, userID uuid.UUID, ttl time.Duration) (rawToken string, expiresAt time.Time, err error) {
+	return s.CreateSessionWithIDToken(ctx, userID, ttl, "")
+}
+
+func (s *StorageService) CreateSessionWithIDToken(ctx context.Context, userID uuid.UUID, ttl time.Duration, rawIDToken string) (rawToken string, expiresAt time.Time, err error) {
 	rawToken, err = crypto.GenerateToken()
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	var idTokenEnc string
+	if rawIDToken != "" {
+		idTokenEnc, err = s.Cipher.Encrypt(rawIDToken)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("encrypt oidc id token: %w", err)
+		}
+	}
 	expiresAt = time.Now().UTC().Add(ttl)
-	if err := s.Users.CreateSession(ctx, crypto.HashToken(rawToken), userID, expiresAt); err != nil {
+	if err := s.Users.CreateSessionWithIDToken(ctx, crypto.HashToken(rawToken), userID, expiresAt, idTokenEnc); err != nil {
 		return "", time.Time{}, err
 	}
 	return rawToken, expiresAt, nil

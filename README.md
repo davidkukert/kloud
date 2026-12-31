@@ -61,6 +61,22 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 - **Organizações / Equipes (RBAC + Billing por org)**: cada usuário possui uma organização pessoal (`id = user.id`) e pode criar equipes multi-usuário com 5 papéis RBAC (`owner`, `admin`, `developer`, `billing`, `viewer`), convites por e-mail/link (`/api/v1/orgs/{id}/invites`), seletor de organização no menu lateral (`X-Kloud-Org`), chaves S3 e faturamento isolados por organização.
 - **Migrador de buckets S3 / R2 / MinIO / Spaces / B2**: importação assíncrona em background com presets de provedor, teste de conexão (`POST /api/v1/migrations/test`), modo simulação (`dry_run`), preservação de metadados e tags, opção de sobrescrita, barra de progresso em tempo real e cancelamento (`/api/v1/migrations`).
 
+## Integração com Tifaages (`https://auth.kukert.com`)
+
+Quando `KLOUD_OIDC_ISSUER`, `KLOUD_OIDC_CLIENT_ID` e `KLOUD_OIDC_CLIENT_SECRET` estão definidos, o Kloud usa `github.com/coreos/go-oidc/v3` e `golang.org/x/oauth2` seguindo o contrato completo do Tifaages:
+
+- **Fluxo seguro**: Authorization Code + **PKCE `S256`**, `state`, `nonce` (`MaxAge: 3600`, `SameSite=Lax`, `HttpOnly`, `Secure` em HTTPS), `client_secret_basic`, validação `RS256` do ID token e leitura de `name`, `email`, `roles` e `permissions` em `/userinfo`.
+- **Modo exclusivo por padrão (`KLOUD_OIDC_ONLY=true`)**: oculta e bloqueia (`403`) login/cadastro/recuperação/2FA locais. Defina `KLOUD_OIDC_ONLY=false` se desejar manter login local como fallback.
+- **Vínculo de contas e papéis**: vincula contas estritamente por `oidc_subject` (`sub` único no banco); contas locais pré-existentes com `email_verified=true` e sem `sub` são vinculadas automaticamente uma única vez. A permissão configurada em `KLOUD_OIDC_ADMIN_PERMISSION` (padrão: `kloud:admin`) concede papel `admin` no Kloud.
+- **Sessão curta + logout completo**: sessão de 8h no banco (`KLOUD_OIDC_SESSION_TTL`) com `id_token` criptografado (AES-256-GCM) no servidor para redirecionar ao `/end_session` com `id_token_hint` no `POST /api/v1/auth/logout`.
+- **Proteção Bearer JWT na API `/api/v1/...`**: aceita `Authorization: Bearer <access_token>` validando assinatura `RS256`, `iss`, `aud` (`api:<client_id>` por padrão, ou `KLOUD_OIDC_AUDIENCE`) e `exp` (rejeita ID tokens).
+
+**Configuração no painel do Tifaages** (`https://auth.kukert.com/admin/apps` — tipo **Com servidor**):
+- **URL de retorno do login (produção)**: `https://<seu-console>/api/v1/auth/oidc/callback`
+- **URL de retorno do logout (produção)**: `https://<seu-console>/`
+- **URLs para desenvolvimento local**: `http://localhost:9001/api/v1/auth/oidc/callback` e `http://localhost:9001/`
+- **Permissão admin**: crie/atribua a permissão `kloud:admin` em **Papéis** para quem deve administrar o Kloud.
+
 ## CLI Administrativo (`kloud admin`)
 
 O mesmo binário oferece subcomandos operacionais sem subir os servidores HTTP:
@@ -149,11 +165,16 @@ docker compose up --build -d
 | `KLOUD_ASAAS_API_KEY` / `BASE_URL` | `""` | Credenciais da API v3 do Asaas (Pix / Cartão) |
 | `KLOUD_STRIPE_SECRET_KEY` / `BASE_URL` | `""` | Credenciais da API Stripe (Checkout BRL) |
 | `KLOUD_PIX_MERCHANT_KEY` / `NAME` / `CITY` | `kloud@pix.local` / `KLOUD CLOUD` / `SAO PAULO` | Dados do recebedor para geração de Pix EMVCo no modo sandbox |
-| `KLOUD_OIDC_ISSUER` | `""` | URL do emissor OpenID Connect (ex.: Keycloak, Authentik, Google) |
+| `KLOUD_OIDC_ISSUER` | `""` | URL do emissor OpenID Connect (ex.: `https://auth.kukert.com`) |
 | `KLOUD_OIDC_CLIENT_ID` | `""` | Client ID OIDC |
 | `KLOUD_OIDC_CLIENT_SECRET` | `""` | Client Secret OIDC |
-| `KLOUD_OIDC_REDIRECT_URL` | `""` | Redirect URL explícito (opcional) |
-| `KLOUD_OIDC_PROVIDER_NAME` | `SSO` | Rótulo exibido no botão de login SSO |
+| `KLOUD_OIDC_REDIRECT_URL` | `KLOUD_CONSOLE_PUBLIC_URL/api/v1/auth/oidc/callback` | Redirect URL público explícito (opcional) |
+| `KLOUD_OIDC_POST_LOGOUT_URL` | `KLOUD_CONSOLE_PUBLIC_URL/` | URL de retorno após `/end_session` (opcional) |
+| `KLOUD_OIDC_PROVIDER_NAME` | `Tifaages` / `SSO` | Rótulo exibido no botão de login SSO |
+| `KLOUD_OIDC_ONLY` | `true` *(quando OIDC ativo)* | Desativa login/cadastro/recuperação/2FA locais |
+| `KLOUD_OIDC_ADMIN_PERMISSION` | `kloud:admin` | Permissão de `/userinfo` e access token que concede papel `admin` |
+| `KLOUD_OIDC_AUDIENCE` | `api:<client_id>` | Audience (`aud`) esperada em Bearer JWT na API `/api/v1` |
+| `KLOUD_OIDC_SESSION_TTL` | `8h` | Duração da sessão local criada após login OIDC |
 | `KLOUD_BILLING_CURRENCY` | `BRL` | Moeda padrão de cobrança |
 | `KLOUD_BILLING_DUE_DAYS` | `10` | Prazo de vencimento das faturas geradas (dias) |
 | `KLOUD_USAGE_SNAPSHOT_INTERVAL` | `1h` | Intervalo de amostragem de armazenamento (`storage_byte_hours`) |

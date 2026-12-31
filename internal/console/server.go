@@ -45,8 +45,8 @@ type Server struct {
 	mux            *http.ServeMux
 	static         fs.FS
 
-	oidcMu   sync.Mutex
-	oidcDisc *oidcDiscovery
+	oidcMu sync.Mutex
+	oidcRT *oidcRuntime
 }
 
 func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*lifecycle.Worker) *Server {
@@ -300,18 +300,46 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := extractSessionToken(r)
-		if token == "" {
-			writeJSONError(w, http.StatusUnauthorized, "autenticação necessária")
+		if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+			user, err := s.svc.Users.GetSessionUser(r.Context(), crypto.HashToken(c.Value))
+			if err != nil {
+				writeJSONError(w, http.StatusUnauthorized, "sessão inválida ou expirada")
+				return
+			}
+			ctx := context.WithValue(r.Context(), userContextKey, user)
+			next(w, r.WithContext(ctx))
 			return
 		}
-		user, err := s.svc.Users.GetSessionUser(r.Context(), crypto.HashToken(token))
-		if err != nil {
-			writeJSONError(w, http.StatusUnauthorized, "sessão inválida ou expirada")
+		auth := r.Header.Get("Authorization")
+		if raw, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			token := strings.TrimSpace(raw)
+			if token == "" {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeJSONError(w, http.StatusUnauthorized, "autenticação necessária")
+				return
+			}
+			if s.svc.Cfg.OIDCEnabled() && strings.Count(token, ".") == 2 {
+				user, err := s.authenticateOIDCBearer(r.Context(), token)
+				if err != nil {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					writeJSONError(w, http.StatusUnauthorized, "token inválido ou expirado")
+					return
+				}
+				ctx := context.WithValue(r.Context(), userContextKey, user)
+				next(w, r.WithContext(ctx))
+				return
+			}
+			user, err := s.svc.Users.GetSessionUser(r.Context(), crypto.HashToken(token))
+			if err != nil {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeJSONError(w, http.StatusUnauthorized, "sessão inválida ou expirada")
+				return
+			}
+			ctx := context.WithValue(r.Context(), userContextKey, user)
+			next(w, r.WithContext(ctx))
 			return
 		}
-		ctx := context.WithValue(r.Context(), userContextKey, user)
-		next(w, r.WithContext(ctx))
+		writeJSONError(w, http.StatusUnauthorized, "autenticação necessária")
 	}
 }
 

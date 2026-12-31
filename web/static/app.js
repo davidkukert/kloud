@@ -26,6 +26,8 @@ const state = {
   activeOrgId: localStorage.getItem('kloud-org-id') || '',
   paymentProvider: 'simulated',
   signupEnabled: true,
+  oidcOnly: false,
+  oidcProviderName: 'SSO',
   authMode: 'login', // login | register | forgot | reset
   resetToken: '',
   pendingInviteToken: '',
@@ -382,7 +384,9 @@ async function bootstrapSession() {
     if (verifyMessage) showAuthInfo(verifyMessage);
     else if (verifyErr) showAuthError(verifyErr);
     else if (state.pendingInviteToken) {
-      showAuthInfo('Entre ou crie sua conta para aceitar o convite da organização.');
+      showAuthInfo(state.oidcOnly
+        ? `Entre com ${state.oidcProviderName || 'SSO'} para aceitar o convite da organização.`
+        : 'Entre ou crie sua conta para aceitar o convite da organização.');
     }
   }
 }
@@ -441,6 +445,8 @@ function applySession(data) {
   state.region = data.region || 'us-east-1';
   state.websiteDomain = data.website_domain || '';
   state.paymentProvider = data.payment_provider || state.paymentProvider || 'simulated';
+  state.oidcOnly = !!data.oidc_only;
+  state.oidcProviderName = data.oidc_provider_name || state.oidcProviderName || 'SSO';
   if (data.signup_enabled !== undefined) {
     state.signupEnabled = !!data.signup_enabled;
   }
@@ -456,18 +462,33 @@ function applySession(data) {
   if (state.activeOrgId) localStorage.setItem('kloud-org-id', state.activeOrgId);
   populateOrgSwitcher();
 
+  const displayName = state.user.display_name || state.user.username || 'Usuário';
   el('sidebar-endpoint').textContent = state.s3PublicURL;
-  el('user-name').textContent = state.user.username;
+  el('user-name').textContent = displayName;
   el('user-role').textContent = state.user.role === 'admin' ? 'Administrador' : 'Usuário';
-  el('user-avatar').textContent = (state.user.username || 'U').slice(0, 1).toUpperCase();
+  el('user-avatar').textContent = displayName.slice(0, 1).toUpperCase();
+  el('security-2fa-btn')?.classList.toggle('hidden', state.oidcOnly);
 
   const isAdmin = state.user.role === 'admin';
   el('nav-users').classList.toggle('hidden', !isAdmin);
   el('nav-monitoring').classList.toggle('hidden', !isAdmin);
 
-  const showVerifyBanner = !state.user.email_verified && !state.verifyBannerDismissed;
+  const showVerifyBanner = !state.oidcOnly && !state.user.email_verified && !state.verifyBannerDismissed;
   el('email-verify-banner')?.classList.toggle('hidden', !showVerifyBanner);
 }
+
+const SSO_ERROR_MESSAGES = {
+  access_denied: 'O acesso foi negado ou cancelado no provedor de identidade.',
+  invalid_state: 'Sessão de autenticação expirada ou inválida. Tente entrar novamente.',
+  invalid_issuer: 'Resposta recebida de um emissor de identidade inválido.',
+  discovery: 'Não foi possível contactar o provedor de identidade agora. Tente novamente em instantes.',
+  token_exchange: 'Falha ao validar o código de autorização com o provedor de identidade.',
+  id_token: 'O token de identidade retornado é inválido ou não pôde ser verificado.',
+  nonce: 'Validação de segurança (nonce) falhou. Inicie o login novamente.',
+  userinfo: 'Não foi possível carregar os dados do seu perfil no provedor de identidade.',
+  account: 'Sua conta não está disponível ou foi desativada.',
+  session: 'Não foi possível criar sua sessão local. Tente novamente.',
+};
 
 async function showLogin(initialMode = 'login') {
   el('app-shell').classList.add('hidden');
@@ -477,27 +498,65 @@ async function showLogin(initialMode = 'login') {
   el('login-submit').textContent = 'Acessar console';
 
   const ssoBtn = el('login-sso-btn');
+  const ssoOnlyWrap = el('login-sso-only-wrap');
+  const ssoOnlyBtn = el('login-sso-only-btn');
+  let oidcEnabled = false;
+  state.oidcOnly = false;
+
   try {
     const prov = await apiRequest('/api/v1/auth/providers');
     state.signupEnabled = prov.signup_enabled !== false;
     state.paymentProvider = prov.payment_provider || 'simulated';
-    if (prov.oidc_enabled) {
-      ssoBtn.dataset.enabled = '1';
-      ssoBtn.textContent = `Entrar com ${prov.oidc_provider_name || 'SSO'}`;
-    } else {
-      ssoBtn.dataset.enabled = '';
-    }
+    oidcEnabled = !!prov.oidc_enabled;
+    state.oidcOnly = !!prov.oidc_only;
+    state.oidcProviderName = prov.oidc_provider_name || 'SSO';
   } catch {
-    ssoBtn.dataset.enabled = '';
+    oidcEnabled = false;
+    state.oidcOnly = false;
   }
 
-  const mode = (initialMode === 'register' && !state.signupEnabled) ? 'login' : initialMode;
-  setAuthMode(mode);
+  const oidcHref = state.pendingInviteToken
+    ? `/api/v1/auth/oidc/login?return_to=${encodeURIComponent(`/?invite_token=${state.pendingInviteToken}`)}`
+    : '/api/v1/auth/oidc/login';
+
+  if (oidcEnabled) {
+    ssoBtn.dataset.enabled = '1';
+    ssoBtn.href = oidcHref;
+    ssoBtn.textContent = `Entrar com ${state.oidcProviderName}`;
+    if (ssoOnlyBtn) {
+      ssoOnlyBtn.href = oidcHref;
+      ssoOnlyBtn.textContent = `Entrar com ${state.oidcProviderName}`;
+    }
+  } else {
+    ssoBtn.dataset.enabled = '';
+    ssoBtn.href = '/api/v1/auth/oidc/login';
+    if (ssoOnlyBtn) ssoOnlyBtn.href = '/api/v1/auth/oidc/login';
+  }
+
+  if (state.oidcOnly) {
+    el('login-error')?.classList.add('hidden');
+    el('login-info')?.classList.add('hidden');
+    el('auth-tabs')?.classList.add('hidden');
+    el('login-form')?.classList.add('hidden');
+    el('register-form')?.classList.add('hidden');
+    el('forgot-form')?.classList.add('hidden');
+    el('reset-form')?.classList.add('hidden');
+    el('login-sso-wrap')?.classList.add('hidden');
+    ssoOnlyWrap?.classList.remove('hidden');
+    const heading = el('login-heading');
+    const sub = el('login-subtitle');
+    if (heading) heading.textContent = 'Entrar no Console';
+    if (sub) sub.textContent = `Acesso autenticado via ${state.oidcProviderName}.`;
+  } else {
+    ssoOnlyWrap?.classList.add('hidden');
+    const mode = (initialMode === 'register' && !state.signupEnabled) ? 'login' : initialMode;
+    setAuthMode(mode);
+  }
 
   const params = new URLSearchParams(window.location.search);
   const ssoErr = params.get('sso_error');
   if (ssoErr) {
-    showAuthError(`Falha no login SSO (${ssoErr}).`);
+    showAuthError(SSO_ERROR_MESSAGES[ssoErr] || `Falha no login via ${state.oidcProviderName} (${ssoErr}).`);
   }
 }
 
@@ -635,8 +694,10 @@ async function onResetSubmit(e) {
 }
 
 async function onLogout() {
+  let logoutURL = '';
   try {
-    await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+    const res = await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+    logoutURL = res?.logout_url || '';
   } catch {}
   stopMigrationsPolling();
   setActiveOrgId('');
@@ -648,6 +709,10 @@ async function onLogout() {
   state.verifyBannerDismissed = false;
   closeDrawer();
   closeModal();
+  if (logoutURL) {
+    window.location.assign(logoutURL);
+    return;
+  }
   showLogin('login');
 }
 

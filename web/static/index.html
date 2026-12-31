@@ -92,6 +92,11 @@
         <button id="back-to-login-from-reset" type="button" class="btn-link">Voltar ao login</button>
       </form>
 
+      <div id="login-sso-only-wrap" class="form-stack hidden">
+        <a id="login-sso-only-btn" href="/api/v1/auth/oidc/login" class="btn btn-primary btn-block" style="text-decoration:none;text-align:center;">Entrar com Tifaages</a>
+        <p class="field-hint" style="margin:2px 0 0;text-align:center;">Sua conta, senha, 2FA e recuperação são gerenciados pelo provedor de identidade.</p>
+      </div>
+
       <div id="login-sso-wrap" class="sso-divider hidden">
         <span class="sso-divider-text">ou</span>
         <a id="login-sso-btn" href="/api/v1/auth/oidc/login" class="btn btn-secondary btn-block" style="text-decoration:none;text-align:center;">Entrar com SSO</a>

@@ -20,7 +20,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, rawToken string, expire
 		Expires:  expiresAt,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   s.svc.Cfg.CookieSecure,
+		Secure:   s.isCookieSecure(),
 	})
 }
 
@@ -33,17 +33,24 @@ func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {
 	if s.payments != nil {
 		payProvider = s.payments.ActiveProvider()
 	}
+	oidcOnly := s.svc.Cfg.OIDCOnlyMode()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"oidc_enabled":               s.svc.Cfg.OIDCEnabled(),
+		"oidc_only":                  oidcOnly,
+		"local_auth_enabled":         !oidcOnly,
 		"oidc_provider_name":         s.svc.Cfg.OIDCProviderName,
-		"signup_enabled":             s.svc.Cfg.SignupEnabled,
-		"require_email_verification": s.svc.Cfg.RequireEmailVerification,
+		"signup_enabled":             s.svc.Cfg.SignupEnabled && !oidcOnly,
+		"require_email_verification": s.svc.Cfg.RequireEmailVerification && !oidcOnly,
 		"payment_provider":           payProvider,
 		"mail_driver":                mailDriver,
 	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Cfg.OIDCOnlyMode() {
+		writeJSONError(w, http.StatusForbidden, "autenticação gerenciada pelo provedor de identidade (OIDC)")
+		return
+	}
 	var req struct {
 		Identifier string `json:"identifier"`
 		Username   string `json:"username"`
@@ -138,6 +145,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Cfg.OIDCOnlyMode() {
+		writeJSONError(w, http.StatusForbidden, "autenticação em duas etapas gerenciada pelo provedor de identidade (OIDC)")
+		return
+	}
 	user := currentUser(r)
 	if user.TOTPEnabled {
 		writeJSONError(w, http.StatusConflict, "2FA já está ativado nesta conta")
@@ -165,6 +176,10 @@ func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Cfg.OIDCOnlyMode() {
+		writeJSONError(w, http.StatusForbidden, "autenticação em duas etapas gerenciada pelo provedor de identidade (OIDC)")
+		return
+	}
 	user := currentUser(r)
 	var req struct {
 		Code string `json:"code"`
@@ -192,6 +207,10 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
+	if s.svc.Cfg.OIDCOnlyMode() {
+		writeJSONError(w, http.StatusForbidden, "autenticação em duas etapas gerenciada pelo provedor de identidade (OIDC)")
+		return
+	}
 	user := currentUser(r)
 	var req struct {
 		Password string `json:"password"`
@@ -230,8 +249,9 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	var idTokenEnc string
 	if token := extractSessionToken(r); token != "" {
-		_ = s.svc.Users.DeleteSession(r.Context(), crypto.HashToken(token))
+		idTokenEnc, _ = s.svc.Users.DeleteSessionReturningIDToken(r.Context(), crypto.HashToken(token))
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -240,9 +260,21 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   s.svc.Cfg.CookieSecure,
+		Secure:   s.isCookieSecure(),
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	logoutURL := ""
+	if s.svc.Cfg.OIDCEnabled() && (idTokenEnc != "" || s.svc.Cfg.OIDCOnlyMode()) {
+		logoutURL = s.buildOIDCLogoutURL(r.Context(), idTokenEnc)
+	}
+	accept := r.Header.Get("Accept")
+	if logoutURL != "" && strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json") {
+		http.Redirect(w, r, logoutURL, http.StatusSeeOther)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":     "ok",
+		"logout_url": logoutURL,
+	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +284,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.payments != nil {
 		payProvider = s.payments.ActiveProvider()
 	}
+	oidcOnly := s.svc.Cfg.OIDCOnlyMode()
 	resp := map[string]any{
 		"user":               user,
 		"s3_public_url":      s.svc.Cfg.S3PublicURL,
@@ -259,7 +292,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"region":             s.svc.Cfg.Region,
 		"s3_domain":          s.svc.Cfg.S3Domain,
 		"website_domain":     s.svc.Cfg.WebsiteDomain,
-		"signup_enabled":     s.svc.Cfg.SignupEnabled,
+		"oidc_enabled":       s.svc.Cfg.OIDCEnabled(),
+		"oidc_only":          oidcOnly,
+		"local_auth_enabled": !oidcOnly,
+		"oidc_provider_name": s.svc.Cfg.OIDCProviderName,
+		"signup_enabled":     s.svc.Cfg.SignupEnabled && !oidcOnly,
 		"payment_provider":   payProvider,
 		"active_org_id":      user.ID.String(),
 	}

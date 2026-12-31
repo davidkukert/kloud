@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/model"
@@ -57,10 +59,10 @@ func (r *UserRepo) CreateUser(ctx context.Context, u *model.User) error {
 		u.EmailVerifiedAt = &now
 	}
 	err := r.pool.QueryRow(ctx, `
-		INSERT INTO users (id, username, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes, totp_secret_enc, totp_enabled, oidc_subject)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO users (id, username, display_name, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes, totp_secret_enc, totp_enabled, oidc_subject)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING created_at, updated_at
-	`, u.ID, u.Username, u.Email, u.EmailVerified, u.EmailVerifiedAt, u.PasswordHash, u.Role, u.IsActive, u.QuotaBytes, u.TOTPSecretEnc, u.TOTPEnabled, u.OIDCSubject).Scan(&u.CreatedAt, &u.UpdatedAt)
+	`, u.ID, u.Username, u.DisplayName, u.Email, u.EmailVerified, u.EmailVerifiedAt, u.PasswordHash, u.Role, u.IsActive, u.QuotaBytes, u.TOTPSecretEnc, u.TOTPEnabled, u.OIDCSubject).Scan(&u.CreatedAt, &u.UpdatedAt)
 	if isUniqueViolation(err) {
 		return ErrAlreadyExists
 	}
@@ -70,7 +72,7 @@ func (r *UserRepo) CreateUser(ctx context.Context, u *model.User) error {
 func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		SELECT u.id, u.username, u.display_name, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
 		       COALESCE(agg.used_bytes, 0), u.totp_secret_enc, u.totp_enabled, u.oidc_subject,
 		       u.created_at, u.updated_at
 		FROM users u
@@ -81,7 +83,7 @@ func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, 
 			GROUP BY b.owner_id
 		) agg ON agg.owner_id = u.id
 		WHERE u.id = $1
-	`, id).Scan(&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
+	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -91,11 +93,11 @@ func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, 
 func (r *UserRepo) GetUserByUsernameOrEmail(ctx context.Context, identifier string) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, username, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes,
+		SELECT id, username, display_name, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes,
 		       totp_secret_enc, totp_enabled, oidc_subject, created_at, updated_at
 		FROM users
 		WHERE lower(username) = lower($1) OR lower(email) = lower($1)
-	`, identifier).Scan(&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
+	`, identifier).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -105,20 +107,74 @@ func (r *UserRepo) GetUserByUsernameOrEmail(ctx context.Context, identifier stri
 func (r *UserRepo) GetUserByOIDCSubject(ctx context.Context, sub string) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, username, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes,
+		SELECT id, username, display_name, email, email_verified, email_verified_at, password_hash, role, is_active, quota_bytes,
 		       totp_secret_enc, totp_enabled, oidc_subject, created_at, updated_at
 		FROM users
 		WHERE oidc_subject = $1 AND oidc_subject <> ''
-	`, sub).Scan(&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
+	`, sub).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return u, err
 }
 
+func (r *UserRepo) LinkUserOIDCSubject(ctx context.Context, userID uuid.UUID, sub string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE users
+		SET oidc_subject = $2, updated_at = NOW()
+		WHERE id = $1 AND oidc_subject = '' AND email_verified = true
+	`, userID, sub)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (r *UserRepo) SyncOIDCUserProfile(ctx context.Context, userID uuid.UUID, email, displayName, role string) (*model.User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	displayName = strings.TrimSpace(displayName)
+	if email != "" {
+		_, err := r.pool.Exec(ctx, `
+			UPDATE users
+			SET email = $2, email_verified = true, email_verified_at = COALESCE(email_verified_at, NOW()), updated_at = NOW()
+			WHERE id = $1 AND lower(email) <> $2
+		`, userID, email)
+		if isUniqueViolation(err) {
+			slog.Warn("oidc email sync skipped due to conflict", "user_id", userID, "email", email)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if role != "" {
+		if _, err := r.pool.Exec(ctx, `
+			UPDATE users
+			SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
+			    email_verified = true,
+			    email_verified_at = COALESCE(email_verified_at, NOW()),
+			    role = $3,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, userID, displayName, role); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := r.pool.Exec(ctx, `
+			UPDATE users
+			SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
+			    email_verified = true,
+			    email_verified_at = COALESCE(email_verified_at, NOW()),
+			    updated_at = NOW()
+			WHERE id = $1
+		`, userID, displayName); err != nil {
+			return nil, err
+		}
+	}
+	return r.GetUserByID(ctx, userID)
+}
+
 func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT u.id, u.username, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		SELECT u.id, u.username, u.display_name, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
 		       COALESCE(agg.used_bytes, 0), u.totp_secret_enc, u.totp_enabled, u.oidc_subject,
 		       u.created_at, u.updated_at
 		FROM users u
@@ -138,7 +194,7 @@ func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 	var users []model.User
 	for rows.Next() {
 		var u model.User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		users = append(users, u)
@@ -334,7 +390,7 @@ func (r *UserRepo) GetAccessKeyByKeyID(ctx context.Context, accessKeyID string) 
 		SELECT ak.id, ak.user_id, ak.org_id, ak.access_key_id, ak.secret_key_enc, ak.name, ak.is_active,
 		       ak.allowed_buckets, ak.allowed_prefix, ak.permissions, ak.expires_at,
 		       ak.last_used_at, ak.created_at,
-		       u.id, u.username, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		       u.id, u.username, u.display_name, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
 		       u.totp_secret_enc, u.totp_enabled, u.oidc_subject, u.created_at, u.updated_at
 		FROM access_keys ak
 		JOIN users u ON u.id = ak.user_id
@@ -343,7 +399,7 @@ func (r *UserRepo) GetAccessKeyByKeyID(ctx context.Context, accessKeyID string) 
 		&k.ID, &k.UserID, &k.OrgID, &k.AccessKeyID, &k.SecretKeyEnc, &k.Name, &k.IsActive,
 		&k.AllowedBuckets, &k.AllowedPrefix, &k.Permissions, &k.ExpiresAt,
 		&k.LastUsedAt, &k.CreatedAt,
-		&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes,
+		&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes,
 		&u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -466,22 +522,26 @@ func (r *UserRepo) DeleteAccessKey(ctx context.Context, id uuid.UUID) error {
 }
 
 func (r *UserRepo) CreateSession(ctx context.Context, tokenHash string, userID uuid.UUID, expiresAt time.Time) error {
+	return r.CreateSessionWithIDToken(ctx, tokenHash, userID, expiresAt, "")
+}
+
+func (r *UserRepo) CreateSessionWithIDToken(ctx context.Context, tokenHash string, userID uuid.UUID, expiresAt time.Time, oidcIDTokenEnc string) error {
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO sessions (token_hash, user_id, expires_at)
-		VALUES ($1, $2, $3)
-	`, tokenHash, userID, expiresAt)
+		INSERT INTO sessions (token_hash, user_id, expires_at, oidc_id_token_enc)
+		VALUES ($1, $2, $3, $4)
+	`, tokenHash, userID, expiresAt, oidcIDTokenEnc)
 	return err
 }
 
 func (r *UserRepo) GetSessionUser(ctx context.Context, tokenHash string) (*model.User, error) {
 	u := &model.User{}
 	err := r.pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
+		SELECT u.id, u.username, u.display_name, u.email, u.email_verified, u.email_verified_at, u.password_hash, u.role, u.is_active, u.quota_bytes,
 		       u.totp_secret_enc, u.totp_enabled, u.oidc_subject, u.created_at, u.updated_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.expires_at > NOW() AND u.is_active = true
-	`, tokenHash).Scan(&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes,
+	`, tokenHash).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes,
 		&u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -495,6 +555,17 @@ func (r *UserRepo) GetSessionUser(ctx context.Context, tokenHash string) (*model
 func (r *UserRepo) DeleteSession(ctx context.Context, tokenHash string) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, tokenHash)
 	return err
+}
+
+func (r *UserRepo) DeleteSessionReturningIDToken(ctx context.Context, tokenHash string) (string, error) {
+	var enc string
+	err := r.pool.QueryRow(ctx, `
+		DELETE FROM sessions WHERE token_hash = $1 RETURNING oidc_id_token_enc
+	`, tokenHash).Scan(&enc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return enc, err
 }
 
 func (r *UserRepo) DeleteUserSessions(ctx context.Context, userID uuid.UUID) error {

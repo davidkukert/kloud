@@ -4,14 +4,19 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
@@ -474,45 +479,249 @@ func TestConsole2FAAndLoginRateLimit(t *testing.T) {
 	_ = r4.Body.Close()
 }
 
-func TestConsoleOIDCSSO(t *testing.T) {
-	var idpURL string
-	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+type mockTifaagesUser struct {
+	sub           string
+	name          string
+	email         string
+	emailVerified bool
+	username      string
+	roles         []string
+	permissions   []string
+}
+
+type mockTifaagesIdP struct {
+	srv     *httptest.Server
+	privKey *rsa.PrivateKey
+	kid     string
+
+	mu            sync.Mutex
+	currentUser   mockTifaagesUser
+	lastChallenge string
+	lastNonce     string
+	lastRedirect  string
+	lastIDToken   string
+	lastAccess    string
+	tokens        map[string]mockTifaagesUser
+}
+
+func newMockTifaagesIdP(t *testing.T) *mockTifaagesIdP {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	m := &mockTifaagesIdP{
+		privKey: priv,
+		kid:     "tifaages-test-key-1",
+		tokens:  make(map[string]mockTifaagesUser),
+	}
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"issuer":                 idpURL,
-				"authorization_endpoint": idpURL + "/authorize",
-				"token_endpoint":         idpURL + "/token",
-				"userinfo_endpoint":      idpURL + "/userinfo",
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                      m.srv.URL,
+				"authorization_endpoint":                      m.srv.URL + "/authorize",
+				"token_endpoint":                              m.srv.URL + "/oauth/token",
+				"userinfo_endpoint":                           m.srv.URL + "/userinfo",
+				"jwks_uri":                                    m.srv.URL + "/keys",
+				"end_session_endpoint":                        m.srv.URL + "/end_session",
+				"id_token_signing_alg_values_supported":       []string{"RS256"},
+				"code_challenge_methods_supported":            []string{"S256"},
+				"authorization_response_iss_parameter_supported": true,
+				"token_endpoint_auth_methods_supported":       []string{"none", "client_secret_basic", "client_secret_post"},
 			})
-		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"access_token": "mock-access-token",
-				"token_type":   "Bearer",
+		case "/keys":
+			n := base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes())
+			e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes())
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": m.kid,
+					"n":   n,
+					"e":   e,
+				}},
 			})
-		case "/userinfo":
-			if r.Header.Get("Authorization") != "Bearer mock-access-token" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case "/oauth/token":
+			cid, csec, ok := r.BasicAuth()
+			if !ok || cid != "kloud-client" || csec != "kloud-secret" {
+				http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"sub":                "oidc-sub-123",
-				"email":              "sso.alice@test.local",
-				"preferred_username": "alice",
-				"name":               "Alice SSO",
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
+				return
+			}
+			verifier := r.FormValue("code_verifier")
+			sum := sha256.Sum256([]byte(verifier))
+			gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+			m.mu.Lock()
+			wantChallenge := m.lastChallenge
+			nonce := m.lastNonce
+			u := m.currentUser
+			m.mu.Unlock()
+
+			if verifier == "" || gotChallenge != wantChallenge {
+				http.Error(w, `{"error":"invalid_grant","error_description":"pkce mismatch"}`, http.StatusBadRequest)
+				return
+			}
+
+			now := time.Now()
+			// Tifaages spec: NO name/email/roles/permissions inside id_token.
+			idTok := m.signJWT(t, map[string]any{
+				"iss":   m.srv.URL,
+				"sub":   u.sub,
+				"aud":   "kloud-client",
+				"nonce": nonce,
+				"iat":   now.Unix(),
+				"exp":   now.Add(15 * time.Minute).Unix(),
 			})
+			// Tifaages spec: access_token carries aud=api:<client_id>, roles, permissions.
+			accessTok := m.signJWT(t, map[string]any{
+				"iss":         m.srv.URL,
+				"sub":         u.sub,
+				"aud":         "api:kloud-client",
+				"iat":         now.Unix(),
+				"exp":         now.Add(15 * time.Minute).Unix(),
+				"roles":       u.roles,
+				"permissions": u.permissions,
+			})
+			m.mu.Lock()
+			m.lastIDToken = idTok
+			m.lastAccess = accessTok
+			m.tokens[accessTok] = u
+			m.mu.Unlock()
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": accessTok,
+				"id_token":     idTok,
+				"token_type":   "Bearer",
+				"expires_in":   900,
+			})
+		case "/userinfo":
+			auth := r.Header.Get("Authorization")
+			if !strings.HasPrefix(auth, "Bearer ") {
+				http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
+				return
+			}
+			raw := strings.TrimPrefix(auth, "Bearer ")
+			m.mu.Lock()
+			u, ok := m.tokens[raw]
+			m.mu.Unlock()
+			if !ok {
+				http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":                u.sub,
+				"name":               u.name,
+				"email":              u.email,
+				"email_verified":     u.emailVerified,
+				"preferred_username": u.username,
+				"roles":              u.roles,
+				"permissions":        u.permissions,
+			})
+		case "/end_session":
+			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer idp.Close()
-	idpURL = idp.URL
+	t.Cleanup(m.srv.Close)
+	return m
+}
 
+func (m *mockTifaagesIdP) signJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	hdrJSON, _ := json.Marshal(map[string]string{
+		"alg": "RS256",
+		"typ": "JWT",
+		"kid": m.kid,
+	})
+	bodyJSON, _ := json.Marshal(claims)
+	unsigned := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(bodyJSON)
+	sum := sha256.Sum256([]byte(unsigned))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, m.privKey, stdcrypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatalf("rsa.SignPKCS1v15: %v", err)
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (m *mockTifaagesIdP) setUser(u mockTifaagesUser) {
+	m.mu.Lock()
+	m.currentUser = u
+	m.mu.Unlock()
+}
+
+func (m *mockTifaagesIdP) registerAccessToken(t *testing.T, u mockTifaagesUser, aud string, exp time.Time) string {
+	t.Helper()
+	tok := m.signJWT(t, map[string]any{
+		"iss":         m.srv.URL,
+		"sub":         u.sub,
+		"aud":         aud,
+		"iat":         time.Now().Add(-time.Minute).Unix(),
+		"exp":         exp.Unix(),
+		"roles":       u.roles,
+		"permissions": u.permissions,
+	})
+	m.mu.Lock()
+	m.tokens[tok] = u
+	m.mu.Unlock()
+	return tok
+}
+
+func (m *mockTifaagesIdP) loginViaOIDC(t *testing.T, client *http.Client, consoleURL, returnTo string) (string, *http.Response) {
+	t.Helper()
+	startURL := consoleURL + "/api/v1/auth/oidc/login"
+	if returnTo != "" {
+		startURL += "?return_to=" + url.QueryEscape(returnTo)
+	}
+	loginResp, err := client.Get(startURL)
+	if err != nil || loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("oidc login redirect failed: resp=%v err=%v", loginResp, err)
+	}
+	loc, err := url.Parse(loginResp.Header.Get("Location"))
+	_ = loginResp.Body.Close()
+	if err != nil {
+		t.Fatalf("parse redirect Location: %v", err)
+	}
+	q := loc.Query()
+	state := q.Get("state")
+	nonce := q.Get("nonce")
+	challenge := q.Get("code_challenge")
+	if state == "" || nonce == "" || challenge == "" || q.Get("code_challenge_method") != "S256" {
+		t.Fatalf("missing PKCE/nonce/state params in %s", loc.String())
+	}
+	if loc.Host != strings.TrimPrefix(m.srv.URL, "http://") {
+		t.Fatalf("unexpected authorize host: %s", loc.String())
+	}
+	m.mu.Lock()
+	m.lastChallenge = challenge
+	m.lastNonce = nonce
+	m.lastRedirect = q.Get("redirect_uri")
+	m.mu.Unlock()
+
+	cbURL := consoleURL + "/api/v1/auth/oidc/callback?code=authcode1&state=" + url.QueryEscape(state) + "&iss=" + url.QueryEscape(m.srv.URL)
+	cbResp, err := client.Get(cbURL)
+	if err != nil {
+		t.Fatalf("oidc callback error: %v", err)
+	}
+	return cbResp.Header.Get("Location"), cbResp
+}
+
+func TestConsoleOIDCSSO(t *testing.T) {
+	idp := newMockTifaagesIdP(t)
 	env := setupConsoleEnv(t, func(c *config.Config) {
-		c.OIDCIssuer = idp.URL
+		c.OIDCIssuer = idp.srv.URL
 		c.OIDCClientID = "kloud-client"
 		c.OIDCClientSecret = "kloud-secret"
-		c.OIDCProviderName = "MockIdP"
+		c.OIDCProviderName = "MockTifaages"
+		c.OIDCOnly = false
+		c.OIDCAdminPermission = "kloud:admin"
 	})
 
 	// Check /api/v1/auth/providers.
@@ -521,53 +730,366 @@ func TestConsoleOIDCSSO(t *testing.T) {
 		t.Fatalf("providers failed: %v", err)
 	}
 	var prov struct {
-		OIDCEnabled bool   `json:"oidc_enabled"`
-		Name        string `json:"oidc_provider_name"`
+		OIDCEnabled      bool   `json:"oidc_enabled"`
+		OIDCOnly         bool   `json:"oidc_only"`
+		LocalAuthEnabled bool   `json:"local_auth_enabled"`
+		Name             string `json:"oidc_provider_name"`
 	}
 	_ = json.NewDecoder(pResp.Body).Decode(&prov)
 	_ = pResp.Body.Close()
-	if !prov.OIDCEnabled || prov.Name != "MockIdP" {
+	if !prov.OIDCEnabled || prov.OIDCOnly || !prov.LocalAuthEnabled || prov.Name != "MockTifaages" {
 		t.Fatalf("unexpected providers: %+v", prov)
 	}
 
-	// Start OIDC login without following redirects so we can capture state cookie & query.
+	// 1. PKCE S256 + client_secret_basic + RS256 ID token + /userinfo login + return_to preservation.
+	idp.setUser(mockTifaagesUser{
+		sub:           "11111111-1111-1111-1111-111111111111",
+		name:          "Alice SSO",
+		email:         "sso.alice@test.local",
+		emailVerified: true,
+		username:      "alice",
+		roles:         []string{"member"},
+		permissions:   []string{"kloud:read"},
+	})
 	jar, _ := cookiejar.New(nil)
 	noRedir := &http.Client{
-		Jar: jar,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Jar:           jar,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	loginResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/login")
-	if err != nil || loginResp.StatusCode != http.StatusFound {
-		t.Fatalf("oidc login redirect failed: resp=%v err=%v", loginResp, err)
-	}
-	loc, _ := url.Parse(loginResp.Header.Get("Location"))
-	_ = loginResp.Body.Close()
-	state := loc.Query().Get("state")
-	if state == "" || loc.Host != strings.TrimPrefix(idp.URL, "http://") {
-		t.Fatalf("unexpected oidc redirect location: %s", loc.String())
-	}
-
-	// Complete callback.
-	cbResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?code=authcode1&state=" + url.QueryEscape(state))
-	if err != nil || cbResp.StatusCode != http.StatusFound || cbResp.Header.Get("Location") != "/" {
-		t.Fatalf("oidc callback failed: status=%v loc=%s err=%v", cbResp.StatusCode, cbResp.Header.Get("Location"), err)
-	}
+	gotLoc, cbResp := idp.loginViaOIDC(t, noRedir, env.consoleSrv.URL, "/?view=buckets")
 	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusFound || gotLoc != "/?view=buckets" {
+		t.Fatalf("oidc callback failed: status=%d loc=%s", cbResp.StatusCode, gotLoc)
+	}
+	idp.mu.Lock()
+	gotRedirectURI := idp.lastRedirect
+	lastIDToken := idp.lastIDToken
+	idp.mu.Unlock()
+	if gotRedirectURI != env.svc.Cfg.ConsolePublicURL+"/api/v1/auth/oidc/callback" {
+		t.Fatalf("unexpected redirect_uri sent to IdP: %s", gotRedirectURI)
+	}
 
-	// Session cookie should now authenticate /api/v1/auth/me as auto-provisioned alice.
-	meResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/me")
-	if err != nil || meResp.StatusCode != http.StatusOK {
-		t.Fatalf("/me after OIDC failed: status=%v err=%v", meResp.StatusCode, err)
+	fetchMe := func(c *http.Client) model.User {
+		t.Helper()
+		meResp, err := c.Get(env.consoleSrv.URL + "/api/v1/auth/me")
+		if err != nil || meResp.StatusCode != http.StatusOK {
+			t.Fatalf("/me failed: resp=%v err=%v", meResp, err)
+		}
+		var meData struct {
+			User model.User `json:"user"`
+		}
+		_ = json.NewDecoder(meResp.Body).Decode(&meData)
+		_ = meResp.Body.Close()
+		return meData.User
+	}
+
+	alice := fetchMe(noRedir)
+	if alice.Username != "alice" || alice.DisplayName != "Alice SSO" || alice.Email != "sso.alice@test.local" || alice.Role != model.RoleUser {
+		t.Fatalf("unexpected OIDC user: %+v", alice)
+	}
+	uResp, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/users")
+	if uResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/v1/users for regular OIDC user, got %d", uResp.StatusCode)
+	}
+	_ = uResp.Body.Close()
+
+	// 2. Permission kloud:admin promotes user; removing it demotes user.
+	idp.setUser(mockTifaagesUser{
+		sub:           "11111111-1111-1111-1111-111111111111",
+		name:          "Alice Admin",
+		email:         "sso.alice@test.local",
+		emailVerified: true,
+		username:      "alice",
+		roles:         []string{"admin"},
+		permissions:   []string{"kloud:admin"},
+	})
+	_, cb2 := idp.loginViaOIDC(t, noRedir, env.consoleSrv.URL, "")
+	_ = cb2.Body.Close()
+	alice = fetchMe(noRedir)
+	if alice.Role != model.RoleAdmin || alice.DisplayName != "Alice Admin" {
+		t.Fatalf("expected promoted admin Alice Admin, got %+v", alice)
+	}
+	uResp2, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/users")
+	if uResp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/users after kloud:admin promotion, got %d", uResp2.StatusCode)
+	}
+	_ = uResp2.Body.Close()
+
+	idp.setUser(mockTifaagesUser{
+		sub:           "11111111-1111-1111-1111-111111111111",
+		name:          "Alice Member",
+		email:         "sso.alice@test.local",
+		emailVerified: true,
+		username:      "alice",
+		roles:         []string{"member"},
+		permissions:   []string{},
+	})
+	_, cb3 := idp.loginViaOIDC(t, noRedir, env.consoleSrv.URL, "")
+	_ = cb3.Body.Close()
+	alice = fetchMe(noRedir)
+	if alice.Role != model.RoleUser {
+		t.Fatalf("expected demoted user role, got %+v", alice)
+	}
+	uResp3, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/users")
+	if uResp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/v1/users after kloud:admin removal, got %d", uResp3.StatusCode)
+	}
+	_ = uResp3.Body.Close()
+
+	// 3. Logout deletes DB session and returns /end_session URL with id_token_hint.
+	outResp, err := noRedir.Post(env.consoleSrv.URL+"/api/v1/auth/logout", "application/json", nil)
+	if err != nil || outResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout failed: resp=%v err=%v", outResp, err)
+	}
+	var outData struct {
+		Status    string `json:"status"`
+		LogoutURL string `json:"logout_url"`
+	}
+	_ = json.NewDecoder(outResp.Body).Decode(&outData)
+	_ = outResp.Body.Close()
+	logoutParsed, err := url.Parse(outData.LogoutURL)
+	if err != nil || !strings.HasPrefix(outData.LogoutURL, idp.srv.URL+"/end_session?") {
+		t.Fatalf("unexpected logout_url: %q err=%v", outData.LogoutURL, err)
+	}
+	if logoutParsed.Query().Get("client_id") != "kloud-client" ||
+		logoutParsed.Query().Get("post_logout_redirect_uri") != env.svc.Cfg.ConsolePublicURL+"/" ||
+		logoutParsed.Query().Get("id_token_hint") == "" ||
+		lastIDToken == "" {
+		t.Fatalf("incomplete end_session query: %s", outData.LogoutURL)
+	}
+	meAfterOut, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/me")
+	if meAfterOut.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", meAfterOut.StatusCode)
+	}
+	_ = meAfterOut.Body.Close()
+
+	// 4. Safe one-time email linking vs unverified non-hijack.
+	ctx := context.Background()
+	verifiedLocal := &model.User{
+		Username:      "localver",
+		Email:         "verified@test.local",
+		EmailVerified: true,
+		PasswordHash:  "x",
+		Role:          model.RoleUser,
+		IsActive:      true,
+	}
+	if err := env.svc.Users.CreateUser(ctx, verifiedLocal); err != nil {
+		t.Fatalf("create verifiedLocal: %v", err)
+	}
+	unverifiedLocal := &model.User{
+		Username:      "localunver",
+		Email:         "unverified@test.local",
+		EmailVerified: false,
+		PasswordHash:  "x",
+		Role:          model.RoleUser,
+		IsActive:      true,
+	}
+	if err := env.svc.Users.CreateUser(ctx, unverifiedLocal); err != nil {
+		t.Fatalf("create unverifiedLocal: %v", err)
+	}
+
+	// Verified <-> verified links to existing user ID.
+	idp.setUser(mockTifaagesUser{
+		sub:           "22222222-2222-2222-2222-222222222222",
+		name:          "Verified Local",
+		email:         "verified@test.local",
+		emailVerified: true,
+		username:      "localver",
+	})
+	verJar, _ := cookiejar.New(nil)
+	verClient := &http.Client{Jar: verJar, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	locVer, cbVer := idp.loginViaOIDC(t, verClient, env.consoleSrv.URL, "")
+	_ = cbVer.Body.Close()
+	if locVer != "/" {
+		t.Fatalf("expected verified email linking to succeed, got loc=%s", locVer)
+	}
+	linkedUser := fetchMe(verClient)
+	if linkedUser.ID != verifiedLocal.ID {
+		t.Fatalf("expected safe link to existing ID %s, got %s", verifiedLocal.ID, linkedUser.ID)
+	}
+
+	// IdP verified <-> local unverified MUST be rejected (no hijack).
+	idp.setUser(mockTifaagesUser{
+		sub:           "33333333-3333-3333-3333-333333333333",
+		name:          "Hijack Attempt",
+		email:         "unverified@test.local",
+		emailVerified: true,
+		username:      "hijack",
+	})
+	hijackJar, _ := cookiejar.New(nil)
+	hijackClient := &http.Client{Jar: hijackJar, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	locHijack, cbHijack := idp.loginViaOIDC(t, hijackClient, env.consoleSrv.URL, "")
+	_ = cbHijack.Body.Close()
+	if locHijack != "/?sso_error=account" {
+		t.Fatalf("expected unverified local account collision to be rejected, got loc=%s", locHijack)
+	}
+	reloadedUnver, _ := env.svc.Users.GetUserByID(ctx, unverifiedLocal.ID)
+	if reloadedUnver.OIDCSubject != "" {
+		t.Fatalf("unverified local account must not be linked, got sub=%q", reloadedUnver.OIDCSubject)
+	}
+
+	// 5. Error & security checks: invalid state, ?error=access_denied, wrong iss.
+	badStateResp, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?code=x&state=wrong")
+	_ = badStateResp.Body.Close()
+	if badStateResp.Header.Get("Location") != "/?sso_error=invalid_state" {
+		t.Fatalf("expected invalid_state redirect, got %s", badStateResp.Header.Get("Location"))
+	}
+	deniedResp, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?error=access_denied")
+	_ = deniedResp.Body.Close()
+	if deniedResp.Header.Get("Location") != "/?sso_error=access_denied" {
+		t.Fatalf("expected access_denied redirect, got %s", deniedResp.Header.Get("Location"))
+	}
+	// Start flow to get valid cookie, then tamper with iss.
+	startResp, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/login")
+	startLoc, _ := url.Parse(startResp.Header.Get("Location"))
+	_ = startResp.Body.Close()
+	badIssResp, _ := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?code=x&state=" + url.QueryEscape(startLoc.Query().Get("state")) + "&iss=https://evil.example")
+	_ = badIssResp.Body.Close()
+	if badIssResp.Header.Get("Location") != "/?sso_error=invalid_issuer" {
+		t.Fatalf("expected invalid_issuer redirect, got %s", badIssResp.Header.Get("Location"))
+	}
+}
+
+func TestConsoleOIDCOnlyAndBearerJWT(t *testing.T) {
+	idp := newMockTifaagesIdP(t)
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.OIDCIssuer = idp.srv.URL
+		c.OIDCClientID = "kloud-client"
+		c.OIDCClientSecret = "kloud-secret"
+		c.OIDCProviderName = "Tifaages"
+		c.OIDCOnly = true
+		c.OIDCAdminPermission = "kloud:admin"
+	})
+
+	// Providers reflect exclusive OIDC mode.
+	pResp, err := http.Get(env.consoleSrv.URL + "/api/v1/auth/providers")
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("providers failed: %v", err)
+	}
+	var prov struct {
+		OIDCEnabled      bool `json:"oidc_enabled"`
+		OIDCOnly         bool `json:"oidc_only"`
+		LocalAuthEnabled bool `json:"local_auth_enabled"`
+		SignupEnabled    bool `json:"signup_enabled"`
+		RequireVerify    bool `json:"require_email_verification"`
+	}
+	_ = json.NewDecoder(pResp.Body).Decode(&prov)
+	_ = pResp.Body.Close()
+	if !prov.OIDCEnabled || !prov.OIDCOnly || prov.LocalAuthEnabled || prov.SignupEnabled || prov.RequireVerify {
+		t.Fatalf("unexpected OIDC-only providers payload: %+v", prov)
+	}
+
+	// Local auth and self-service endpoints blocked with 403.
+	blockedPaths := []string{
+		"/api/v1/auth/login",
+		"/api/v1/auth/register",
+		"/api/v1/auth/forgot-password",
+		"/api/v1/auth/reset-password",
+		"/api/v1/auth/verify-email",
+		"/api/v1/auth/resend-verification",
+	}
+	for _, p := range blockedPaths {
+		r, err := http.Post(env.consoleSrv.URL+p, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", p, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s in OIDC-only mode, got %d", p, r.StatusCode)
+		}
+	}
+
+	// Helper to perform Bearer requests.
+	doBearer := func(method, path, tok string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, env.consoleSrv.URL+path, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
+	}
+
+	apiUser := mockTifaagesUser{
+		sub:           "44444444-4444-4444-4444-444444444444",
+		name:          "API Member",
+		email:         "api.member@test.local",
+		emailVerified: true,
+		username:      "apimember",
+		roles:         []string{"member"},
+		permissions:   []string{"kloud:read"},
+	}
+
+	// Missing Bearer -> 401.
+	rMissing := doBearer(http.MethodGet, "/api/v1/auth/me", "")
+	_ = rMissing.Body.Close()
+	if rMissing.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on missing bearer, got %d", rMissing.StatusCode)
+	}
+
+	// ID token (aud=kloud-client) MUST be rejected as Bearer on API.
+	idTok := idp.registerAccessToken(t, apiUser, "kloud-client", time.Now().Add(10*time.Minute))
+	rID := doBearer(http.MethodGet, "/api/v1/auth/me", idTok)
+	_ = rID.Body.Close()
+	if rID.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(rID.Header.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("expected 401 + WWW-Authenticate: Bearer for ID token, got %d %q", rID.StatusCode, rID.Header.Get("WWW-Authenticate"))
+	}
+
+	// Expired access token -> 401 + WWW-Authenticate.
+	expTok := idp.registerAccessToken(t, apiUser, "api:kloud-client", time.Now().Add(-5*time.Minute))
+	rExp := doBearer(http.MethodGet, "/api/v1/auth/me", expTok)
+	_ = rExp.Body.Close()
+	if rExp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(rExp.Header.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("expected 401 + WWW-Authenticate: Bearer for expired token, got %d %q", rExp.StatusCode, rExp.Header.Get("WWW-Authenticate"))
+	}
+
+	// Wrong audience -> 401 + WWW-Authenticate.
+	wrongAudTok := idp.registerAccessToken(t, apiUser, "api:other-app", time.Now().Add(10*time.Minute))
+	rAud := doBearer(http.MethodGet, "/api/v1/auth/me", wrongAudTok)
+	_ = rAud.Body.Close()
+	if rAud.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(rAud.Header.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("expected 401 + WWW-Authenticate: Bearer for wrong aud, got %d %q", rAud.StatusCode, rAud.Header.Get("WWW-Authenticate"))
+	}
+
+	// Valid access token without kloud:admin -> 200 on /me, 403 on /users and /2fa/setup.
+	validTok := idp.registerAccessToken(t, apiUser, "api:kloud-client", time.Now().Add(10*time.Minute))
+	rMe := doBearer(http.MethodGet, "/api/v1/auth/me", validTok)
+	if rMe.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /me with valid access token, got %d", rMe.StatusCode)
 	}
 	var meData struct {
-		User model.User `json:"user"`
+		OIDCOnly bool       `json:"oidc_only"`
+		User     model.User `json:"user"`
 	}
-	_ = json.NewDecoder(meResp.Body).Decode(&meData)
-	_ = meResp.Body.Close()
-	if meData.User.Username != "alice" || meData.User.Email != "sso.alice@test.local" {
-		t.Fatalf("unexpected OIDC user: %+v", meData.User)
+	_ = json.NewDecoder(rMe.Body).Decode(&meData)
+	_ = rMe.Body.Close()
+	if !meData.OIDCOnly || meData.User.DisplayName != "API Member" || meData.User.Role != model.RoleUser {
+		t.Fatalf("unexpected /me payload for bearer user: %+v", meData)
+	}
+
+	rUsers := doBearer(http.MethodGet, "/api/v1/users", validTok)
+	_ = rUsers.Body.Close()
+	if rUsers.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/v1/users for non-admin bearer, got %d", rUsers.StatusCode)
+	}
+
+	r2FA := doBearer(http.MethodPost, "/api/v1/auth/2fa/setup", validTok)
+	_ = r2FA.Body.Close()
+	if r2FA.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/v1/auth/2fa/setup in OIDC-only mode, got %d", r2FA.StatusCode)
+	}
+
+	// Valid access token with kloud:admin -> syncs role to admin and allows /api/v1/users.
+	adminUser := apiUser
+	adminUser.permissions = []string{"kloud:admin"}
+	adminTok := idp.registerAccessToken(t, adminUser, "api:kloud-client", time.Now().Add(10*time.Minute))
+	rAdminUsers := doBearer(http.MethodGet, "/api/v1/users", adminTok)
+	_ = rAdminUsers.Body.Close()
+	if rAdminUsers.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/users with kloud:admin bearer, got %d", rAdminUsers.StatusCode)
 	}
 }
 

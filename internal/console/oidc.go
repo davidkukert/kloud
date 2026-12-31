@@ -2,80 +2,150 @@ package console
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/subtle"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/oauth2"
 )
 
 const oidcStateCookieName = "kloud_oidc_state"
 
-type oidcDiscovery struct {
-	Issuer                string
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	UserinfoEndpoint      string `json:"userinfo_endpoint"`
-	fetchedAt             time.Time
+type oidcRuntime struct {
+	issuer             string
+	clientID           string
+	audience           string
+	provider           *oidc.Provider
+	oauth2Conf         oauth2.Config
+	idVerifier         *oidc.IDTokenVerifier
+	accessVerifier     *oidc.IDTokenVerifier
+	endSessionEndpoint string
+	httpClient         *http.Client
+}
+
+type oidcUserClaims struct {
+	Sub               string   `json:"sub"`
+	Name              string   `json:"name"`
+	Email             string   `json:"email"`
+	EmailVerified     bool     `json:"email_verified"`
+	PreferredUsername string   `json:"preferred_username"`
+	Roles             []string `json:"roles"`
+	Permissions       []string `json:"permissions"`
 }
 
 var oidcUsernameSanitizeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 
-func (s *Server) getOIDCDiscovery(ctx context.Context) (*oidcDiscovery, error) {
-	issuer := s.svc.Cfg.OIDCIssuer
-	s.oidcMu.Lock()
-	if s.oidcDisc != nil && s.oidcDisc.Issuer == issuer && time.Since(s.oidcDisc.fetchedAt) < time.Hour {
-		d := s.oidcDisc
-		s.oidcMu.Unlock()
-		return d, nil
-	}
-	s.oidcMu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer+"/.well-known/openid-configuration", nil)
-	if err != nil {
-		return nil, err
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("oidc discovery returned %d", resp.StatusCode)
-	}
-	var disc oidcDiscovery
-	if err := json.NewDecoder(resp.Body).Decode(&disc); err != nil {
-		return nil, err
-	}
-	if disc.AuthorizationEndpoint == "" || disc.TokenEndpoint == "" || disc.UserinfoEndpoint == "" {
-		return nil, fmt.Errorf("incomplete oidc discovery document")
-	}
-	disc.Issuer = issuer
-	disc.fetchedAt = time.Now()
-
-	s.oidcMu.Lock()
-	s.oidcDisc = &disc
-	s.oidcMu.Unlock()
-	return &disc, nil
+func (s *Server) isCookieSecure() bool {
+	return s.svc.Cfg.CookieSecure || strings.HasPrefix(strings.ToLower(s.svc.Cfg.ConsolePublicURL), "https://")
 }
 
-func (s *Server) oidcRedirectURI(r *http.Request) string {
-	if s.svc.Cfg.OIDCRedirectURL != "" {
-		return s.svc.Cfg.OIDCRedirectURL
+func sanitizeReturnTo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "/"
 	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
+	if strings.ContainsAny(raw, "\r\n\\") {
+		return "/"
 	}
-	return fmt.Sprintf("%s://%s/api/v1/auth/oidc/callback", scheme, r.Host)
+	return raw
+}
+
+func (s *Server) getOIDCRuntime(ctx context.Context) (*oidcRuntime, error) {
+	issuer := s.svc.Cfg.OIDCIssuer
+	clientID := s.svc.Cfg.OIDCClientID
+	audience := s.svc.Cfg.OIDCEffectiveAudience()
+
+	s.oidcMu.Lock()
+	if s.oidcRT != nil && s.oidcRT.issuer == issuer && s.oidcRT.clientID == clientID && s.oidcRT.audience == audience {
+		rt := s.oidcRT
+		s.oidcMu.Unlock()
+		return rt, nil
+	}
+	s.oidcMu.Unlock()
+
+	httpClient := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	oidcCtx := oidc.ClientContext(ctx, httpClient)
+	provider, err := oidc.NewProvider(oidcCtx, issuer)
+	if err != nil {
+		return nil, fmt.Errorf("oidc discovery failed: %w", err)
+	}
+	var extra struct {
+		EndSessionEndpoint string `json:"end_session_endpoint"`
+	}
+	_ = provider.Claims(&extra)
+
+	endpoint := provider.Endpoint()
+	endpoint.AuthStyle = oauth2.AuthStyleInHeader
+
+	rt := &oidcRuntime{
+		issuer:   issuer,
+		clientID: clientID,
+		audience: audience,
+		provider: provider,
+		oauth2Conf: oauth2.Config{
+			ClientID:     clientID,
+			ClientSecret: s.svc.Cfg.OIDCClientSecret,
+			Endpoint:     endpoint,
+			RedirectURL:  s.svc.Cfg.OIDCEffectiveRedirectURL(),
+			Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
+		},
+		idVerifier: provider.Verifier(&oidc.Config{
+			ClientID:             clientID,
+			SupportedSigningAlgs: []string{oidc.RS256},
+		}),
+		accessVerifier: provider.Verifier(&oidc.Config{
+			ClientID:             audience,
+			SupportedSigningAlgs: []string{oidc.RS256},
+		}),
+		endSessionEndpoint: extra.EndSessionEndpoint,
+		httpClient:         httpClient,
+	}
+
+	s.oidcMu.Lock()
+	s.oidcRT = rt
+	s.oidcMu.Unlock()
+	return rt, nil
+}
+
+func (s *Server) oidcMappedRole(permissions []string) string {
+	adminPerm := s.svc.Cfg.OIDCAdminPermission
+	if adminPerm == "" {
+		return ""
+	}
+	if slices.Contains(permissions, adminPerm) {
+		return model.RoleAdmin
+	}
+	return model.RoleUser
+}
+
+func (s *Server) clearOIDCStateCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isCookieSecure(),
+	})
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
@@ -83,9 +153,10 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "SSO / OIDC não está configurado")
 		return
 	}
-	disc, err := s.getOIDCDiscovery(r.Context())
+	rt, err := s.getOIDCRuntime(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "falha ao consultar provedor OIDC: "+err.Error())
+		slog.Warn("falha na descoberta OIDC", "issuer", s.svc.Cfg.OIDCIssuer, "err", err)
+		http.Redirect(w, r, "/?sso_error=discovery", http.StatusFound)
 		return
 	}
 	state, err := crypto.GenerateToken()
@@ -93,29 +164,41 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar state OIDC")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     oidcStateCookieName,
-		Value:    state,
-		Path:     "/api/v1/auth/oidc",
-		MaxAge:   600,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   s.svc.Cfg.CookieSecure,
-	})
-
-	u, err := url.Parse(disc.AuthorizationEndpoint)
+	nonce, err := crypto.GenerateToken()
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "authorization_endpoint inválido")
+		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar nonce OIDC")
 		return
 	}
-	q := u.Query()
-	q.Set("response_type", "code")
-	q.Set("client_id", s.svc.Cfg.OIDCClientID)
-	q.Set("redirect_uri", s.oidcRedirectURI(r))
-	q.Set("scope", "openid profile email")
-	q.Set("state", state)
-	u.RawQuery = q.Encode()
-	http.Redirect(w, r, u.String(), http.StatusFound)
+	pkce := oauth2.GenerateVerifier()
+	returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
+
+	saved := url.Values{
+		"state":     {state},
+		"nonce":     {nonce},
+		"pkce":      {pkce},
+		"return_to": {returnTo},
+	}.Encode()
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    saved,
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   3600,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isCookieSecure(),
+	})
+
+	opts := []oauth2.AuthCodeOption{
+		oidc.Nonce(nonce),
+		oauth2.S256ChallengeOption(pkce),
+	}
+	if r.URL.Query().Get("prompt") == "login" {
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"))
+	}
+	if hint := strings.TrimSpace(r.URL.Query().Get("login_hint")); hint != "" {
+		opts = append(opts, oauth2.SetAuthURLParam("login_hint", hint))
+	}
+	http.Redirect(w, r, rt.oauth2Conf.AuthCodeURL(state, opts...), http.StatusFound)
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
@@ -124,114 +207,249 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stateCookie, err := r.Cookie(oidcStateCookieName)
-	http.SetCookie(w, &http.Cookie{
-		Name:     oidcStateCookieName,
-		Value:    "",
-		Path:     "/api/v1/auth/oidc",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   s.svc.Cfg.CookieSecure,
-	})
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
-	if err != nil || state == "" || stateCookie.Value != state || code == "" {
+	s.clearOIDCStateCookie(w)
+
+	if errCode := strings.TrimSpace(r.URL.Query().Get("error")); errCode != "" {
+		http.Redirect(w, r, "/?sso_error="+url.QueryEscape(errCode), http.StatusFound)
+		return
+	}
+	if err != nil || stateCookie.Value == "" {
 		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
 		return
 	}
-
-	disc, err := s.getOIDCDiscovery(r.Context())
+	saved, err := url.ParseQuery(stateCookie.Value)
 	if err != nil {
+		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
+		return
+	}
+	state := saved.Get("state")
+	nonce := saved.Get("nonce")
+	pkce := saved.Get("pkce")
+	returnTo := sanitizeReturnTo(saved.Get("return_to"))
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	gotState := r.URL.Query().Get("state")
+
+	if state == "" || nonce == "" || pkce == "" || code == "" ||
+		subtle.ConstantTimeCompare([]byte(state), []byte(gotState)) != 1 {
+		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
+		return
+	}
+	if issParam := r.URL.Query().Get("iss"); issParam != "" && issParam != s.svc.Cfg.OIDCIssuer {
+		http.Redirect(w, r, "/?sso_error=invalid_issuer", http.StatusFound)
+		return
+	}
+
+	rt, err := s.getOIDCRuntime(r.Context())
+	if err != nil {
+		slog.Warn("oidc callback discovery error", "err", err)
 		http.Redirect(w, r, "/?sso_error=discovery", http.StatusFound)
 		return
 	}
+	oidcCtx := oidc.ClientContext(r.Context(), rt.httpClient)
 
-	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {s.oidcRedirectURI(r)},
-		"client_id":     {s.svc.Cfg.OIDCClientID},
-		"client_secret": {s.svc.Cfg.OIDCClientSecret},
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	tokenReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, disc.TokenEndpoint, strings.NewReader(form.Encode()))
-	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokenReq.Header.Set("Accept", "application/json")
-	tokenResp, err := client.Do(tokenReq)
+	token, err := rt.oauth2Conf.Exchange(oidcCtx, code, oauth2.VerifierOption(pkce))
 	if err != nil {
+		slog.Warn("oidc token exchange error", "err", err)
 		http.Redirect(w, r, "/?sso_error=token_exchange", http.StatusFound)
 		return
 	}
-	defer tokenResp.Body.Close()
-	if tokenResp.StatusCode != http.StatusOK {
-		http.Redirect(w, r, "/?sso_error=token_status", http.StatusFound)
+	rawIDToken, ok := token.Extra("id_token").(string)
+	if !ok || rawIDToken == "" {
+		http.Redirect(w, r, "/?sso_error=id_token", http.StatusFound)
 		return
 	}
-	var tokenPayload struct {
-		AccessToken string `json:"access_token"`
+	idToken, err := rt.idVerifier.Verify(oidcCtx, rawIDToken)
+	if err != nil {
+		slog.Warn("oidc id_token verify error", "err", err)
+		http.Redirect(w, r, "/?sso_error=id_token", http.StatusFound)
+		return
 	}
-	if err := json.NewDecoder(tokenResp.Body).Decode(&tokenPayload); err != nil || tokenPayload.AccessToken == "" {
-		http.Redirect(w, r, "/?sso_error=token_parse", http.StatusFound)
+	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(nonce)) != 1 {
+		http.Redirect(w, r, "/?sso_error=nonce", http.StatusFound)
 		return
 	}
 
-	uiReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, disc.UserinfoEndpoint, nil)
-	uiReq.Header.Set("Authorization", "Bearer "+tokenPayload.AccessToken)
-	uiResp, err := client.Do(uiReq)
-	if err != nil {
+	ui, err := rt.provider.UserInfo(oidcCtx, oauth2.StaticTokenSource(token))
+	if err != nil || ui.Subject == "" || ui.Subject != idToken.Subject {
+		slog.Warn("oidc userinfo error", "err", err)
 		http.Redirect(w, r, "/?sso_error=userinfo", http.StatusFound)
 		return
 	}
-	defer uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK {
-		http.Redirect(w, r, "/?sso_error=userinfo_status", http.StatusFound)
+	claims := oidcUserClaims{
+		Sub:           ui.Subject,
+		Email:         ui.Email,
+		EmailVerified: ui.EmailVerified,
+	}
+	if err := ui.Claims(&claims); err != nil {
+		slog.Warn("oidc userinfo claims decode error", "err", err)
+		http.Redirect(w, r, "/?sso_error=userinfo", http.StatusFound)
 		return
 	}
-	var info struct {
-		Sub               string `json:"sub"`
-		Email             string `json:"email"`
-		PreferredUsername string `json:"preferred_username"`
-		Name              string `json:"name"`
+	claims.Sub = ui.Subject
+	if claims.Email == "" {
+		claims.Email = ui.Email
 	}
-	if err := json.NewDecoder(uiResp.Body).Decode(&info); err != nil || info.Sub == "" {
-		http.Redirect(w, r, "/?sso_error=userinfo_parse", http.StatusFound)
-		return
+	if !claims.EmailVerified {
+		claims.EmailVerified = ui.EmailVerified
 	}
 
-	user, err := s.resolveOIDCUser(r.Context(), info.Sub, info.Email, info.PreferredUsername, info.Name)
+	mappedRole := s.oidcMappedRole(claims.Permissions)
+	user, err := s.resolveOIDCUser(r.Context(), claims, mappedRole)
 	if err != nil || !user.IsActive {
+		slog.Warn("oidc user resolve failed", "sub", claims.Sub, "err", err)
 		http.Redirect(w, r, "/?sso_error=account", http.StatusFound)
 		return
 	}
 
-	rawToken, expiresAt, err := s.svc.CreateSession(r.Context(), user.ID, sessionDuration)
+	rawToken, expiresAt, err := s.svc.CreateSessionWithIDToken(r.Context(), user.ID, s.svc.Cfg.OIDCEffectiveSessionTTL(), rawIDToken)
 	if err != nil {
+		slog.Warn("oidc create session failed", "user_id", user.ID, "err", err)
 		http.Redirect(w, r, "/?sso_error=session", http.StatusFound)
 		return
 	}
 	s.setSessionCookie(w, rawToken, expiresAt)
-	http.Redirect(w, r, "/", http.StatusFound)
+	if s.svc.Audit != nil {
+		_ = s.svc.Audit.InsertAuditLog(r.Context(), &model.AuditLog{
+			ActorUserID:   &user.ID,
+			ActorUsername: user.Username,
+			Source:        model.AuditSourceConsole,
+			Action:        "LoginOIDC",
+			StatusCode:    http.StatusFound,
+			RemoteIP:      s.realIP(r),
+		})
+	}
+	http.Redirect(w, r, returnTo, http.StatusFound)
 }
 
-func (s *Server) resolveOIDCUser(ctx context.Context, sub, email, preferredUsername, name string) (*model.User, error) {
-	if u, err := s.svc.Users.GetUserByOIDCSubject(ctx, sub); err == nil {
+func (s *Server) authenticateOIDCBearer(ctx context.Context, rawToken string) (*model.User, error) {
+	rt, err := s.getOIDCRuntime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	oidcCtx := oidc.ClientContext(ctx, rt.httpClient)
+	verified, err := rt.accessVerifier.Verify(oidcCtx, rawToken)
+	if err != nil {
+		return nil, err
+	}
+	var claims struct {
+		Sub         string   `json:"sub"`
+		Roles       []string `json:"roles"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := verified.Claims(&claims); err != nil {
+		return nil, err
+	}
+	claims.Sub = verified.Subject
+	if claims.Sub == "" {
+		return nil, errors.New("missing subject in access token")
+	}
+	mappedRole := s.oidcMappedRole(claims.Permissions)
+
+	u, err := s.svc.Users.GetUserByOIDCSubject(ctx, claims.Sub)
+	if err == nil {
+		if !u.IsActive {
+			return nil, errors.New("user is inactive")
+		}
+		if mappedRole != "" && u.Role != mappedRole {
+			if synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, "", "", mappedRole); serr == nil {
+				u = synced
+			}
+		}
 		return u, nil
 	}
-	email = strings.TrimSpace(strings.ToLower(email))
+	if !errors.Is(err, repo.ErrNotFound) {
+		return nil, err
+	}
+
+	// First-time API caller with a valid access token: fetch /userinfo once to provision account.
+	ui, err := rt.provider.UserInfo(oidcCtx, oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: rawToken,
+		TokenType:   "Bearer",
+	}))
+	if err != nil || ui.Subject != claims.Sub {
+		return nil, errors.New("failed to resolve userinfo for bearer token")
+	}
+	uc := oidcUserClaims{
+		Sub:           ui.Subject,
+		Email:         ui.Email,
+		EmailVerified: ui.EmailVerified,
+		Roles:         claims.Roles,
+		Permissions:   claims.Permissions,
+	}
+	if err := ui.Claims(&uc); err != nil {
+		return nil, err
+	}
+	uc.Sub = ui.Subject
+	if len(uc.Permissions) == 0 {
+		uc.Permissions = claims.Permissions
+	}
+	user, err := s.resolveOIDCUser(ctx, uc, s.oidcMappedRole(uc.Permissions))
+	if err != nil || !user.IsActive {
+		return nil, errors.New("account unavailable")
+	}
+	return user, nil
+}
+
+func (s *Server) buildOIDCLogoutURL(ctx context.Context, idTokenEnc string) string {
+	rt, err := s.getOIDCRuntime(ctx)
+	if err != nil || rt.endSessionEndpoint == "" {
+		return ""
+	}
+	q := url.Values{
+		"client_id":                {s.svc.Cfg.OIDCClientID},
+		"post_logout_redirect_uri": {s.svc.Cfg.OIDCEffectivePostLogoutURL()},
+	}
+	if idTokenEnc != "" {
+		if rawID, err := s.svc.Cipher.Decrypt(idTokenEnc); err == nil && rawID != "" {
+			q.Set("id_token_hint", rawID)
+		}
+	}
+	return rt.endSessionEndpoint + "?" + q.Encode()
+}
+
+func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, mappedRole string) (*model.User, error) {
+	email := strings.TrimSpace(strings.ToLower(claims.Email))
+	displayName := strings.TrimSpace(claims.Name)
+
+	// 1. Primary lookup strictly by sub.
+	if u, err := s.svc.Users.GetUserByOIDCSubject(ctx, claims.Sub); err == nil {
+		synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, email, displayName, mappedRole)
+		if serr != nil {
+			return nil, serr
+		}
+		s.ensurePersonalOrg(ctx, synced)
+		return synced, nil
+	}
+
+	// 2. Safe one-time linking for pre-existing local accounts with verified email and no bound sub.
 	if email != "" {
-		if existing, err := s.svc.Users.GetUserByUsernameOrEmail(ctx, email); err == nil {
-			_, _ = s.svc.Users.Pool().Exec(ctx, `UPDATE users SET oidc_subject = $2, updated_at = NOW() WHERE id = $1`, existing.ID, sub)
-			existing.OIDCSubject = sub
-			return existing, nil
+		if existing, err := s.svc.Users.GetUserByUsernameOrEmail(ctx, email); err == nil && strings.EqualFold(existing.Email, email) {
+			if existing.OIDCSubject != "" || !existing.EmailVerified || !claims.EmailVerified {
+				return nil, errors.New("email conflict with existing unlinked or unverified account")
+			}
+			linked, lerr := s.svc.Users.LinkUserOIDCSubject(ctx, existing.ID, claims.Sub)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if !linked {
+				return nil, errors.New("failed to link oidc subject to existing account")
+			}
+			synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, existing.ID, email, displayName, mappedRole)
+			if serr != nil {
+				return nil, serr
+			}
+			s.ensurePersonalOrg(ctx, synced)
+			return synced, nil
 		}
 	}
 
-	base := strings.TrimSpace(preferredUsername)
+	// 3. Provision a brand-new user bound to sub.
+	base := strings.TrimSpace(claims.PreferredUsername)
 	if base == "" && email != "" {
 		base, _, _ = strings.Cut(email, "@")
 	}
 	if base == "" {
-		base = name
+		base = displayName
 	}
 	base = strings.ToLower(oidcUsernameSanitizeRe.ReplaceAllString(strings.ReplaceAll(base, " ", "."), ""))
 	if base == "" {
@@ -244,21 +462,29 @@ func (s *Server) resolveOIDCUser(ctx context.Context, sub, email, preferredUsern
 	if email == "" {
 		email = username + "@oidc.local"
 	}
+	role := model.RoleUser
+	if mappedRole != "" {
+		role = mappedRole
+	}
 	randPwd, _ := crypto.GenerateToken()
 	hash, _ := bcrypt.GenerateFromPassword([]byte(randPwd), bcrypt.DefaultCost)
 	u := &model.User{
 		ID:            uuid.New(),
 		Username:      username,
+		DisplayName:   displayName,
 		Email:         email,
-		EmailVerified: true,
+		EmailVerified: claims.EmailVerified,
 		PasswordHash:  string(hash),
-		Role:          model.RoleUser,
+		Role:          role,
 		IsActive:      true,
-		OIDCSubject:   sub,
+		OIDCSubject:   claims.Sub,
 	}
 	if err := s.svc.Users.CreateUser(ctx, u); err != nil {
 		return nil, err
 	}
 	s.ensurePersonalOrg(ctx, u)
+	if s.billing != nil {
+		_, _ = s.billing.Repo().EnsureAccount(ctx, u.ID, u.Role == model.RoleAdmin)
+	}
 	return u, nil
 }

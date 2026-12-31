@@ -58,7 +58,18 @@ func (s *Server) sendVerifyEmailAsync(user *model.User, rawToken string) {
 	}()
 }
 
+func (s *Server) blockIfOIDCOnlySelfService(w http.ResponseWriter) bool {
+	if s.svc.Cfg.OIDCOnlyMode() {
+		writeJSONError(w, http.StatusForbidden, "cadastro e gerenciamento de senha são realizados no provedor de identidade (OIDC)")
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	if !s.svc.Cfg.SignupEnabled {
 		writeJSONError(w, http.StatusForbidden, "cadastro público desativado pelo administrador")
 		return
@@ -171,6 +182,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	var req struct {
 		Token string `json:"token"`
 	}
@@ -192,6 +206,9 @@ func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResendVerification(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	now := time.Now()
 	limitKey := "resend:" + s.realIP(r)
 	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
@@ -224,6 +241,9 @@ func (s *Server) handleResendVerification(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	now := time.Now()
 	limitKey := "forgot:" + s.realIP(r)
 	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
@@ -260,6 +280,9 @@ func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	var req struct {
 		Token       string `json:"token"`
 		NewPassword string `json:"new_password"`
@@ -292,6 +315,9 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if s.blockIfOIDCOnlySelfService(w) {
+		return
+	}
 	user := currentUser(r)
 	var req struct {
 		CurrentPassword string `json:"current_password"`
