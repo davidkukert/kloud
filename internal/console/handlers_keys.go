@@ -1,0 +1,111 @@
+package console
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/google/uuid"
+)
+
+func (s *Server) handleListAccessKeys(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var filter *uuid.UUID
+	if user.Role != model.RoleAdmin || r.URL.Query().Get("mine") == "1" {
+		filter = &user.ID
+	}
+	keys, err := s.svc.Users.ListAccessKeys(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar chaves de acesso")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"access_keys": keys})
+}
+
+func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var req struct {
+		Name   string `json:"name"`
+		UserID string `json:"user_id"`
+	}
+	_ = decodeJSON(r, &req)
+
+	targetUserID := user.ID
+	if req.UserID != "" && user.Role == model.RoleAdmin {
+		parsed, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "user_id inválido")
+			return
+		}
+		targetUserID = parsed
+	}
+	key, secret, err := s.svc.CreateAccessKey(r.Context(), targetUserID, req.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar chave de acesso")
+		return
+	}
+	key.Username = user.Username
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"access_key":        key,
+		"secret_access_key": secret,
+	})
+}
+
+func (s *Server) handleUpdateAccessKey(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	existing, err := s.svc.Users.GetAccessKeyByID(r.Context(), id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "chave não encontrada")
+		return
+	}
+	if user.Role != model.RoleAdmin && existing.UserID != user.ID {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	var req struct {
+		IsActive bool `json:"is_active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	updated, err := s.svc.Users.UpdateAccessKeyActive(r.Context(), id, req.IsActive)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar chave")
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	existing, err := s.svc.Users.GetAccessKeyByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "chave não encontrada")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar chave")
+		return
+	}
+	if user.Role != model.RoleAdmin && existing.UserID != user.ID {
+		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	if err := s.svc.Users.DeleteAccessKey(r.Context(), id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao revogar chave")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}

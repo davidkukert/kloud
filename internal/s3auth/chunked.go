@@ -1,0 +1,156 @@
+package s3auth
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// IsAWSChunked reports whether the request body uses AWS SigV4/unsigned streaming chunk encoding.
+func IsAWSChunked(r *http.Request) bool {
+	sha := r.Header.Get("X-Amz-Content-Sha256")
+	if strings.HasPrefix(sha, "STREAMING-") {
+		return true
+	}
+	for _, enc := range r.Header.Values("Content-Encoding") {
+		for _, part := range strings.Split(enc, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AWSChunkedReader decodes aws-chunked streams including:
+//   - STREAMING-UNSIGNED-PAYLOAD-TRAILER
+//   - STREAMING-AWS4-HMAC-SHA256-PAYLOAD
+//   - STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER
+type AWSChunkedReader struct {
+	br        *bufio.Reader
+	remaining int64
+	done      bool
+	trailers  http.Header
+}
+
+// NewAWSChunkedReader wraps r to yield only the decoded object payload bytes.
+func NewAWSChunkedReader(r io.Reader) *AWSChunkedReader {
+	return &AWSChunkedReader{
+		br:       bufio.NewReaderSize(r, 64*1024),
+		trailers: make(http.Header),
+	}
+}
+
+// Trailers returns any trailer headers parsed after the terminating 0-byte chunk.
+func (c *AWSChunkedReader) Trailers() http.Header {
+	return c.trailers
+}
+
+func (c *AWSChunkedReader) Read(p []byte) (int, error) {
+	if c.done {
+		return 0, io.EOF
+	}
+	for c.remaining == 0 {
+		line, err := c.readLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.done = true
+				return 0, io.EOF
+			}
+			return 0, fmt.Errorf("read aws-chunk header: %w", err)
+		}
+		if line == "" {
+			continue
+		}
+		sizeHex := line
+		if semi := strings.IndexByte(line, ';'); semi >= 0 {
+			sizeHex = line[:semi]
+		}
+		chunkSize, err := strconv.ParseInt(strings.TrimSpace(sizeHex), 16, 64)
+		if err != nil || chunkSize < 0 {
+			return 0, fmt.Errorf("invalid aws-chunk size %q", line)
+		}
+		if chunkSize == 0 {
+			if err := c.consumeTrailers(); err != nil {
+				return 0, err
+			}
+			c.done = true
+			return 0, io.EOF
+		}
+		c.remaining = chunkSize
+	}
+
+	toRead := len(p)
+	if int64(toRead) > c.remaining {
+		toRead = int(c.remaining)
+	}
+	n, err := c.br.Read(p[:toRead])
+	c.remaining -= int64(n)
+	if c.remaining == 0 && err == nil {
+		if errCRLF := c.consumeCRLF(); errCRLF != nil {
+			return n, errCRLF
+		}
+	}
+	if errors.Is(err, io.EOF) && c.remaining > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (c *AWSChunkedReader) consumeTrailers() error {
+	for {
+		line, err := c.readLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("read aws-chunk trailer: %w", err)
+		}
+		if line == "" {
+			return nil
+		}
+		if colon := strings.IndexByte(line, ':'); colon > 0 {
+			k := strings.TrimSpace(line[:colon])
+			v := strings.TrimSpace(line[colon+1:])
+			c.trailers.Add(k, v)
+		}
+	}
+}
+
+func (c *AWSChunkedReader) consumeCRLF() error {
+	b, err := c.br.ReadByte()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if b == '\r' {
+		next, err := c.br.ReadByte()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if err == nil && next != '\n' {
+			_ = c.br.UnreadByte()
+		}
+		return nil
+	}
+	if b == '\n' {
+		return nil
+	}
+	return fmt.Errorf("expected CRLF after aws-chunk payload, got byte %q", b)
+}
+
+func (c *AWSChunkedReader) readLine() (string, error) {
+	line, err := c.br.ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	line = strings.TrimSuffix(line, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	return line, nil
+}

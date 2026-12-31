@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kloud
+      POSTGRES_USER: kloud
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kloud}
+    volumes:
+      - kloud_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kloud -d kloud"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  kloud:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${KLOUD_S3_PORT:-9000}:9000"
+      - "${KLOUD_CONSOLE_PORT:-9001}:9001"
+    environment:
+      KLOUD_S3_ADDR: ":9000"
+      KLOUD_CONSOLE_ADDR: ":9001"
+      KLOUD_S3_PUBLIC_URL: ${KLOUD_S3_PUBLIC_URL:-http://localhost:9000}
+      KLOUD_S3_DOMAIN: ${KLOUD_S3_DOMAIN:-}
+      KLOUD_REGION: ${KLOUD_REGION:-us-east-1}
+      KLOUD_DATABASE_URL: postgres://kloud:${POSTGRES_PASSWORD:-kloud}@postgres:5432/kloud?sslmode=disable
+      KLOUD_DATA_DIR: /data
+      KLOUD_ENCRYPTION_KEY: ${KLOUD_ENCRYPTION_KEY:-change-me-in-production-kloud-aes256-key}
+      KLOUD_ROOT_USER: ${KLOUD_ROOT_USER:-admin}
+      KLOUD_ROOT_EMAIL: ${KLOUD_ROOT_EMAIL:-admin@kloud.local}
+      KLOUD_ROOT_PASSWORD: ${KLOUD_ROOT_PASSWORD:-kloudadmin123}
+      KLOUD_ROOT_ACCESS_KEY: ${KLOUD_ROOT_ACCESS_KEY:-}
+      KLOUD_ROOT_SECRET_KEY: ${KLOUD_ROOT_SECRET_KEY:-}
+    volumes:
+      - kloud_objects:/data
+
+volumes:
+  kloud_pgdata:
+  kloud_objects:
