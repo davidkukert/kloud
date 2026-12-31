@@ -2,11 +2,13 @@ package console
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/davidkukert/kloud/internal/migrator"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
 )
@@ -23,14 +25,31 @@ func (s *Server) handleTestMigration(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureMigratorReady(w) {
 		return
 	}
+	_, role, err := s.resolveActiveOrg(r)
+	if err != nil || !model.OrgRoleCanWriteObjects(role) {
+		writeJSONError(w, http.StatusForbidden, "permissão insuficiente para testar migração")
+		return
+	}
 	var in migrator.TestInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
+	_, endpoint, _, _ := migrator.NormalizePreset(in.ProviderPreset, in.Endpoint, in.Region, in.UsePathStyle)
+	if endpoint != "" {
+		if err := netutil.ValidateExternalURL(endpoint, s.svc.Cfg.AllowPrivateTargets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "endpoint de origem não permitido pela política de rede")
+			return
+		}
+	}
 	res, err := s.migrator.TestConnection(r.Context(), in)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		if errors.Is(err, netutil.ErrBlockedTarget) {
+			writeJSONError(w, http.StatusBadRequest, "endpoint de origem não permitido pela política de rede")
+			return
+		}
+		slog.Warn("falha ao testar conexão de migração", "endpoint", endpoint, "bucket", in.Bucket, "err", err)
+		writeJSONError(w, http.StatusBadGateway, "não foi possível conectar ao bucket de origem; verifique endpoint e credenciais")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -120,6 +139,12 @@ func (s *Server) handleCreateMigration(w http.ResponseWriter, r *http.Request) {
 		preserveMeta = *req.PreserveMetadata
 	}
 	preset, endpoint, region, pathStyle := migrator.NormalizePreset(req.ProviderPreset, req.SourceEndpoint, req.SourceRegion, pathStyle)
+	if endpoint != "" {
+		if err := netutil.ValidateExternalURL(endpoint, s.svc.Cfg.AllowPrivateTargets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "endpoint de origem não permitido pela política de rede")
+			return
+		}
+	}
 	encSecret, err := s.svc.Cipher.Encrypt(req.SourceSecretKey)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao proteger credencial de origem")
@@ -222,8 +247,13 @@ func (s *Server) handleDeleteMigration(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id inválido")
 		return
 	}
+	job, err := s.svc.Migrations.GetJob(r.Context(), id)
+	if err != nil || (job.OrgID != orgID && currentUser(r).Role != model.RoleAdmin) {
+		writeJSONError(w, http.StatusNotFound, "migração não encontrada")
+		return
+	}
 	s.migrator.CancelJob(id)
-	if err := s.svc.Migrations.DeleteJob(r.Context(), id, orgID); err != nil {
+	if err := s.svc.Migrations.DeleteJob(r.Context(), id, job.OrgID); err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "migração não encontrada")
 			return

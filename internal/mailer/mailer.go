@@ -232,10 +232,12 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 	defer func() { _ = client.Close() }()
 
 	if s.tlsMode == "starttls" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: s.host, MinVersion: tls.VersionTLS12}); err != nil {
-				return fmt.Errorf("negociar STARTTLS: %w", err)
-			}
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return fmt.Errorf("servidor SMTP não suporta STARTTLS obrigatório")
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: s.host, MinVersion: tls.VersionTLS12}); err != nil {
+			return fmt.Errorf("negociar STARTTLS: %w", err)
 		}
 	}
 

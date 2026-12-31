@@ -1,14 +1,18 @@
 package console
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/policy"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
@@ -17,6 +21,41 @@ import (
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.svc.Metrics == nil {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if tok := s.svc.Cfg.MetricsToken; tok != "" {
+		if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(bearer)), []byte(tok)) == 1 {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(s.svc.Metrics.RenderPrometheus(r.Context())))
+				return
+			}
+		}
+	}
+	var authed *model.User
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		if u, uerr := s.svc.Users.GetSessionUser(r.Context(), crypto.HashToken(c.Value)); uerr == nil {
+			authed = u
+		}
+	} else if raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		token := strings.TrimSpace(raw)
+		if token != "" {
+			if s.svc.Cfg.OIDCEnabled() && strings.Count(token, ".") == 2 {
+				if u, uerr := s.authenticateOIDCBearer(r.Context(), token); uerr == nil {
+					authed = u
+				}
+			} else if u, uerr := s.svc.Users.GetSessionUser(r.Context(), crypto.HashToken(token)); uerr == nil {
+				authed = u
+			}
+		}
+	}
+	if authed == nil {
+		writeJSONError(w, http.StatusUnauthorized, "autenticação necessária para acessar métricas")
+		return
+	}
+	if authed.Role != model.RoleAdmin {
+		writeJSONError(w, http.StatusForbidden, "acesso restrito a administradores")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -355,7 +394,15 @@ func (s *Server) handleGetBucketWebhooks(w http.ResponseWriter, r *http.Request)
 	if len(b.WebhooksJSON) > 0 {
 		_ = json.Unmarshal(b.WebhooksJSON, &rules)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+	masked := make([]model.WebhookRule, len(rules))
+	for i, rule := range rules {
+		hasSecret := rule.SecretEnc != "" || rule.Secret != ""
+		rule.Secret = ""
+		rule.SecretEnc = ""
+		rule.HasSecret = hasSecret
+		masked[i] = rule
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": masked})
 }
 
 func (s *Server) handlePutBucketWebhooks(w http.ResponseWriter, r *http.Request) {
@@ -370,22 +417,60 @@ func (s *Server) handlePutBucketWebhooks(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "regras de webhook inválidas")
 		return
 	}
-	for i := range req.Rules {
-		req.Rules[i].URL = strings.TrimSpace(req.Rules[i].URL)
-		if !strings.HasPrefix(req.Rules[i].URL, "http://") && !strings.HasPrefix(req.Rules[i].URL, "https://") {
-			writeJSONError(w, http.StatusBadRequest, "cada webhook exige uma URL http:// ou https://")
-			return
-		}
-		if req.Rules[i].ID == "" {
-			req.Rules[i].ID = uuid.New().String()[:8]
-		}
-		if len(req.Rules[i].Events) == 0 {
-			req.Rules[i].Events = []string{"s3:ObjectCreated:*", "s3:ObjectRemoved:*"}
+	existingByID := make(map[string]model.WebhookRule)
+	if len(b.WebhooksJSON) > 0 {
+		var oldRules []model.WebhookRule
+		if json.Unmarshal(b.WebhooksJSON, &oldRules) == nil {
+			for _, old := range oldRules {
+				if old.ID != "" {
+					existingByID[old.ID] = old
+				}
+			}
 		}
 	}
+	stored := make([]model.WebhookRule, len(req.Rules))
+	masked := make([]model.WebhookRule, len(req.Rules))
+	for i, rule := range req.Rules {
+		rule.URL = strings.TrimSpace(rule.URL)
+		if err := netutil.ValidateExternalURL(rule.URL, s.svc.Cfg.AllowPrivateTargets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "URL de webhook inválida ou não permitida pela política de rede")
+			return
+		}
+		if rule.ID == "" {
+			rule.ID = uuid.New().String()[:8]
+		}
+		if len(rule.Events) == 0 {
+			rule.Events = []string{"s3:ObjectCreated:*", "s3:ObjectRemoved:*"}
+		}
+		secretPlain := rule.Secret
+		rule.Secret = ""
+		rule.SecretEnc = ""
+		rule.HasSecret = false
+		if secretPlain != "" {
+			enc, err := s.svc.Cipher.Encrypt(secretPlain)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "falha ao proteger segredo do webhook")
+				return
+			}
+			rule.SecretEnc = enc
+		} else if old, ok := existingByID[rule.ID]; ok {
+			if old.SecretEnc != "" {
+				rule.SecretEnc = old.SecretEnc
+			} else if old.Secret != "" {
+				if enc, err := s.svc.Cipher.Encrypt(old.Secret); err == nil {
+					rule.SecretEnc = enc
+				}
+			}
+		}
+		stored[i] = rule
+		m := rule
+		m.HasSecret = rule.SecretEnc != ""
+		m.SecretEnc = ""
+		masked[i] = m
+	}
 	var raw json.RawMessage
-	if len(req.Rules) > 0 {
-		data, _ := json.Marshal(req.Rules)
+	if len(stored) > 0 {
+		data, _ := json.Marshal(stored)
 		raw = data
 	}
 	if err := s.svc.Buckets.UpdateBucketWebhooks(r.Context(), b.ID, raw); err != nil {
@@ -393,7 +478,7 @@ func (s *Server) handlePutBucketWebhooks(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.recordConsoleAudit(r, "PutBucketWebhooks", b.Name, "", http.StatusOK)
-	writeJSON(w, http.StatusOK, map[string]any{"rules": req.Rules})
+	writeJSON(w, http.StatusOK, map[string]any{"rules": masked})
 }
 
 func (s *Server) handleGetBucketObjectLock(w http.ResponseWriter, r *http.Request) {
@@ -470,6 +555,7 @@ func (s *Server) handleCreateBucketReplication(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusServiceUnavailable, "repositório de replicação indisponível")
 		return
 	}
+	user := currentUser(r)
 	b, ok := s.loadManagedBucket(w, r)
 	if !ok {
 		return
@@ -508,8 +594,20 @@ func (s *Server) handleCreateBucketReplication(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if destType == "local" {
-		if _, err := s.svc.Buckets.GetBucketByName(r.Context(), destBucket); err != nil {
+		dstBucket, err := s.svc.Buckets.GetBucketByName(r.Context(), destBucket)
+		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "bucket de destino local não encontrado")
+			return
+		}
+		if !s.svc.CanWriteBucketCtx(r.Context(), user, dstBucket) || (dstBucket.BillingOrgID() != b.BillingOrgID() && user.Role != model.RoleAdmin) {
+			writeJSONError(w, http.StatusForbidden, "sem permissão para replicar para este bucket de destino")
+			return
+		}
+	}
+	destEndpoint := strings.TrimRight(strings.TrimSpace(req.DestEndpoint), "/")
+	if destType == "s3" && destEndpoint != "" {
+		if err := netutil.ValidateExternalURL(destEndpoint, s.svc.Cfg.AllowPrivateTargets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "endpoint de replicação não permitido pela política de rede")
 			return
 		}
 	}
@@ -538,7 +636,7 @@ func (s *Server) handleCreateBucketReplication(w http.ResponseWriter, r *http.Re
 		Prefix:           strings.TrimPrefix(strings.TrimSpace(req.Prefix), "/"),
 		DestType:         destType,
 		DestBucket:       destBucket,
-		DestEndpoint:     strings.TrimRight(strings.TrimSpace(req.DestEndpoint), "/"),
+		DestEndpoint:     destEndpoint,
 		DestRegion:       strings.TrimSpace(req.DestRegion),
 		DestAccessKey:    strings.TrimSpace(req.DestAccessKey),
 		DestSecretEnc:    secretEnc,
@@ -595,7 +693,12 @@ func (s *Server) handleSyncBucketReplication(w http.ResponseWriter, r *http.Requ
 	}
 	synced, err := s.replicator.SyncRuleNow(r.Context(), rule.ID)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "falha na sincronização: "+err.Error())
+		if errors.Is(err, netutil.ErrBlockedTarget) {
+			writeJSONError(w, http.StatusBadRequest, "endpoint de replicação não permitido pela política de rede")
+			return
+		}
+		slog.Warn("falha na sincronização de replicação", "bucket", b.Name, "rule_id", rule.ID, "err", err)
+		writeJSONError(w, http.StatusBadGateway, "falha na sincronização de replicação")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"synced": synced})

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
 )
 
@@ -30,6 +31,7 @@ func TestDispatcherHMACAndFiltering(t *testing.T) {
 	defer srv.Close()
 
 	d := NewDispatcher(16, 1)
+	d.SetAllowPrivateTargets(true)
 	rulesRaw, _ := json.Marshal([]model.WebhookRule{{
 		ID:      "r1",
 		URL:     srv.URL,
@@ -66,5 +68,65 @@ func TestDispatcherHMACAndFiltering(t *testing.T) {
 	case extra := <-received:
 		t.Fatalf("unexpected extra webhook delivery: %s", extra.body)
 	default:
+	}
+}
+
+func TestDispatcherSecretEncAndSSRFBlock(t *testing.T) {
+	cipher, err := crypto.NewCipher("events-test-cipher-32-bytes-key!")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	encSecret, err := cipher.Encrypt("enc-hook-secret")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	gotSig := make(chan string, 1)
+	gotBody := make(chan []byte, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotSig <- r.Header.Get("X-Kloud-Signature-256")
+		gotBody <- b
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rulesRaw, _ := json.Marshal([]model.WebhookRule{{
+		ID:        "enc1",
+		URL:       srv.URL,
+		SecretEnc: encSecret,
+		Events:    []string{"s3:ObjectCreated:*"},
+		Enabled:   true,
+	}})
+	bucket := &model.Bucket{Name: "sec", WebhooksJSON: rulesRaw}
+
+	// Default dispatcher blocks loopback SSRF targets.
+	strict := NewDispatcher(8, 1)
+	strict.SetCipher(cipher)
+	strict.Emit(bucket, Notification{EventName: "s3:ObjectCreated:Put", Bucket: "sec", Key: "a.txt"})
+	strict.Close()
+	select {
+	case <-gotSig:
+		t.Fatal("expected strict dispatcher to block loopback SSRF webhook target")
+	default:
+	}
+
+	// When allowed, SecretEnc is decrypted and used for HMAC signature.
+	allowed := NewDispatcher(8, 1)
+	allowed.SetCipher(cipher)
+	allowed.SetAllowPrivateTargets(true)
+	allowed.Emit(bucket, Notification{EventName: "s3:ObjectCreated:Put", Bucket: "sec", Key: "a.txt"})
+	allowed.Close()
+	select {
+	case sig := <-gotSig:
+		body := <-gotBody
+		mac := hmac.New(sha256.New, []byte("enc-hook-secret"))
+		mac.Write(body)
+		want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if sig != want {
+			t.Fatalf("SecretEnc HMAC mismatch: got %q want %q", sig, want)
+		}
+	default:
+		t.Fatal("expected webhook delivery with decrypted SecretEnc")
 	}
 }

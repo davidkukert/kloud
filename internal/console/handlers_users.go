@@ -129,6 +129,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar usuário")
 		return
 	}
+	if pwHash != nil || (req.IsActive != nil && !*req.IsActive) {
+		_ = s.svc.Users.DeleteUserSessions(r.Context(), id)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 

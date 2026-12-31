@@ -11,6 +11,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// ErrBucketHasLockedObjects is returned when attempting to force-delete a bucket containing active WORM locks or legal holds.
+var ErrBucketHasLockedObjects = errors.New("bucket contains objects protected by Object Lock or Legal Hold")
+
 // BucketRepo manages bucket metadata, policies, CORS, lifecycle, encryption, Object Lock, compression, website, and webhooks.
 type BucketRepo struct {
 	pool *pgxpool.Pool
@@ -181,7 +184,7 @@ func (r *BucketRepo) ListBucketsByOrg(ctx context.Context, orgID uuid.UUID) ([]m
 
 func (r *BucketRepo) ListBucketsForUser(ctx context.Context, userID uuid.UUID) ([]model.Bucket, error) {
 	rows, err := r.pool.Query(ctx, bucketSelectSQL+`
-		WHERE b.owner_id = $1
+		WHERE (b.owner_id = $1 AND (b.org_id IS NULL OR b.org_id = b.owner_id))
 		   OR EXISTS (
 		       SELECT 1 FROM organization_members m
 		       WHERE m.org_id = b.org_id AND m.user_id = $1
@@ -340,6 +343,20 @@ func (r *BucketRepo) ForceDeleteBucket(ctx context.Context, id uuid.UUID) (stora
 		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var hasLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM objects
+			WHERE bucket_id = $1 AND NOT is_delete_marker
+			  AND (legal_hold = TRUE OR (retention_mode IN ('COMPLIANCE', 'GOVERNANCE') AND retain_until > NOW()))
+		)
+	`, id).Scan(&hasLocked); err != nil {
+		return nil, nil, err
+	}
+	if hasLocked {
+		return nil, nil, ErrBucketHasLockedObjects
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT DISTINCT o.storage_key FROM objects o

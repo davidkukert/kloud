@@ -17,6 +17,7 @@ var (
 	ErrOrgHasBuckets        = errors.New("organization still owns buckets")
 	ErrLastOrgOwner         = errors.New("organization must keep at least one owner")
 	ErrPersonalOrgProtected = errors.New("personal organization cannot be deleted")
+	ErrInviteEmailMismatch  = errors.New("invite email does not match authenticated user email")
 
 	orgSlugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
 	orgSlugTrimRe  = regexp.MustCompile(`-+`)
@@ -442,7 +443,7 @@ func (r *OrgRepo) GetInviteByTokenHash(ctx context.Context, tokenHash string) (*
 	return &inv, nil
 }
 
-func (r *OrgRepo) AcceptInvite(ctx context.Context, tokenHash string, userID uuid.UUID) (*model.OrganizationInvite, error) {
+func (r *OrgRepo) AcceptInvite(ctx context.Context, tokenHash string, userID uuid.UUID, userEmail string) (*model.OrganizationInvite, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -451,10 +452,10 @@ func (r *OrgRepo) AcceptInvite(ctx context.Context, tokenHash string, userID uui
 
 	var inv model.OrganizationInvite
 	err = tx.QueryRow(ctx, `
-		UPDATE organization_invites
-		SET accepted_at = NOW()
+		SELECT id, org_id, email, role, invited_by, expires_at, accepted_at, created_at
+		FROM organization_invites
 		WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > NOW()
-		RETURNING id, org_id, email, role, invited_by, expires_at, accepted_at, created_at
+		FOR UPDATE
 	`, tokenHash).Scan(&inv.ID, &inv.OrgID, &inv.Email, &inv.Role, &inv.InvitedBy, &inv.ExpiresAt, &inv.AcceptedAt, &inv.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -462,10 +463,22 @@ func (r *OrgRepo) AcceptInvite(ctx context.Context, tokenHash string, userID uui
 	if err != nil {
 		return nil, err
 	}
+	if !strings.EqualFold(strings.TrimSpace(inv.Email), strings.TrimSpace(userEmail)) {
+		return nil, ErrInviteEmailMismatch
+	}
+	if err := tx.QueryRow(ctx, `
+		UPDATE organization_invites
+		SET accepted_at = NOW()
+		WHERE id = $1
+		RETURNING accepted_at
+	`, inv.ID).Scan(&inv.AcceptedAt); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO organization_members (org_id, user_id, role)
 		VALUES ($1, $2, $3)
-		ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role
+		ON CONFLICT (org_id, user_id) DO UPDATE
+		SET role = CASE WHEN organization_members.role = 'owner' THEN 'owner' ELSE EXCLUDED.role END
 	`, inv.OrgID, userID, inv.Role); err != nil {
 		return nil, err
 	}

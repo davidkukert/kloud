@@ -1005,14 +1005,15 @@ func TestS3PresignedPost(t *testing.T) {
 	_, _ = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
 
 	fields, err := s3auth.GeneratePresignedPost(s3auth.PresignedPostOptions{
-		Bucket:        bucket,
-		Region:        "us-east-1",
-		AccessKeyID:   env.adminAK,
-		SecretKey:     env.adminSK,
-		Expires:       5 * time.Minute,
-		MaxSizeBytes:  64,
-		KeyStartsWith: "uploads/",
-		ContentType:   "text/",
+		Bucket:              bucket,
+		Region:              "us-east-1",
+		AccessKeyID:         env.adminAK,
+		SecretKey:           env.adminSK,
+		Expires:             5 * time.Minute,
+		MaxSizeBytes:        64,
+		KeyStartsWith:       "uploads/",
+		ContentType:         "text/",
+		SuccessActionStatus: "201",
 	})
 	if err != nil {
 		t.Fatalf("GeneratePresignedPost: %v", err)
@@ -1026,7 +1027,6 @@ func TestS3PresignedPost(t *testing.T) {
 		}
 		_ = mw.WriteField("key", key)
 		_ = mw.WriteField("Content-Type", contentType)
-		_ = mw.WriteField("success_action_status", "201")
 		fw, _ := mw.CreateFormFile("file", filename)
 		_, _ = fw.Write([]byte(body))
 		_ = mw.Close()

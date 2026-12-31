@@ -25,16 +25,18 @@ type PostPolicyDocument struct {
 
 // PresignedPostOptions configures generation of an S3 SigV4 Presigned POST form.
 type PresignedPostOptions struct {
-	Bucket        string
-	Key           string
-	Region        string
-	AccessKeyID   string
-	SecretKey     string
-	Expires       time.Duration
-	MaxSizeBytes  int64
-	ContentType   string
-	KeyStartsWith string
-	SignedTime    time.Time
+	Bucket                string
+	Key                   string
+	Region                string
+	AccessKeyID           string
+	SecretKey             string
+	Expires               time.Duration
+	MaxSizeBytes          int64
+	ContentType           string
+	KeyStartsWith         string
+	SuccessActionStatus   string
+	SuccessActionRedirect string
+	SignedTime            time.Time
 }
 
 // GeneratePresignedPost returns the base64 policy and form fields ready for multipart/form-data upload.
@@ -67,6 +69,12 @@ func GeneratePresignedPost(opts PresignedPostOptions) (map[string]string, error)
 	if opts.ContentType != "" {
 		conds = append(conds, []string{"starts-with", "$Content-Type", opts.ContentType})
 	}
+	if opts.SuccessActionStatus != "" {
+		conds = append(conds, map[string]string{"success_action_status": opts.SuccessActionStatus})
+	}
+	if opts.SuccessActionRedirect != "" {
+		conds = append(conds, map[string]string{"success_action_redirect": opts.SuccessActionRedirect})
+	}
 	if opts.MaxSizeBytes > 0 {
 		conds = append(conds, []any{"content-length-range", 0, opts.MaxSizeBytes})
 	}
@@ -96,7 +104,26 @@ func GeneratePresignedPost(opts PresignedPostOptions) (map[string]string, error)
 	if opts.ContentType != "" {
 		fields["Content-Type"] = opts.ContentType
 	}
+	if opts.SuccessActionStatus != "" {
+		fields["success_action_status"] = opts.SuccessActionStatus
+	}
+	if opts.SuccessActionRedirect != "" {
+		fields["success_action_redirect"] = opts.SuccessActionRedirect
+	}
 	return fields, nil
+}
+
+func isExemptPostField(lowerKey string) bool {
+	if strings.HasPrefix(lowerKey, "x-ignore-") {
+		return true
+	}
+	switch lowerKey {
+	case "file", "policy", "x-amz-signature", "x-amz-algorithm", "x-amz-credential",
+		"x-amz-date", "x-amz-security-token", "submit":
+		return true
+	default:
+		return false
+	}
 }
 
 // VerifyPostPolicy validates signature, expiration, and every condition against submitted form fields and file size.
@@ -121,6 +148,9 @@ func VerifyPostPolicy(bucket string, fields map[string]string, fileSize int64, l
 	cred, err := parseCredential(credRaw)
 	if err != nil {
 		return nil, err
+	}
+	if _, err := time.Parse(TimeFormat, amzDate); err != nil || !strings.HasPrefix(amzDate, cred.Date) {
+		return nil, ErrMalformedAuth
 	}
 	secret, caller, err := lookup(cred.AccessKeyID)
 	if err != nil {
@@ -153,13 +183,16 @@ func VerifyPostPolicy(bucket string, fields map[string]string, fileSize int64, l
 		fieldsWithBucket[strings.ToLower(k)] = v
 	}
 	fieldsWithBucket["bucket"] = bucket
+	coveredFields := make(map[string]bool, len(doc.Conditions)+2)
 
 	for _, rawCond := range doc.Conditions {
 		// Object form: {"field": "expected"}
 		var obj map[string]string
 		if err := json.Unmarshal(rawCond, &obj); err == nil && len(obj) > 0 {
 			for k, want := range obj {
-				if fieldsWithBucket[strings.ToLower(k)] != want {
+				lk := strings.ToLower(k)
+				coveredFields[lk] = true
+				if fieldsWithBucket[lk] != want {
 					return nil, fmt.Errorf("%w: %s mismatch", ErrPolicyViolation, k)
 				}
 			}
@@ -184,6 +217,7 @@ func VerifyPostPolicy(bucket string, fields map[string]string, fileSize int64, l
 				return nil, ErrInvalidPostPolicy
 			}
 			fieldName = strings.ToLower(strings.TrimPrefix(fieldName, "$"))
+			coveredFields[fieldName] = true
 			actual := fieldsWithBucket[fieldName]
 			if strings.ToLower(op) == "eq" && actual != expected {
 				return nil, fmt.Errorf("%w: eq %s failed", ErrPolicyViolation, fieldName)
@@ -199,6 +233,18 @@ func VerifyPostPolicy(bucket string, fields map[string]string, fileSize int64, l
 			}
 		default:
 			return nil, fmt.Errorf("%w: unsupported operator %s", ErrInvalidPostPolicy, op)
+		}
+	}
+
+	if !coveredFields["bucket"] {
+		return nil, fmt.Errorf("%w: policy must constrain bucket", ErrPolicyViolation)
+	}
+	for k := range fieldsWithBucket {
+		if isExemptPostField(k) {
+			continue
+		}
+		if !coveredFields[k] {
+			return nil, fmt.Errorf("%w: field %s not covered by policy", ErrPolicyViolation, k)
 		}
 	}
 

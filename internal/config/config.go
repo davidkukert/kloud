@@ -87,11 +87,18 @@ type Config struct {
 	PaymentWebhookSecret string
 	AsaasAPIKey          string
 	AsaasBaseURL         string
+	AsaasWebhookSecret   string
 	StripeSecretKey      string
 	StripeBaseURL        string
+	StripeWebhookSecret  string
 	PixMerchantKey       string
 	PixMerchantName      string
 	PixMerchantCity      string
+
+	// Security & hardening
+	AllowPrivateTargets   bool
+	MetricsToken          string
+	AllowInsecureDefaults bool
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -262,11 +269,26 @@ func Load() (*Config, error) {
 		defaultOIDCName = "Tifaages"
 	}
 
+	allowPrivateTargets, err := getEnvBool("KLOUD_ALLOW_PRIVATE_NETWORK_TARGETS", false)
+	if err != nil {
+		return nil, err
+	}
+	metricsToken := strings.TrimSpace(os.Getenv("KLOUD_METRICS_TOKEN"))
+	asaasWebhookSecret := strings.TrimSpace(os.Getenv("KLOUD_ASAAS_WEBHOOK_SECRET"))
+	stripeWebhookSecret := strings.TrimSpace(os.Getenv("KLOUD_STRIPE_WEBHOOK_SECRET"))
+	s3PublicURL := strings.TrimRight(getEnv("KLOUD_S3_PUBLIC_URL", "http://localhost:9000"), "/")
+	consolePublicURL := strings.TrimRight(getEnv("KLOUD_CONSOLE_PUBLIC_URL", "http://localhost:9001"), "/")
+	isHTTPSPublic := strings.HasPrefix(strings.ToLower(consolePublicURL), "https://") || strings.HasPrefix(strings.ToLower(s3PublicURL), "https://")
+	allowInsecureDefaults, err := getEnvBool("KLOUD_ALLOW_INSECURE_DEFAULTS", !isHTTPSPublic)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		S3Addr:                   getEnv("KLOUD_S3_ADDR", ":9000"),
 		ConsoleAddr:              getEnv("KLOUD_CONSOLE_ADDR", ":9001"),
-		S3PublicURL:              strings.TrimRight(getEnv("KLOUD_S3_PUBLIC_URL", "http://localhost:9000"), "/"),
-		ConsolePublicURL:         strings.TrimRight(getEnv("KLOUD_CONSOLE_PUBLIC_URL", "http://localhost:9001"), "/"),
+		S3PublicURL:              s3PublicURL,
+		ConsolePublicURL:         consolePublicURL,
 		S3Domain:                 strings.ToLower(strings.Trim(getEnv("KLOUD_S3_DOMAIN", ""), ".")),
 		WebsiteDomain:            strings.ToLower(strings.Trim(getEnv("KLOUD_WEBSITE_DOMAIN", ""), ".")),
 		Region:                   getEnv("KLOUD_REGION", "us-east-1"),
@@ -333,11 +355,16 @@ func Load() (*Config, error) {
 		PaymentWebhookSecret:     paymentWebhookSecret,
 		AsaasAPIKey:              asaasAPIKey,
 		AsaasBaseURL:             strings.TrimRight(getEnv("KLOUD_ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3"), "/"),
+		AsaasWebhookSecret:       asaasWebhookSecret,
 		StripeSecretKey:          stripeSecretKey,
 		StripeBaseURL:            strings.TrimRight(getEnv("KLOUD_STRIPE_BASE_URL", "https://api.stripe.com"), "/"),
+		StripeWebhookSecret:      stripeWebhookSecret,
 		PixMerchantKey:           getEnv("KLOUD_PIX_MERCHANT_KEY", "pix@kloud.local"),
 		PixMerchantName:          getEnv("KLOUD_PIX_MERCHANT_NAME", "KLOUD STORAGE"),
 		PixMerchantCity:          getEnv("KLOUD_PIX_MERCHANT_CITY", "SAO PAULO"),
+		AllowPrivateTargets:      allowPrivateTargets,
+		MetricsToken:             metricsToken,
+		AllowInsecureDefaults:    allowInsecureDefaults,
 	}
 
 	if (cfg.RootAccessKey == "") != (cfg.RootSecretKey == "") {
@@ -345,6 +372,14 @@ func Load() (*Config, error) {
 	}
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return nil, fmt.Errorf("KLOUD_TLS_CERT e KLOUD_TLS_KEY devem ser definidas em conjunto")
+	}
+	if !cfg.AllowInsecureDefaults {
+		if cfg.EncryptionKey == DefaultDevEncryptionKey {
+			return nil, fmt.Errorf("KLOUD_ENCRYPTION_KEY obrigatória em ambiente HTTPS (ou defina KLOUD_ALLOW_INSECURE_DEFAULTS=true)")
+		}
+		if cfg.PaymentProvider == "simulated" {
+			return nil, fmt.Errorf("KLOUD_PAYMENT_PROVIDER=simulated não é permitido em ambiente HTTPS (configure asaas/stripe ou defina KLOUD_ALLOW_INSECURE_DEFAULTS=true)")
+		}
 	}
 
 	return cfg, nil

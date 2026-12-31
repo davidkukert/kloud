@@ -9,20 +9,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+const maxChunkLineBytes = 8192
 
 // ErrChunkSignatureMismatch is returned when a signed aws-chunked payload chunk fails SigV4 verification.
 var ErrChunkSignatureMismatch = errors.New("chunk signature does not match")
 
 // ChunkVerifyConfig holds SigV4 state required to validate STREAMING-AWS4-HMAC-SHA256-PAYLOAD chunks.
 type ChunkVerifyConfig struct {
-	VerifySignatures bool
-	SigningKey       []byte
-	AmzDate          string
-	Scope            string
-	SeedSignature    string
+	VerifySignatures       bool
+	VerifyTrailerSignature bool
+	SigningKey             []byte
+	AmzDate                string
+	Scope                  string
+	SeedSignature          string
 }
 
 // IsAWSChunked reports whether the request body uses AWS SigV4/unsigned streaming chunk encoding.
@@ -194,23 +198,68 @@ func (c *AWSChunkedReader) verifyChunkSignature(chunkSHA256Hex string) error {
 }
 
 func (c *AWSChunkedReader) consumeTrailers() error {
+	trailerMap := make(map[string]string)
+	var trailerSig string
 	for {
 		line, err := c.readLine()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				break
 			}
 			return fmt.Errorf("read aws-chunk trailer: %w", err)
 		}
 		if line == "" {
-			return nil
+			break
 		}
 		if colon := strings.IndexByte(line, ':'); colon > 0 {
 			k := strings.TrimSpace(line[:colon])
 			v := strings.TrimSpace(line[colon+1:])
+			if strings.EqualFold(k, "x-amz-trailer-signature") {
+				trailerSig = strings.ToLower(v)
+				continue
+			}
 			c.trailers.Add(k, v)
+			lk := strings.ToLower(k)
+			if existing, ok := trailerMap[lk]; ok {
+				trailerMap[lk] = existing + "," + v
+			} else {
+				trailerMap[lk] = v
+			}
 		}
 	}
+	if c.verifyCfg.VerifySignatures && c.verifyCfg.VerifyTrailerSignature {
+		if trailerSig == "" {
+			return ErrChunkSignatureMismatch
+		}
+		keys := make([]string, 0, len(trailerMap))
+		for k := range trailerMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var canonical strings.Builder
+		for _, k := range keys {
+			canonical.WriteString(k)
+			canonical.WriteByte(':')
+			canonical.WriteString(trailerMap[k])
+			canonical.WriteByte('\n')
+		}
+		sum := sha256.Sum256([]byte(canonical.String()))
+		sts := strings.Join([]string{
+			"AWS4-HMAC-SHA256-TRAILER",
+			c.verifyCfg.AmzDate,
+			c.verifyCfg.Scope,
+			c.prevSignature,
+			hex.EncodeToString(sum[:]),
+		}, "\n")
+		mac := hmac.New(sha256.New, c.verifyCfg.SigningKey)
+		mac.Write([]byte(sts))
+		expected := hex.EncodeToString(mac.Sum(nil))
+		if !hmac.Equal([]byte(expected), []byte(trailerSig)) {
+			return ErrChunkSignatureMismatch
+		}
+		c.prevSignature = expected
+	}
+	return nil
 }
 
 func (c *AWSChunkedReader) consumeCRLF() error {
@@ -238,11 +287,25 @@ func (c *AWSChunkedReader) consumeCRLF() error {
 }
 
 func (c *AWSChunkedReader) readLine() (string, error) {
-	line, err := c.br.ReadString('\n')
-	if err != nil && line == "" {
+	var buf []byte
+	for {
+		frag, err := c.br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxChunkLineBytes {
+			return "", errors.New("aws-chunk line exceeds maximum allowed length")
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(buf) > 0 {
+			break
+		}
 		return "", err
 	}
-	line = strings.TrimSuffix(line, "\n")
+	line := strings.TrimSuffix(string(buf), "\n")
 	line = strings.TrimSuffix(line, "\r")
 	return line, nil
 }

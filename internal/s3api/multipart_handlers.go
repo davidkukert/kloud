@@ -29,7 +29,11 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 		writeS3Error(w, r, http.StatusBadRequest, "InvalidTag", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
-	upload, err := s.svc.InitMultipartWithOptions(r.Context(), bucket, key, user.ID, contentType, extractUserMetadata(r.Header), tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	initiatorID := bucket.OwnerID
+	if user != nil {
+		initiatorID = user.ID
+	}
+	upload, err := s.svc.InitMultipartWithOptions(r.Context(), bucket, key, initiatorID, contentType, extractUserMetadata(r.Header), tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
@@ -66,6 +70,8 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
 		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrQuotaExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded.", "/"+bucketName+"/"+key)
 		default:
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}

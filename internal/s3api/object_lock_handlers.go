@@ -171,6 +171,15 @@ func (s *Server) handlePutObjectRetention(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	if existing.RetentionMode == model.RetentionGovernance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
+		if mode != model.RetentionGovernance && mode != model.RetentionCompliance || until.Before(*existing.RetainUntil) {
+			bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
+			if !bypass {
+				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "GOVERNANCE retention cannot be reduced without bypass header and bucket admin permission.", "/"+bucketName+"/"+key)
+				return
+			}
+		}
+	}
 	if _, err := s.svc.Objects.UpdateObjectRetention(r.Context(), bucket.ID, key, vid, mode, &until); err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)

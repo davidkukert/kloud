@@ -93,6 +93,8 @@ func main() {
 	svc.Migrations = migrationRepo
 	svc.Mailer = mailSvc
 	svc.Events = events.NewDispatcher(256, 4)
+	svc.Events.SetCipher(cipher)
+	svc.Events.SetAllowPrivateTargets(cfg.AllowPrivateTargets)
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
 	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)

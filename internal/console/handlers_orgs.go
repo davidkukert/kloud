@@ -259,6 +259,24 @@ func (s *Server) handleDeleteOrg(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+func (s *Server) actorOrgRole(r *http.Request, orgID uuid.UUID) string {
+	user := currentUser(r)
+	if user == nil {
+		return ""
+	}
+	if user.Role == model.RoleAdmin {
+		return model.OrgRoleOwner
+	}
+	if s.svc.Orgs == nil {
+		return ""
+	}
+	role, err := s.svc.Orgs.GetMemberRole(r.Context(), orgID, user.ID)
+	if err != nil {
+		return ""
+	}
+	return role
+}
+
 func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 	orgID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
@@ -268,6 +286,7 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOrgPermission(w, r, orgID, model.OrgRoleCanManageMembers) {
 		return
 	}
+	actorRole := s.actorOrgRole(r, orgID)
 	var req struct {
 		Identifier string `json:"identifier"`
 		Role       string `json:"role"`
@@ -281,9 +300,17 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "papel inválido")
 		return
 	}
+	if role == model.OrgRoleOwner && actorRole != model.OrgRoleOwner {
+		writeJSONError(w, http.StatusForbidden, "apenas proprietários (owner) podem atribuir o papel owner")
+		return
+	}
 	target, err := s.svc.Users.GetUserByUsernameOrEmail(r.Context(), strings.TrimSpace(req.Identifier))
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "usuário não encontrado")
+		return
+	}
+	if curRole, cerr := s.svc.Orgs.GetMemberRole(r.Context(), orgID, target.ID); cerr == nil && curRole == model.OrgRoleOwner && actorRole != model.OrgRoleOwner {
+		writeJSONError(w, http.StatusForbidden, "apenas proprietários (owner) podem alterar outro owner")
 		return
 	}
 	if err := s.svc.Orgs.UpsertMember(r.Context(), orgID, target.ID, role); err != nil {
@@ -308,6 +335,7 @@ func (s *Server) handleUpdateOrgMemberRole(w http.ResponseWriter, r *http.Reques
 	if !s.requireOrgPermission(w, r, orgID, model.OrgRoleCanManageMembers) {
 		return
 	}
+	actorRole := s.actorOrgRole(r, orgID)
 	var req struct {
 		Role string `json:"role"`
 	}
@@ -318,6 +346,14 @@ func (s *Server) handleUpdateOrgMemberRole(w http.ResponseWriter, r *http.Reques
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if !model.ValidOrgRole(role) {
 		writeJSONError(w, http.StatusBadRequest, "papel inválido (owner, admin, developer, billing, viewer)")
+		return
+	}
+	if role == model.OrgRoleOwner && actorRole != model.OrgRoleOwner {
+		writeJSONError(w, http.StatusForbidden, "apenas proprietários (owner) podem promover membros a owner")
+		return
+	}
+	if curRole, cerr := s.svc.Orgs.GetMemberRole(r.Context(), orgID, memberID); cerr == nil && curRole == model.OrgRoleOwner && actorRole != model.OrgRoleOwner {
+		writeJSONError(w, http.StatusForbidden, "apenas proprietários (owner) podem alterar o papel de um owner")
 		return
 	}
 	if err := s.svc.Orgs.UpdateMemberRole(r.Context(), orgID, memberID, role); err != nil {
@@ -349,8 +385,15 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Users can leave an org themselves; removing others requires admin/owner.
-	if memberID != user.ID && !s.requireOrgPermission(w, r, orgID, model.OrgRoleCanManageMembers) {
-		return
+	if memberID != user.ID {
+		if !s.requireOrgPermission(w, r, orgID, model.OrgRoleCanManageMembers) {
+			return
+		}
+		actorRole := s.actorOrgRole(r, orgID)
+		if targetRole, terr := s.svc.Orgs.GetMemberRole(r.Context(), orgID, memberID); terr == nil && targetRole == model.OrgRoleOwner && actorRole != model.OrgRoleOwner {
+			writeJSONError(w, http.StatusForbidden, "apenas proprietários (owner) podem remover outro owner")
+			return
+		}
 	}
 	if err := s.svc.Orgs.RemoveMember(r.Context(), orgID, memberID); err != nil {
 		if errors.Is(err, repo.ErrLastOrgOwner) {
@@ -364,6 +407,7 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao remover membro")
 		return
 	}
+	_ = s.svc.Users.DeactivateAccessKeysForOrgUser(r.Context(), orgID, memberID)
 	s.recordConsoleAudit(r, "RemoveOrgMember", "", memberID.String(), http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
@@ -474,8 +518,12 @@ func (s *Server) handleAcceptOrgInvite(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "token de convite inválido")
 		return
 	}
-	inv, err := s.svc.Orgs.AcceptInvite(r.Context(), crypto.HashToken(strings.TrimSpace(req.Token)), user.ID)
+	inv, err := s.svc.Orgs.AcceptInvite(r.Context(), crypto.HashToken(strings.TrimSpace(req.Token)), user.ID, user.Email)
 	if err != nil {
+		if errors.Is(err, repo.ErrInviteEmailMismatch) {
+			writeJSONError(w, http.StatusForbidden, "este convite foi enviado para outro endereço de e-mail")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "convite inválido, expirado ou já utilizado")
 		return
 	}

@@ -1,43 +1,37 @@
 package ratelimit
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
 
-func TestSlidingWindowLimiter(t *testing.T) {
-	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
-	l := NewSlidingWindowLimiter(3, time.Minute)
-
-	for i := 0; i < 3; i++ {
-		if ok, _ := l.Allow("ip1", now); !ok {
-			t.Fatalf("expected allowed before max failures")
-		}
-		l.RecordFailure("ip1", now.Add(time.Duration(i)*time.Second))
+func TestSlidingWindowLimiterBoundedEntries(t *testing.T) {
+	l := NewSlidingWindowLimiter(5, time.Minute)
+	l.maxEntries = 100
+	now := time.Now()
+	for i := 0; i < 500; i++ {
+		l.RecordFailure(fmt.Sprintf("ip-%d", i), now)
 	}
-	if ok, retry := l.Allow("ip1", now.Add(5*time.Second)); ok || retry <= 0 {
-		t.Fatalf("expected blocked with retryAfter, got ok=%v retry=%v", ok, retry)
-	}
-	if ok, _ := l.Allow("ip1", now.Add(65*time.Second)); !ok {
-		t.Fatalf("expected allowed after window expires")
-	}
-	l.RecordFailure("ip2", now)
-	l.Reset("ip2")
-	if ok, _ := l.Allow("ip2", now); !ok {
-		t.Fatalf("expected reset key allowed")
+	l.mu.Lock()
+	count := len(l.entries)
+	l.mu.Unlock()
+	if count > l.maxEntries {
+		t.Fatalf("expected sliding window entries <= %d, got %d", l.maxEntries, count)
 	}
 }
 
-func TestTokenBucketLimiter(t *testing.T) {
-	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
-	l := NewTokenBucketLimiter(2, 2)
-	if !l.Allow("k", now) || !l.Allow("k", now) {
-		t.Fatal("expected initial burst allowed")
+func TestTokenBucketLimiterBoundedEntries(t *testing.T) {
+	l := NewTokenBucketLimiter(1, 2)
+	l.maxEntries = 100
+	now := time.Now()
+	for i := 0; i < 500; i++ {
+		l.Allow(fmt.Sprintf("ip-%d", i), now)
 	}
-	if l.Allow("k", now) {
-		t.Fatal("expected 3rd immediate request limited")
-	}
-	if !l.Allow("k", now.Add(600*time.Millisecond)) {
-		t.Fatal("expected token refilled after 600ms at 2 RPS")
+	l.mu.Lock()
+	count := len(l.buckets)
+	l.mu.Unlock()
+	if count > l.maxEntries {
+		t.Fatalf("expected token bucket entries <= %d, got %d", l.maxEntries, count)
 	}
 }

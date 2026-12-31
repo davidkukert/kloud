@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 )
 
 // Notification describes an S3-style object event payload dispatched to matching webhooks.
@@ -35,9 +37,12 @@ type job struct {
 
 // Dispatcher delivers HMAC-signed webhook notifications asynchronously with bounded retries.
 type Dispatcher struct {
-	client *http.Client
-	ch     chan job
-	wg     sync.WaitGroup
+	mu           sync.RWMutex
+	client       *http.Client
+	cipher       *crypto.Cipher
+	allowPrivate bool
+	ch           chan job
+	wg           sync.WaitGroup
 }
 
 func NewDispatcher(bufferSize int, workers int) *Dispatcher {
@@ -48,7 +53,7 @@ func NewDispatcher(bufferSize int, workers int) *Dispatcher {
 		workers = 2
 	}
 	d := &Dispatcher{
-		client: &http.Client{Timeout: 8 * time.Second},
+		client: netutil.SafeHTTPClient(8*time.Second, false, false),
 		ch:     make(chan job, bufferSize),
 	}
 	for i := 0; i < workers; i++ {
@@ -56,6 +61,27 @@ func NewDispatcher(bufferSize int, workers int) *Dispatcher {
 		go d.loop()
 	}
 	return d
+}
+
+// SetCipher configures the cipher used to decrypt WebhookRule.SecretEnc values.
+func (d *Dispatcher) SetCipher(c *crypto.Cipher) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.cipher = c
+	d.mu.Unlock()
+}
+
+// SetAllowPrivateTargets toggles whether private/loopback webhook destinations are permitted (for tests/internal networks).
+func (d *Dispatcher) SetAllowPrivateTargets(allow bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.allowPrivate = allow
+	d.client = netutil.SafeHTTPClient(8*time.Second, allow, false)
+	d.mu.Unlock()
 }
 
 func (d *Dispatcher) Close() {
@@ -108,10 +134,31 @@ func (d *Dispatcher) loop() {
 }
 
 func (d *Dispatcher) deliver(j job) {
+	d.mu.RLock()
+	client := d.client
+	cipher := d.cipher
+	allowPrivate := d.allowPrivate
+	d.mu.RUnlock()
+
+	if err := netutil.ValidateExternalURL(j.rule.URL, allowPrivate); err != nil {
+		slog.Warn("webhook bloqueado por política SSRF", "url", j.rule.URL, "err", err)
+		return
+	}
+
+	secret := j.rule.Secret
+	if j.rule.SecretEnc != "" && cipher != nil {
+		dec, err := cipher.Decrypt(j.rule.SecretEnc)
+		if err != nil {
+			slog.Warn("falha ao descriptografar segredo do webhook", "rule_id", j.rule.ID, "err", err)
+			return
+		}
+		secret = dec
+	}
+
 	backoffs := []time.Duration{0, 200 * time.Millisecond, 800 * time.Millisecond}
 	sig := ""
-	if j.rule.Secret != "" {
-		mac := hmac.New(sha256.New, []byte(j.rule.Secret))
+	if secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
 		mac.Write(j.payload)
 		sig = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
@@ -128,7 +175,7 @@ func (d *Dispatcher) deliver(j job) {
 		if sig != "" {
 			req.Header.Set("X-Kloud-Signature-256", sig)
 		}
-		resp, err := d.client.Do(req)
+		resp, err := client.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {

@@ -68,8 +68,8 @@ export function canPreviewImage(contentType, key) {
   return /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(key || '');
 }
 
-export function canPreviewPDF(contentType, key) {
-  return (contentType || '').toLowerCase() === 'application/pdf' || /\.pdf$/i.test(key || '');
+export function canPreviewPDF(contentType) {
+  return (contentType || '').split(';')[0].trim().toLowerCase() === 'application/pdf';
 }
 
 export function canPreviewVideo(contentType, key) {

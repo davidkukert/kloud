@@ -5,30 +5,38 @@ import (
 	"testing"
 )
 
-func TestRealClientIP(t *testing.T) {
-	trusted := ParseCIDRs([]string{"10.0.0.0/8", "127.0.0.1"})
+func TestRealClientIPRightToLeftAndIPv4Mapped(t *testing.T) {
+	trusted := ParseCIDRs([]string{"10.0.0.0/8", "::ffff:172.16.0.0/108"})
 
-	// Untrusted peer spoofing X-Forwarded-For must be ignored.
-	reqUntrusted := httptest.NewRequest("GET", "/", nil)
-	reqUntrusted.RemoteAddr = "203.0.113.9:4321"
-	reqUntrusted.Header.Set("X-Forwarded-For", "198.51.100.1")
-	if got := RealClientIP(reqUntrusted, trusted); got != "203.0.113.9" {
-		t.Fatalf("expected untrusted peer IP, got %s", got)
+	// Untrusted direct peer must ignore X-Forwarded-For and X-Real-IP.
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "203.0.113.10:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	req.Header.Set("X-Real-IP", "198.51.100.2")
+	if got := RealClientIP(req, trusted); got != "203.0.113.10" {
+		t.Fatalf("untrusted peer: got %q want 203.0.113.10", got)
 	}
 
-	// Trusted proxy forwards real client IP.
-	reqTrusted := httptest.NewRequest("GET", "/", nil)
-	reqTrusted.RemoteAddr = "10.0.0.5:8080"
-	reqTrusted.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.5")
-	if got := RealClientIP(reqTrusted, trusted); got != "198.51.100.7" {
-		t.Fatalf("expected forwarded client IP, got %s", got)
+	// Chained trusted proxies with spoofed leftmost XFF entry: must pick rightmost untrusted IP.
+	req2 := httptest.NewRequest("GET", "/", nil)
+	req2.RemoteAddr = "[::ffff:10.0.0.5]:443"
+	req2.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.77, 10.1.2.3")
+	if got := RealClientIP(req2, trusted); got != "198.51.100.77" {
+		t.Fatalf("chained proxy XFF: got %q want 198.51.100.77", got)
 	}
 
-	// Fallback to X-Real-IP when XFF absent.
-	reqXRI := httptest.NewRequest("GET", "/", nil)
-	reqXRI.RemoteAddr = "127.0.0.1:9999"
-	reqXRI.Header.Set("X-Real-IP", "198.51.100.42")
-	if got := RealClientIP(reqXRI, trusted); got != "198.51.100.42" {
-		t.Fatalf("expected X-Real-IP, got %s", got)
+	// IPv4-mapped IPv6 CIDR normalized in ParseCIDRs matches IPv4 remote peer.
+	if !IsTrustedProxy("172.16.1.1:9000", trusted) {
+		t.Fatal("expected 172.16.1.1 to match normalized ::ffff:172.16.0.0/108")
+	}
+	if !IsTrustedProxy("[::ffff:10.9.8.7]:9000", trusted) {
+		t.Fatal("expected ::ffff:10.9.8.7 to match 10.0.0.0/8")
+	}
+	// IPv4-mapped spoofed entry in XFF still unmaps cleanly.
+	req3 := httptest.NewRequest("GET", "/", nil)
+	req3.RemoteAddr = "10.0.0.1:8080"
+	req3.Header.Set("X-Forwarded-For", "198.51.100.99, ::ffff:172.16.2.3")
+	if got := RealClientIP(req3, trusted); got != "198.51.100.99" {
+		t.Fatalf("mapped proxy in XFF: got %q want 198.51.100.99", got)
 	}
 }

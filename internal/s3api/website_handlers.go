@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
+	"github.com/davidkukert/kloud/internal/policy"
 	"github.com/davidkukert/kloud/internal/service"
 )
 
@@ -91,6 +93,22 @@ func (s *Server) handleDeleteBucketWebsite(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func websitePolicyDenied(bucket *model.Bucket, key, remoteIP string) bool {
+	if bucket == nil || len(bucket.PolicyJSON) == 0 {
+		return false
+	}
+	var doc policy.Document
+	if err := json.Unmarshal(bucket.PolicyJSON, &doc); err != nil {
+		return false
+	}
+	return policy.Evaluate(&doc, policy.EvalRequest{
+		Action:     "s3:GetObject",
+		BucketName: bucket.Name,
+		ObjectKey:  key,
+		RemoteIP:   remoteIP,
+	}) == policy.DecisionDeny
+}
+
 // ServeStaticWebsite serves static website content from a bucket configured with website_json.
 // Shared between the S3 listener (*.KLOUD_WEBSITE_DOMAIN) and the Console listener (/web/{bucket}/...).
 func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *http.Request, bucketName, reqPath string) {
@@ -111,16 +129,26 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 		return
 	}
 
+	remoteIP := netutil.RealClientIP(r, netutil.ParseCIDRs(svc.Cfg.TrustedProxies))
 	key := strings.TrimPrefix(reqPath, "/")
 	if key == "" || strings.HasSuffix(key, "/") {
 		key += cfg.IndexDocument
+	}
+	if websitePolicyDenied(bucket, key, remoteIP) {
+		http.Error(w, "Access Denied", http.StatusForbidden)
+		return
 	}
 
 	obj, err := svc.Objects.GetLatestObject(r.Context(), bucket.ID, key)
 	if err != nil || obj.IsDeleteMarker {
 		// Try <key>/<indexDocument>
 		if !strings.HasSuffix(key, cfg.IndexDocument) {
-			if subObj, subErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, key+"/"+cfg.IndexDocument); subErr == nil && !subObj.IsDeleteMarker {
+			subKey := key + "/" + cfg.IndexDocument
+			if websitePolicyDenied(bucket, subKey, remoteIP) {
+				http.Error(w, "Access Denied", http.StatusForbidden)
+				return
+			}
+			if subObj, subErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, subKey); subErr == nil && !subObj.IsDeleteMarker {
 				obj = subObj
 				err = nil
 			}
@@ -128,12 +156,20 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 	}
 	if err != nil || obj.IsDeleteMarker {
 		if cfg.SPAFallback {
+			if websitePolicyDenied(bucket, cfg.IndexDocument, remoteIP) {
+				http.Error(w, "Access Denied", http.StatusForbidden)
+				return
+			}
 			if idxObj, idxErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.IndexDocument); idxErr == nil && !idxObj.IsDeleteMarker {
 				streamWebsiteObject(svc, bucket, w, idxObj, http.StatusOK)
 				return
 			}
 		}
 		if cfg.ErrorDocument != "" {
+			if websitePolicyDenied(bucket, cfg.ErrorDocument, remoteIP) {
+				http.Error(w, "Access Denied", http.StatusForbidden)
+				return
+			}
 			if errObj, eErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.ErrorDocument); eErr == nil && !errObj.IsDeleteMarker {
 				streamWebsiteObject(svc, bucket, w, errObj, http.StatusNotFound)
 				return
@@ -153,6 +189,7 @@ func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w ht
 	}
 	defer rc.Close()
 	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.WriteHeader(status)
 	n, _ := io.Copy(w, rc)

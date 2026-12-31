@@ -42,19 +42,27 @@ func ComputeTOTP(secret string, t time.Time) (string, error) {
 	return fmt.Sprintf("%06d", code), nil
 }
 
-// ValidateTOTP validates a 6-digit code with a ±1 step (30s) clock-skew window.
-func ValidateTOTP(secret, code string, now time.Time) bool {
+// ValidateTOTPWithStep validates a 6-digit code with a ±1 step (30s) clock-skew window
+// and returns the matched 30s time step for replay prevention.
+func ValidateTOTPWithStep(secret, code string, now time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != 6 {
-		return false
+		return 0, false
 	}
 	for _, delta := range []time.Duration{-30 * time.Second, 0, 30 * time.Second} {
-		expected, err := ComputeTOTP(secret, now.Add(delta))
+		ts := now.Add(delta)
+		expected, err := ComputeTOTP(secret, ts)
 		if err == nil && hmac.Equal([]byte(expected), []byte(code)) {
-			return true
+			return ts.UTC().Unix() / 30, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// ValidateTOTP validates a 6-digit code with a ±1 step (30s) clock-skew window.
+func ValidateTOTP(secret, code string, now time.Time) bool {
+	_, ok := ValidateTOTPWithStep(secret, code, now)
+	return ok
 }
 
 // BuildOTPAuthURI returns an otpauth:// URI suitable for authenticator apps and QR codes.

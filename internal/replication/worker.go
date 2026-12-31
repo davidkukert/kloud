@@ -1,19 +1,20 @@
 package replication
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
@@ -47,7 +48,7 @@ func (w *Worker) NotifyPut(srcBucket *model.Bucket, key string) {
 			if !rule.IsActive || (rule.Prefix != "" && !strings.HasPrefix(key, rule.Prefix)) {
 				continue
 			}
-			if err := w.replicateOnePut(ctx, rule, obj); err != nil {
+			if err := w.replicateOnePut(ctx, srcBucket, rule, obj); err != nil {
 				slog.Warn("falha na replicação", "rule", rule.Name, "key", key, "err", err)
 				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
 			} else {
@@ -73,7 +74,7 @@ func (w *Worker) NotifyDelete(srcBucket *model.Bucket, key string) {
 			if !rule.IsActive || !rule.ReplicateDeletes || (rule.Prefix != "" && !strings.HasPrefix(key, rule.Prefix)) {
 				continue
 			}
-			if err := w.replicateOneDelete(ctx, rule, key); err != nil {
+			if err := w.replicateOneDelete(ctx, srcBucket, rule, key); err != nil {
 				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
 			} else {
 				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, "")
@@ -106,7 +107,7 @@ func (w *Worker) SyncRuleNow(ctx context.Context, ruleID uuid.UUID) (synced int,
 		}
 		for i := range out.Objects {
 			obj := &out.Objects[i]
-			if err := w.replicateOnePut(ctx, *rule, obj); err != nil {
+			if err := w.replicateOnePut(ctx, srcBucket, *rule, obj); err != nil {
 				w.svc.Replication.UpdateRuleStatus(ctx, rule.ID, err.Error())
 				return synced, err
 			}
@@ -121,11 +122,14 @@ func (w *Worker) SyncRuleNow(ctx context.Context, ruleID uuid.UUID) (synced int,
 	return synced, nil
 }
 
-func (w *Worker) replicateOnePut(ctx context.Context, rule model.ReplicationRule, obj *model.ObjectVersion) error {
+func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, rule model.ReplicationRule, obj *model.ObjectVersion) error {
 	if rule.DestType == "local" {
 		dstBucket, err := w.svc.Buckets.GetBucketByName(ctx, rule.DestBucket)
 		if err != nil {
 			return fmt.Errorf("destination bucket %q: %w", rule.DestBucket, err)
+		}
+		if dstBucket.BillingOrgID() != srcBucket.BillingOrgID() {
+			return service.ErrForbidden
 		}
 		_, err = w.svc.CopyObjectWithOptions(ctx, obj, dstBucket, obj.Key, obj.ContentType, obj.UserMetadata, obj.Tags, dstBucket.DefaultEncryption)
 		return err
@@ -141,25 +145,25 @@ func (w *Worker) replicateOnePut(ctx context.Context, rule model.ReplicationRule
 	}
 	defer rc.Close()
 
-	data, err := io.ReadAll(rc)
-	if err != nil {
-		return err
-	}
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(rule.DestBucket),
-		Key:         aws.String(obj.Key),
-		Body:        bytes.NewReader(data),
-		ContentType: aws.String(obj.ContentType),
-		Metadata:    obj.UserMetadata,
+		Bucket:        aws.String(rule.DestBucket),
+		Key:           aws.String(obj.Key),
+		Body:          rc,
+		ContentLength: aws.Int64(obj.Size),
+		ContentType:   aws.String(obj.ContentType),
+		Metadata:      obj.UserMetadata,
 	})
 	return err
 }
 
-func (w *Worker) replicateOneDelete(ctx context.Context, rule model.ReplicationRule, key string) error {
+func (w *Worker) replicateOneDelete(ctx context.Context, srcBucket *model.Bucket, rule model.ReplicationRule, key string) error {
 	if rule.DestType == "local" {
 		dstBucket, err := w.svc.Buckets.GetBucketByName(ctx, rule.DestBucket)
 		if err != nil {
 			return err
+		}
+		if dstBucket.BillingOrgID() != srcBucket.BillingOrgID() {
+			return service.ErrForbidden
 		}
 		_, err = w.svc.DeleteObject(ctx, dstBucket, key, "")
 		return err
@@ -176,6 +180,12 @@ func (w *Worker) replicateOneDelete(ctx context.Context, rule model.ReplicationR
 }
 
 func (w *Worker) buildRemoteClient(ctx context.Context, rule model.ReplicationRule) (*s3.Client, error) {
+	allowPrivate := w.svc.Cfg != nil && w.svc.Cfg.AllowPrivateTargets
+	if rule.DestEndpoint != "" {
+		if err := netutil.ValidateExternalURL(rule.DestEndpoint, allowPrivate); err != nil {
+			return nil, err
+		}
+	}
 	secret := ""
 	if rule.DestSecretEnc != "" {
 		dec, err := w.svc.Cipher.Decrypt(rule.DestSecretEnc)
@@ -190,6 +200,16 @@ func (w *Worker) buildRemoteClient(ctx context.Context, rule model.ReplicationRu
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion(region),
+		awsconfig.WithHTTPClient(
+			awshttp.NewBuildableClient().
+				WithTimeout(60*time.Second).
+				WithTransportOptions(func(tr *http.Transport) {
+					tr.DialContext = netutil.SafeDialContext(allowPrivate)
+					if !allowPrivate {
+						tr.Proxy = nil
+					}
+				}),
+		),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(rule.DestAccessKey, secret, "")),
 	)
 	if err != nil {

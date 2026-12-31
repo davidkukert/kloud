@@ -135,7 +135,7 @@ func (s *Server) handleUpdateAccessKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "chave não encontrada")
 		return
 	}
-	if user.Role != model.RoleAdmin && existing.UserID != user.ID {
+	if !s.canManageAccessKey(r, user, existing) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -170,7 +170,7 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar chave")
 		return
 	}
-	if user.Role != model.RoleAdmin && existing.UserID != user.ID {
+	if !s.canManageAccessKey(r, user, existing) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
 		return
 	}
@@ -179,4 +179,19 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) canManageAccessKey(r *http.Request, user *model.User, ak *model.AccessKey) bool {
+	if user == nil || ak == nil {
+		return false
+	}
+	if user.Role == model.RoleAdmin || ak.UserID == user.ID {
+		return true
+	}
+	if s.svc.Orgs != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil {
+		if role, err := s.svc.Orgs.GetMemberRole(r.Context(), *ak.OrgID, user.ID); err == nil && model.OrgRoleCanManageMembers(role) {
+			return true
+		}
+	}
+	return false
 }

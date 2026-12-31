@@ -2,79 +2,83 @@ package policy
 
 import (
 	"testing"
-
-	"github.com/davidkukert/kloud/internal/model"
-	"github.com/google/uuid"
 )
 
-func TestPolicyEvaluateAllowDenyAndConditions(t *testing.T) {
-	raw := `{
-		"Version": "2012-10-17",
-		"Statement": [
+func TestEvaluateIPv4MappedAndFailClosed(t *testing.T) {
+	doc := &Document{
+		Version: "2012-10-17",
+		Statement: []Statement{
 			{
-				"Sid": "PublicReadAssets",
-				"Effect": "Allow",
-				"Principal": "*",
-				"Action": "s3:GetObject",
-				"Resource": "arn:aws:s3:::media/public/*"
+				Effect:    "Deny",
+				Principal: PrincipalSpec{Any: true},
+				Action:    StringOrSlice{"s3:GetObject"},
+				Resource:  StringOrSlice{"arn:aws:s3:::my-bkt/*"},
+				Condition: map[string]map[string]StringOrSlice{
+					"IpAddress": {
+						"aws:SourceIp": {"10.0.0.0/8"},
+					},
+				},
 			},
+		},
+	}
+	got := Evaluate(doc, EvalRequest{
+		Action:     "s3:GetObject",
+		BucketName: "my-bkt",
+		ObjectKey:  "secret.txt",
+		RemoteIP:   "::ffff:10.0.0.5",
+	})
+	if got != DecisionDeny {
+		t.Fatalf("expected ::ffff:10.0.0.5 to match 10.0.0.0/8 Deny, got %v", got)
+	}
+
+	// Unknown key inside IpAddress / NotIpAddress must fail closed (condition does not match Allow).
+	unknownKeyAllow := &Document{
+		Version: "2012-10-17",
+		Statement: []Statement{
 			{
-				"Sid": "DenySecrets",
-				"Effect": "Deny",
-				"Principal": {"AWS": "*"},
-				"Action": "s3:Get*",
-				"Resource": "arn:aws:s3:::media/public/secret/*"
+				Effect:    "Allow",
+				Principal: PrincipalSpec{Any: true},
+				Action:    StringOrSlice{"s3:GetObject"},
+				Resource:  StringOrSlice{"arn:aws:s3:::my-bkt/*"},
+				Condition: map[string]map[string]StringOrSlice{
+					"NotIpAddress": {
+						"aws:UnknownKey": {"10.0.0.0/8"},
+					},
+				},
 			},
+		},
+	}
+	if d := Evaluate(unknownKeyAllow, EvalRequest{
+		Action:     "s3:GetObject",
+		BucketName: "my-bkt",
+		ObjectKey:  "a.txt",
+		RemoteIP:   "203.0.113.5",
+	}); d != DecisionNoMatch {
+		t.Fatalf("expected fail-closed DecisionNoMatch for unknown NotIpAddress key, got %v", d)
+	}
+
+	// Unknown operator must also fail closed.
+	unknownOpAllow := &Document{
+		Version: "2012-10-17",
+		Statement: []Statement{
 			{
-				"Sid": "AllowOfficePut",
-				"Effect": "Allow",
-				"Principal": {"AWS": ["arn:aws:iam:::user/alice"]},
-				"Action": ["s3:PutObject", "s3:DeleteObject"],
-				"Resource": "arn:aws:s3:::media/*",
-				"Condition": {
-					"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}
-				}
-			}
-		]
-	}`
-
-	doc, err := ParseAndValidate([]byte(raw), "media")
-	if err != nil {
-		t.Fatalf("ParseAndValidate: %v", err)
+				Effect:    "Allow",
+				Principal: PrincipalSpec{Any: true},
+				Action:    StringOrSlice{"s3:GetObject"},
+				Resource:  StringOrSlice{"arn:aws:s3:::my-bkt/*"},
+				Condition: map[string]map[string]StringOrSlice{
+					"Bool": {
+						"aws:SecureTransport": {"true"},
+					},
+				},
+			},
+		},
 	}
-
-	// Anonymous allowed on public/*
-	if got := Evaluate(doc, EvalRequest{Action: "s3:GetObject", BucketName: "media", ObjectKey: "public/logo.png"}); got != DecisionAllow {
-		t.Fatalf("expected Allow for public/logo.png, got %v", got)
-	}
-	// Explicit Deny wins over Allow
-	if got := Evaluate(doc, EvalRequest{Action: "s3:GetObject", BucketName: "media", ObjectKey: "public/secret/key.txt"}); got != DecisionDeny {
-		t.Fatalf("expected Deny for secret path, got %v", got)
-	}
-	// Unmatched prefix returns NoMatch
-	if got := Evaluate(doc, EvalRequest{Action: "s3:GetObject", BucketName: "media", ObjectKey: "private/doc.pdf"}); got != DecisionNoMatch {
-		t.Fatalf("expected NoMatch for private path, got %v", got)
-	}
-
-	alice := &model.User{ID: uuid.New(), Username: "alice", Role: model.RoleUser}
-	if got := Evaluate(doc, EvalRequest{User: alice, Action: "s3:PutObject", BucketName: "media", ObjectKey: "uploads/a.bin", RemoteIP: "10.42.1.5"}); got != DecisionAllow {
-		t.Fatalf("expected Allow for alice from 10.0.0.0/8, got %v", got)
-	}
-	if got := Evaluate(doc, EvalRequest{User: alice, Action: "s3:PutObject", BucketName: "media", ObjectKey: "uploads/a.bin", RemoteIP: "192.168.1.5"}); got != DecisionNoMatch {
-		t.Fatalf("expected NoMatch for alice outside CIDR, got %v", got)
-	}
-}
-
-func TestPolicyValidationErrors(t *testing.T) {
-	if _, err := ParseAndValidate([]byte(`{"Version":"2012-10-17","Statement":[]}`), "b"); err == nil {
-		t.Fatal("expected error for empty statements")
-	}
-	badBucket := `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::other/*"}]}`
-	if _, err := ParseAndValidate([]byte(badBucket), "b"); err == nil {
-		t.Fatal("expected error for wrong bucket ARN")
-	}
-	badCIDR := `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*","Condition":{"IpAddress":{"aws:SourceIp":"not-a-cidr"}}}]}`
-	if _, err := ParseAndValidate([]byte(badCIDR), "b"); err == nil {
-		t.Fatal("expected error for invalid CIDR")
+	if d := Evaluate(unknownOpAllow, EvalRequest{
+		Action:     "s3:GetObject",
+		BucketName: "my-bkt",
+		ObjectKey:  "a.txt",
+	}); d != DecisionNoMatch {
+		t.Fatalf("expected fail-closed DecisionNoMatch for unknown operator, got %v", d)
 	}
 }

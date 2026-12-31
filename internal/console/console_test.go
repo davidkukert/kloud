@@ -135,6 +135,8 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	svc.Replication = repo.NewReplicationRepo(pool)
 	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Events = events.NewDispatcher(64, 2)
+	svc.Events.SetCipher(cipher)
+	svc.Events.SetAllowPrivateTargets(cfg.AllowPrivateTargets)
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
 		dk, _ := store.DiskUsage()
@@ -1094,7 +1096,7 @@ func TestConsoleOIDCOnlyAndBearerJWT(t *testing.T) {
 }
 
 func TestConsoleSharesThumbnailsRangeMetadataWebhooksScrubAndRotateKey(t *testing.T) {
-	env := setupConsoleEnv(t, nil)
+	env := setupConsoleEnv(t, func(c *config.Config) { c.AllowPrivateTargets = true })
 	ctx := context.Background()
 
 	// Start HMAC webhook receiver.
@@ -1329,7 +1331,7 @@ func TestConsoleSharesThumbnailsRangeMetadataWebhooksScrubAndRotateKey(t *testin
 }
 
 func TestConsoleBillingAndUsage(t *testing.T) {
-	env := setupConsoleEnv(t, nil)
+	env := setupConsoleEnv(t, func(c *config.Config) { c.AllowPrivateTargets = true })
 	ctx := context.Background()
 
 	var mu sync.Mutex
@@ -2063,7 +2065,7 @@ func TestConsole_PaymentGatewayAutoSettlementAndReactivation(t *testing.T) {
 }
 
 func TestConsole_MigrationsAPI(t *testing.T) {
-	env := setupConsoleEnv(t, nil)
+	env := setupConsoleEnv(t, func(c *config.Config) { c.AllowPrivateTargets = true })
 	jar, _ := cookiejar.New(nil)
 	adminClient := &http.Client{Jar: jar}
 

@@ -143,8 +143,11 @@ docker compose up --build -d
 | `KLOUD_GC_GRACE_PERIOD` | `1h` | Período de carência antes de remover blobs órfãos |
 | `KLOUD_SCRUB_INTERVAL` | `24h` | Intervalo de verificação automática de integridade (Scrub) |
 | `KLOUD_AUDIT_RETENTION_DAYS` | `90` | Retenção de logs de auditoria em dias |
-| `KLOUD_METRICS_ENABLED` | `true` | Habilita `GET :9001/metrics` (Prometheus) |
-| `KLOUD_TRUSTED_PROXIES` | `""` | CIDRs/IPs CSV autorizados a informar `X-Forwarded-For` / `X-Real-IP` |
+| `KLOUD_METRICS_ENABLED` | `true` | Habilita `GET :9001/metrics` (Prometheus, protegido por admin ou `KLOUD_METRICS_TOKEN`) |
+| `KLOUD_METRICS_TOKEN` | `""` | Bearer token dedicado opcional para scrapers Prometheus em `GET /metrics` |
+| `KLOUD_ALLOW_PRIVATE_NETWORK_TARGETS` | `false` | Permite webhooks/replicação/migração para IPs privados ou loopback (desative em produção) |
+| `KLOUD_ALLOW_INSECURE_DEFAULTS` | `true` *(HTTP)* / `false` *(HTTPS)* | Permite iniciar com chave dev ou gateway `simulated` em URLs HTTPS |
+| `KLOUD_TRUSTED_PROXIES` | `""` | CIDRs/IPs CSV autorizados a informar `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto` |
 | `KLOUD_TLS_CERT` / `KLOUD_TLS_KEY` | `""` | Certificado e chave TLS manuais |
 | `KLOUD_ACME_DOMAINS` | `""` | Domínios CSV para certificados Let's Encrypt automáticos |
 | `KLOUD_ACME_AUTO_CUSTOM_DOMAINS` | `false` | Habilita emissão/renovação ACME dinâmica para domínios personalizados verificados |
@@ -158,12 +161,12 @@ docker compose up --build -d
 | `KLOUD_REQUIRE_EMAIL_VERIFICATION` | `false` | Bloqueia login até confirmação do e-mail cadastrado |
 | `KLOUD_MAIL_DRIVER` | `log` | Driver de e-mail transacional: `log`, `smtp` ou `resend` |
 | `KLOUD_MAIL_FROM` | `Kloud <noreply@kloud.local>` | Remetente padrão dos e-mails |
-| `KLOUD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `TLS` | `""` / `587` / `starttls` | Configuração do servidor SMTP (`starttls`, `tls`, `none`) |
+| `KLOUD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `TLS` | `""` / `587` / `starttls` | Configuração do servidor SMTP (`starttls` fail-closed, `tls`, `none`) |
 | `KLOUD_RESEND_API_KEY` / `BASE_URL` | `""` | Credenciais para envio via API Resend |
 | `KLOUD_PAYMENT_PROVIDER` | *(auto)* | `simulated`, `asaas` ou `stripe` (auto-detecta pela chave configurada) |
-| `KLOUD_PAYMENT_WEBHOOK_SECRET` | `""` | Segredo de verificação dos webhooks do gateway de pagamento |
-| `KLOUD_ASAAS_API_KEY` / `BASE_URL` | `""` | Credenciais da API v3 do Asaas (Pix / Cartão) |
-| `KLOUD_STRIPE_SECRET_KEY` / `BASE_URL` | `""` | Credenciais da API Stripe (Checkout BRL) |
+| `KLOUD_PAYMENT_WEBHOOK_SECRET` | `""` | Segredo de verificação dos webhooks do provedor de pagamento ativo |
+| `KLOUD_ASAAS_API_KEY` / `BASE_URL` / `WEBHOOK_SECRET` | `""` | Credenciais e segredo de webhook da API v3 do Asaas (Pix / Cartão) |
+| `KLOUD_STRIPE_SECRET_KEY` / `BASE_URL` / `WEBHOOK_SECRET` | `""` | Credenciais e segredo de webhook da API Stripe (Checkout BRL) |
 | `KLOUD_PIX_MERCHANT_KEY` / `NAME` / `CITY` | `kloud@pix.local` / `KLOUD CLOUD` / `SAO PAULO` | Dados do recebedor para geração de Pix EMVCo no modo sandbox |
 | `KLOUD_OIDC_ISSUER` | `""` | URL do emissor OpenID Connect (ex.: `https://auth.kukert.com`) |
 | `KLOUD_OIDC_CLIENT_ID` | `""` | Client ID OIDC |

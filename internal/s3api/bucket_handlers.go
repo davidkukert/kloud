@@ -189,7 +189,7 @@ func (s *Server) handleGetBucketLocation(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketVersioning", "", "")
 	if err != nil {
 		return
 	}
@@ -201,7 +201,7 @@ func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, ak, bucketName)
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketVersioning", "", "")
 	if err != nil {
 		return
 	}
@@ -215,6 +215,10 @@ func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Reques
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "Versioning status must be Enabled or Suspended.", "/"+bucketName)
 		return
 	}
+	if bucket.ObjectLockEnabled && cfg.Status == model.VersioningSuspended {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidBucketState", "Versioning cannot be suspended on a bucket with Object Lock enabled.", "/"+bucketName)
+		return
+	}
 	if err := s.svc.Buckets.UpdateBucketVersioning(r.Context(), bucket.ID, cfg.Status); err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
@@ -223,7 +227,7 @@ func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleGetBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
-	bucket, err := s.loadBucketForRead(w, r, user, ak, bucketName)
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:GetBucketAcl", "", "")
 	if err != nil {
 		return
 	}
@@ -256,7 +260,7 @@ func (s *Server) handleGetBucketAcl(w http.ResponseWriter, r *http.Request, user
 }
 
 func (s *Server) handlePutBucketAcl(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName string) {
-	bucket, err := s.loadBucketForWrite(w, r, user, ak, bucketName)
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutBucketAcl", "", "")
 	if err != nil {
 		return
 	}
@@ -518,7 +522,7 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed.", "/"+bucketName)
 		return
 	}
-	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && user != nil && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
 	result := deleteResultXML{XMLNS: s3XMLNS}
 	for _, obj := range req.Objects {
 		if obj.Key == "" {

@@ -5,15 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
@@ -94,12 +97,27 @@ func NormalizePreset(preset, endpoint, region string, pathStyle bool) (normPrese
 	return normPreset, normEndpoint, normRegion, normPathStyle
 }
 
-func buildS3Client(ctx context.Context, endpoint, region, accessKey, secretKey string, usePathStyle bool) (*s3.Client, error) {
+func buildS3Client(ctx context.Context, endpoint, region, accessKey, secretKey string, usePathStyle, allowPrivate bool) (*s3.Client, error) {
+	if endpoint != "" {
+		if err := netutil.ValidateExternalURL(endpoint, allowPrivate); err != nil {
+			return nil, err
+		}
+	}
 	if region == "" {
 		region = "us-east-1"
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion(region),
+		awsconfig.WithHTTPClient(
+			awshttp.NewBuildableClient().
+				WithTimeout(60*time.Second).
+				WithTransportOptions(func(tr *http.Transport) {
+					tr.DialContext = netutil.SafeDialContext(allowPrivate)
+					if !allowPrivate {
+						tr.Proxy = nil
+					}
+				}),
+		),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
 	)
 	if err != nil {
@@ -120,10 +138,11 @@ func (w *Worker) TestConnection(ctx context.Context, in TestInput) (*TestResult,
 	if bucket == "" || strings.TrimSpace(in.AccessKey) == "" || in.SecretKey == "" {
 		return nil, fmt.Errorf("informe bucket, access key e secret key de origem")
 	}
+	allowPrivate := w.svc != nil && w.svc.Cfg != nil && w.svc.Cfg.AllowPrivateTargets
 	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	client, err := buildS3Client(tctx, endpoint, region, strings.TrimSpace(in.AccessKey), in.SecretKey, pathStyle)
+	client, err := buildS3Client(tctx, endpoint, region, strings.TrimSpace(in.AccessKey), in.SecretKey, pathStyle, allowPrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -232,25 +251,32 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 		finish("failed", "falha ao descriptografar credencial de origem")
 		return
 	}
-	client, err := buildS3Client(ctx, job.SourceEndpoint, job.SourceRegion, job.SourceAccessKey, secret, job.UsePathStyle)
+	allowPrivate := w.svc != nil && w.svc.Cfg != nil && w.svc.Cfg.AllowPrivateTargets
+	client, err := buildS3Client(ctx, job.SourceEndpoint, job.SourceRegion, job.SourceAccessKey, secret, job.UsePathStyle, allowPrivate)
 	if err != nil {
 		finish("failed", "falha ao criar cliente S3: "+err.Error())
 		return
 	}
 
-	// Phase 1: list source objects to compute totals.
-	type srcEntry struct {
-		key  string
-		size int64
-	}
-	var entries []srcEntry
-	var totalBytes int64
+	var totalObjs, totalBytes int64
+	var copiedObjs, skippedObjs, failedObjs, copiedBytes int64
+	var lastObjErr string
 	var token *string
 	srcPrefix := strings.TrimPrefix(strings.TrimSpace(job.SourcePrefix), "/")
 	dstPrefix := strings.TrimPrefix(strings.TrimSpace(job.DestPrefix), "/")
+	lastFlush := time.Now()
 
+	flushProgress := func(curKey string, force bool) {
+		if force || time.Since(lastFlush) >= 350*time.Millisecond {
+			_ = w.repos.UpdateJobProgress(context.Background(), jobID, totalObjs, copiedObjs, skippedObjs, failedObjs, totalBytes, copiedBytes, curKey)
+			lastFlush = time.Now()
+		}
+	}
+
+	// Stream page by page so memory remains bounded to one S3 listing page (<= 1000 keys).
 	for {
 		if ctx.Err() != nil {
+			flushProgress("", true)
 			finish("canceled", "cancelada pelo usuário")
 			return
 		}
@@ -268,122 +294,111 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 			return
 		}
 		for _, obj := range out.Contents {
-			k := aws.ToString(obj.Key)
-			sz := aws.ToInt64(obj.Size)
-			entries = append(entries, srcEntry{key: k, size: sz})
-			totalBytes += sz
+			totalObjs++
+			totalBytes += aws.ToInt64(obj.Size)
 		}
-		_ = w.repos.UpdateJobProgress(context.Background(), jobID, int64(len(entries)), 0, 0, 0, totalBytes, 0, "listando origem...")
+		flushProgress("listando origem...", true)
+
+		for _, obj := range out.Contents {
+			srcKey := aws.ToString(obj.Key)
+			srcSize := aws.ToInt64(obj.Size)
+			if ctx.Err() != nil {
+				flushProgress(srcKey, true)
+				finish("canceled", "cancelada pelo usuário")
+				return
+			}
+			rel := srcKey
+			if srcPrefix != "" {
+				rel = strings.TrimPrefix(srcKey, srcPrefix)
+			}
+			destKey := dstPrefix + rel
+			if destKey == "" {
+				skippedObjs++
+				flushProgress(srcKey, false)
+				continue
+			}
+
+			if !job.OverwriteExisting {
+				if existing, err := w.svc.Objects.GetLatestObject(ctx, destBucket.ID, destKey); err == nil && !existing.IsDeleteMarker {
+					skippedObjs++
+					flushProgress(destKey, false)
+					continue
+				}
+			}
+
+			if job.DryRun {
+				copiedObjs++
+				copiedBytes += srcSize
+				flushProgress(destKey, false)
+				continue
+			}
+
+			if w.svc.Billing != nil {
+				if err := w.svc.Billing.CheckAccess(ctx, destBucket.BillingOrgID(), "write", srcSize); err != nil {
+					flushProgress(destKey, true)
+					finish("failed", "bloqueado por cobrança/limite do plano: "+err.Error())
+					return
+				}
+			}
+
+			getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: aws.String(job.SourceBucket),
+				Key:    aws.String(srcKey),
+			})
+			if err != nil {
+				failedObjs++
+				lastObjErr = fmt.Sprintf("%s: %v", srcKey, err)
+				flushProgress(destKey, false)
+				continue
+			}
+
+			ct := aws.ToString(getOut.ContentType)
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			var meta map[string]string
+			if job.PreserveMetadata && len(getOut.Metadata) > 0 {
+				meta = getOut.Metadata
+			}
+			var tags map[string]string
+			if job.PreserveTags {
+				if tagOut, terr := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
+					Bucket: aws.String(job.SourceBucket),
+					Key:    aws.String(srcKey),
+				}); terr == nil && len(tagOut.TagSet) > 0 {
+					tags = make(map[string]string, len(tagOut.TagSet))
+					for _, t := range tagOut.TagSet {
+						tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+					}
+				}
+			}
+
+			ver, _, putErr := w.svc.PutObjectWithOptions(ctx, destBucket, destKey, getOut.Body, ct, meta, tags, "")
+			_ = getOut.Body.Close()
+			if putErr != nil {
+				if errors.Is(putErr, service.ErrQuotaExceeded) {
+					flushProgress(destKey, true)
+					finish("failed", "cota do bucket/organização excedida")
+					return
+				}
+				failedObjs++
+				lastObjErr = fmt.Sprintf("%s: %v", destKey, putErr)
+				flushProgress(destKey, false)
+				continue
+			}
+
+			copiedObjs++
+			copiedBytes += ver.Size
+			if w.svc.Billing != nil {
+				w.svc.Billing.RecordUsage(destBucket.BillingOrgID(), destBucket.ID, destBucket.Name, 0, ver.Size, 1, 0)
+			}
+			flushProgress(destKey, false)
+		}
+
 		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
 			break
 		}
 		token = out.NextContinuationToken
-	}
-
-	var copiedObjs, skippedObjs, failedObjs, copiedBytes int64
-	var lastObjErr string
-	lastFlush := time.Now()
-
-	flushProgress := func(curKey string, force bool) {
-		if force || time.Since(lastFlush) >= 350*time.Millisecond {
-			_ = w.repos.UpdateJobProgress(context.Background(), jobID, int64(len(entries)), copiedObjs, skippedObjs, failedObjs, totalBytes, copiedBytes, curKey)
-			lastFlush = time.Now()
-		}
-	}
-
-	// Phase 2: stream objects into destination bucket.
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			flushProgress(entry.key, true)
-			finish("canceled", "cancelada pelo usuário")
-			return
-		}
-		rel := entry.key
-		if srcPrefix != "" {
-			rel = strings.TrimPrefix(entry.key, srcPrefix)
-		}
-		destKey := dstPrefix + rel
-		if destKey == "" {
-			skippedObjs++
-			flushProgress(entry.key, false)
-			continue
-		}
-
-		if !job.OverwriteExisting {
-			if existing, err := w.svc.Objects.GetLatestObject(ctx, destBucket.ID, destKey); err == nil && !existing.IsDeleteMarker {
-				skippedObjs++
-				flushProgress(destKey, false)
-				continue
-			}
-		}
-
-		if job.DryRun {
-			copiedObjs++
-			copiedBytes += entry.size
-			flushProgress(destKey, false)
-			continue
-		}
-
-		if w.svc.Billing != nil {
-			if err := w.svc.Billing.CheckAccess(ctx, destBucket.BillingOrgID(), "write", entry.size); err != nil {
-				flushProgress(destKey, true)
-				finish("failed", "bloqueado por cobrança/limite do plano: "+err.Error())
-				return
-			}
-		}
-
-		getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
-			Bucket: aws.String(job.SourceBucket),
-			Key:    aws.String(entry.key),
-		})
-		if err != nil {
-			failedObjs++
-			lastObjErr = fmt.Sprintf("%s: %v", entry.key, err)
-			flushProgress(destKey, false)
-			continue
-		}
-
-		ct := aws.ToString(getOut.ContentType)
-		if ct == "" {
-			ct = "application/octet-stream"
-		}
-		var meta map[string]string
-		if job.PreserveMetadata && len(getOut.Metadata) > 0 {
-			meta = getOut.Metadata
-		}
-		var tags map[string]string
-		if job.PreserveTags {
-			if tagOut, terr := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(job.SourceBucket),
-				Key:    aws.String(entry.key),
-			}); terr == nil && len(tagOut.TagSet) > 0 {
-				tags = make(map[string]string, len(tagOut.TagSet))
-				for _, t := range tagOut.TagSet {
-					tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
-				}
-			}
-		}
-
-		ver, _, putErr := w.svc.PutObjectWithOptions(ctx, destBucket, destKey, getOut.Body, ct, meta, tags, "")
-		_ = getOut.Body.Close()
-		if putErr != nil {
-			if errors.Is(putErr, service.ErrQuotaExceeded) {
-				flushProgress(destKey, true)
-				finish("failed", "cota do bucket/organização excedida")
-				return
-			}
-			failedObjs++
-			lastObjErr = fmt.Sprintf("%s: %v", destKey, putErr)
-			flushProgress(destKey, false)
-			continue
-		}
-
-		copiedObjs++
-		copiedBytes += ver.Size
-		if w.svc.Billing != nil {
-			w.svc.Billing.RecordUsage(destBucket.BillingOrgID(), destBucket.ID, destBucket.Name, 0, ver.Size, 1, 0)
-		}
-		flushProgress(destKey, false)
 	}
 
 	flushProgress("", true)

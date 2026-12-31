@@ -263,11 +263,11 @@ func matchConditions(cond map[string]map[string]StringOrSlice, req EvalRequest) 
 		for key, expected := range kv {
 			switch op {
 			case "IpAddress":
-				if strings.EqualFold(key, "aws:SourceIp") && !ipMatchesAny(req.RemoteIP, expected) {
+				if !strings.EqualFold(key, "aws:SourceIp") || !ipMatchesAny(req.RemoteIP, expected) {
 					return false
 				}
 			case "NotIpAddress":
-				if strings.EqualFold(key, "aws:SourceIp") && ipMatchesAny(req.RemoteIP, expected) {
+				if !strings.EqualFold(key, "aws:SourceIp") || ipMatchesAny(req.RemoteIP, expected) {
 					return false
 				}
 			case "StringEquals":
@@ -287,6 +287,8 @@ func matchConditions(cond map[string]map[string]StringOrSlice, req EvalRequest) 
 				if !matchAnyWildcard(expected, val, false) {
 					return false
 				}
+			default:
+				return false
 			}
 		}
 	}
@@ -309,12 +311,20 @@ func lookupConditionValue(key string, req EvalRequest) string {
 
 func parseCIDROrIP(raw string) (netip.Prefix, error) {
 	if strings.Contains(raw, "/") {
-		return netip.ParsePrefix(raw)
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		return p.Masked(), nil
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
+	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
@@ -326,6 +336,7 @@ func ipMatchesAny(rawIP string, cidrs []string) bool {
 	if err != nil {
 		return false
 	}
+	addr = addr.Unmap()
 	for _, c := range cidrs {
 		pfx, err := parseCIDROrIP(c)
 		if err == nil && pfx.Contains(addr) {

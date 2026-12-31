@@ -10,6 +10,7 @@ import (
 
 	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
 )
@@ -222,6 +223,7 @@ func (s *Server) handleBillingInvoiceHTML(w http.ResponseWriter, r *http.Request
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-hashes' 'sha256-MguIPR6qNR8D3B+eAlK+bIRTZe8t3wkOY4B/56Me9FU='")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(billing.RenderInvoiceHTML(inv)))
 }
@@ -791,8 +793,12 @@ func (s *Server) handleAdminBillingCreateWebhook(w http.ResponseWriter, r *http.
 	}
 	name := strings.TrimSpace(req.Name)
 	targetURL := strings.TrimSpace(req.URL)
-	if name == "" || (!strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://")) {
-		writeJSONError(w, http.StatusBadRequest, "informe um nome e URL http(s) válida")
+	if name == "" {
+		writeJSONError(w, http.StatusBadRequest, "informe um nome para o webhook")
+		return
+	}
+	if err := netutil.ValidateExternalURL(targetURL, s.svc.Cfg.AllowPrivateTargets); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "URL de webhook inválida ou não permitida pela política de rede")
 		return
 	}
 	secretEnc := ""
@@ -861,8 +867,8 @@ func (s *Server) handleAdminBillingUpdateWebhook(w http.ResponseWriter, r *http.
 	}
 	if req.URL != nil && strings.TrimSpace(*req.URL) != "" {
 		u := strings.TrimSpace(*req.URL)
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-			writeJSONError(w, http.StatusBadRequest, "URL inválida")
+		if err := netutil.ValidateExternalURL(u, s.svc.Cfg.AllowPrivateTargets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "URL de webhook inválida ou não permitida pela política de rede")
 			return
 		}
 		existing.URL = u

@@ -16,6 +16,8 @@ var (
 	ErrProviderNotFound        = errors.New("provedor de pagamento desconhecido")
 	ErrInvoiceNotPayable       = errors.New("fatura não está aberta ou vencida para pagamento")
 	ErrSandboxDisabled         = errors.New("confirmação simulada disponível apenas no modo sandbox")
+	ErrInactiveProvider        = errors.New("provedor de webhook não está ativo")
+	ErrAmountMismatch          = errors.New("valor ou moeda do pagamento diverge da cobrança")
 )
 
 type ChargeRequest struct {
@@ -42,6 +44,8 @@ type WebhookEvent struct {
 	InvoiceID        string
 	Method           string
 	Status           string // "pending" | "paid" | "failed" | "expired" | "refunded"
+	AmountCents      int64
+	Currency         string
 	PaidAt           time.Time
 	Raw              json.RawMessage
 }

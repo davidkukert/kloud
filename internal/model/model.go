@@ -87,7 +87,7 @@ func OrgRoleCanCreateBucket(role string) bool {
 }
 
 func OrgRoleCanManageBucket(role string) bool {
-	return OrgRoleCanWriteObjects(role)
+	return role == OrgRoleOwner || role == OrgRoleAdmin
 }
 
 func OrgRoleCanDeleteBucket(role string) bool {
@@ -182,13 +182,15 @@ type WebsiteConfig struct {
 
 // WebhookRule configures HMAC-signed event notifications for bucket object events.
 type WebhookRule struct {
-	ID      string   `json:"id"`
-	URL     string   `json:"url"`
-	Secret  string   `json:"secret,omitempty"`
-	Events  []string `json:"events"` // e.g. ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]
-	Prefix  string   `json:"prefix,omitempty"`
-	Suffix  string   `json:"suffix,omitempty"`
-	Enabled bool     `json:"enabled"`
+	ID        string   `json:"id"`
+	URL       string   `json:"url"`
+	Secret    string   `json:"secret,omitempty"`
+	SecretEnc string   `json:"secret_enc,omitempty"`
+	HasSecret bool     `json:"has_secret,omitempty"`
+	Events    []string `json:"events"` // e.g. ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]
+	Prefix    string   `json:"prefix,omitempty"`
+	Suffix    string   `json:"suffix,omitempty"`
+	Enabled   bool     `json:"enabled"`
 }
 
 // ObjectLockConfig summarizes a bucket's WORM / Object Lock settings.
@@ -220,7 +222,7 @@ type Bucket struct {
 	DefaultRetentionDays int             `json:"default_retention_days,omitempty"`
 	Compression          string          `json:"compression,omitempty"`
 	WebsiteJSON          json.RawMessage `json:"website_json,omitempty"`
-	WebhooksJSON         json.RawMessage `json:"webhooks_json,omitempty"`
+	WebhooksJSON         json.RawMessage `json:"-"`
 	ObjectCount          int64           `json:"object_count"`
 	TotalSize            int64           `json:"total_size"`
 	CustomDomainCount    int64           `json:"custom_domain_count,omitempty"`

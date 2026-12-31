@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -23,9 +24,22 @@ type postResponseXML struct {
 }
 
 func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucketName string) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	maxBody := s.svc.Cfg.MaxUploadSize + (2 << 20)
+	if s.svc.Cfg.MaxUploadSize <= 0 {
+		maxBody = 64 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeS3Error(w, r, http.StatusRequestEntityTooLarge, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size.", "/"+bucketName)
+			return
+		}
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedPOSTRequest", "Failed to parse multipart form.", "/"+bucketName)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	bucket, err := s.svc.Buckets.GetBucketByName(r.Context(), bucketName)
 	if err != nil {
@@ -76,6 +90,21 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 			s.handleAuthError(w, r, err)
 		}
 		return
+	}
+
+	var parsedRedirect *url.URL
+	if redir := strings.TrimSpace(fields["success_action_redirect"]); redir != "" {
+		u, perr := url.Parse(redir)
+		if perr != nil || u == nil || u.Host == "" {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid success_action_redirect URL.", "/"+bucketName+"/"+key)
+			return
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid success_action_redirect URL.", "/"+bucketName+"/"+key)
+			return
+		}
+		parsedRedirect = u
 	}
 
 	caller := authRes.Caller.(*authCaller)
@@ -136,12 +165,13 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 		w.Header().Set("x-amz-version-id", ver.VersionID)
 	}
 
-	if redir := fields["success_action_redirect"]; redir != "" {
-		sep := "?"
-		if strings.Contains(redir, "?") {
-			sep = "&"
-		}
-		http.Redirect(w, r, fmt.Sprintf("%s%sbucket=%s&key=%s&etag=%s", redir, sep, bucket.Name, key, ver.ETag), http.StatusSeeOther)
+	if parsedRedirect != nil {
+		rq := parsedRedirect.Query()
+		rq.Set("bucket", bucket.Name)
+		rq.Set("key", key)
+		rq.Set("etag", model.QuotedETag(ver.ETag))
+		parsedRedirect.RawQuery = rq.Encode()
+		http.Redirect(w, r, parsedRedirect.String(), http.StatusSeeOther)
 		return
 	}
 

@@ -102,6 +102,8 @@ func (p *SimulatedProvider) ParseWebhook(r *http.Request, body []byte) (*Webhook
 		InvoiceID        string `json:"invoice_id"`
 		Method           string `json:"method"`
 		Status           string `json:"status"`
+		AmountCents      int64  `json:"amount_cents"`
+		Currency         string `json:"currency"`
 		PaidAt           string `json:"paid_at"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -119,6 +121,8 @@ func (p *SimulatedProvider) ParseWebhook(r *http.Request, body []byte) (*Webhook
 		InvoiceID:        payload.InvoiceID,
 		Method:           payload.Method,
 		Status:           strings.ToLower(payload.Status),
+		AmountCents:      payload.AmountCents,
+		Currency:         strings.ToUpper(payload.Currency),
 		PaidAt:           paidAt,
 		Raw:              json.RawMessage(body),
 	}, nil

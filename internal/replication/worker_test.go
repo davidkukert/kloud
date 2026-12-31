@@ -45,9 +45,10 @@ func TestReplicationLocalAndRemoteS3(t *testing.T) {
 		Region:        "us-east-1",
 		S3PublicURL:   "http://localhost:9000",
 		MaxUploadSize: 10 * 1024 * 1024,
-		RootUser:      "admin",
-		RootEmail:     "admin@repl.local",
-		RootPassword:  "password123",
+		RootUser:            "admin",
+		RootEmail:           "admin@repl.local",
+		RootPassword:        "password123",
+		AllowPrivateTargets: true,
 	}
 	svc := service.NewStorageService(
 		cfg, cipher, store,
@@ -164,6 +165,50 @@ func TestReplicationLocalAndRemoteS3(t *testing.T) {
 		_, err2 := svc.Objects.GetLatestObject(ctx, remoteDst.ID, "data/live.txt")
 		return err1 != nil && err2 != nil
 	})
+
+	// Cross-org local destination must be blocked.
+	otherUser := &model.User{
+		ID:           uuid.New(),
+		Username:     "other-repl",
+		Email:        "other@repl.local",
+		PasswordHash: "x",
+		Role:         model.RoleUser,
+		IsActive:     true,
+	}
+	if err := svc.Users.CreateUser(ctx, otherUser); err != nil {
+		t.Fatalf("CreateUser other: %v", err)
+	}
+	otherDst, err := svc.CreateBucket(ctx, "other-org-dst", otherUser.ID, "us-east-1", false)
+	if err != nil {
+		t.Fatalf("CreateBucket otherDst: %v", err)
+	}
+	crossRule := &model.ReplicationRule{
+		ID:             uuid.New(),
+		SourceBucketID: srcBucket.ID,
+		Name:           "cross-org",
+		DestType:       "local",
+		DestBucket:     otherDst.Name,
+		IsActive:       true,
+	}
+	if err := svc.Replication.CreateRule(ctx, crossRule); err != nil {
+		t.Fatalf("CreateRule cross: %v", err)
+	}
+	if _, err := repWorker.SyncRuleNow(ctx, crossRule.ID); err == nil {
+		t.Fatal("expected cross-org local replication to be rejected")
+	}
+
+	// Remote S3 replication to loopback must be blocked when AllowPrivateTargets is false.
+	strictCfg := *cfg
+	strictCfg.AllowPrivateTargets = false
+	strictSvc := service.NewStorageService(
+		&strictCfg, cipher, store,
+		svc.Users, svc.Buckets, svc.Objects, svc.Multipart,
+	)
+	strictSvc.Replication = svc.Replication
+	strictWorker := replication.NewWorker(strictSvc)
+	if _, err := strictWorker.SyncRuleNow(ctx, remoteRule.ID); err == nil {
+		t.Fatal("expected SSRF private endpoint replication to be rejected when AllowPrivateTargets=false")
+	}
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, fn func() bool) {

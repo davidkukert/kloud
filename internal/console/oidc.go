@@ -3,6 +3,8 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -148,6 +150,14 @@ func (s *Server) clearOIDCStateCookie(w http.ResponseWriter) {
 	})
 }
 
+type oidcStatePayload struct {
+	State    string `json:"state"`
+	Nonce    string `json:"nonce"`
+	PKCE     string `json:"pkce"`
+	ReturnTo string `json:"return_to"`
+	Exp      int64  `json:"exp"`
+}
+
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.svc.Cfg.OIDCEnabled() {
 		writeJSONError(w, http.StatusNotFound, "SSO / OIDC não está configurado")
@@ -172,15 +182,25 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	pkce := oauth2.GenerateVerifier()
 	returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
 
-	saved := url.Values{
-		"state":     {state},
-		"nonce":     {nonce},
-		"pkce":      {pkce},
-		"return_to": {returnTo},
-	}.Encode()
+	rawPayload, err := json.Marshal(oidcStatePayload{
+		State:    state,
+		Nonce:    nonce,
+		PKCE:     pkce,
+		ReturnTo: returnTo,
+		Exp:      time.Now().UTC().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao preparar state OIDC")
+		return
+	}
+	sealed, err := s.svc.Cipher.Encrypt(string(rawPayload))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao proteger state OIDC")
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oidcStateCookieName,
-		Value:    saved,
+		Value:    base64.RawURLEncoding.EncodeToString([]byte(sealed)),
 		Path:     "/api/v1/auth/oidc",
 		MaxAge:   3600,
 		HttpOnly: true,
@@ -217,15 +237,29 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
 		return
 	}
-	saved, err := url.ParseQuery(stateCookie.Value)
+	encBytes, err := base64.RawURLEncoding.DecodeString(stateCookie.Value)
 	if err != nil {
 		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
 		return
 	}
-	state := saved.Get("state")
-	nonce := saved.Get("nonce")
-	pkce := saved.Get("pkce")
-	returnTo := sanitizeReturnTo(saved.Get("return_to"))
+	plainJSON, err := s.svc.Cipher.Decrypt(string(encBytes))
+	if err != nil {
+		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
+		return
+	}
+	var saved oidcStatePayload
+	if err := json.Unmarshal([]byte(plainJSON), &saved); err != nil {
+		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
+		return
+	}
+	if saved.Exp <= 0 || time.Now().UTC().Unix() > saved.Exp {
+		http.Redirect(w, r, "/?sso_error=invalid_state", http.StatusFound)
+		return
+	}
+	state := saved.State
+	nonce := saved.Nonce
+	pkce := saved.PKCE
+	returnTo := sanitizeReturnTo(saved.ReturnTo)
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	gotState := r.URL.Query().Get("state")
 

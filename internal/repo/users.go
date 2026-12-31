@@ -521,6 +521,11 @@ func (r *UserRepo) DeleteAccessKey(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func (r *UserRepo) DeactivateAccessKeysForOrgUser(ctx context.Context, orgID, userID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE access_keys SET is_active = FALSE WHERE org_id = $1 AND user_id = $2`, orgID, userID)
+	return err
+}
+
 func (r *UserRepo) CreateSession(ctx context.Context, tokenHash string, userID uuid.UUID, expiresAt time.Time) error {
 	return r.CreateSessionWithIDToken(ctx, tokenHash, userID, expiresAt, "")
 }

@@ -155,6 +155,9 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 			Object struct {
 				ID                string            `json:"id"`
 				PaymentStatus     string            `json:"payment_status"`
+				AmountTotal       int64             `json:"amount_total"`
+				AmountReceived    int64             `json:"amount_received"`
+				Currency          string            `json:"currency"`
 				ClientReferenceID string            `json:"client_reference_id"`
 				Metadata          map[string]string `json:"metadata"`
 			} `json:"object"`
@@ -166,7 +169,7 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 	status := "pending"
 	switch ev.Type {
 	case "checkout.session.completed":
-		if ev.Data.Object.PaymentStatus == "paid" || ev.Data.Object.PaymentStatus == "" {
+		if ev.Data.Object.PaymentStatus == "paid" {
 			status = "paid"
 		}
 	case "payment_intent.succeeded":
@@ -178,6 +181,10 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 	case "charge.refunded":
 		status = "refunded"
 	}
+	amountCents := ev.Data.Object.AmountTotal
+	if amountCents == 0 {
+		amountCents = ev.Data.Object.AmountReceived
+	}
 	invID := ev.Data.Object.ClientReferenceID
 	if invID == "" && ev.Data.Object.Metadata != nil {
 		invID = ev.Data.Object.Metadata["invoice_id"]
@@ -188,6 +195,8 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 		InvoiceID:        invID,
 		Method:           "card",
 		Status:           status,
+		AmountCents:      amountCents,
+		Currency:         strings.ToUpper(ev.Data.Object.Currency),
 		PaidAt:           time.Now().UTC(),
 		Raw:              json.RawMessage(body),
 	}, nil

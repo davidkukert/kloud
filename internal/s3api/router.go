@@ -103,6 +103,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Static website virtual-host routing (*.KLOUD_WEBSITE_DOMAIN) before S3 auth.
 	if webBucket, ok := s.matchWebsiteBucket(r); ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if s.rateLimiter != nil && !s.rateLimiter.Allow(s.realIP(r), time.Now()) {
+			sw.Header().Set("Retry-After", "1")
+			writeS3Error(sw, r, http.StatusServiceUnavailable, "SlowDown", "Please reduce your request rate.", r.URL.Path)
+			return
+		}
 		decodedPath, err := url.PathUnescape(r.URL.EscapedPath())
 		if err != nil {
 			decodedPath = r.URL.Path

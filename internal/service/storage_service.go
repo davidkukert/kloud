@@ -41,9 +41,17 @@ var (
 	ErrInvalidPartETag    = errors.New("invalid part etag")
 	ErrDeleteMarker       = errors.New("object is delete marker")
 
-	bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	ipv4Re       = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
+	bucketNameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	ipv4Re          = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
+	dummyBcryptHash []byte
 )
+
+func init() {
+	h, err := bcrypt.GenerateFromPassword([]byte("kloud-dummy-timing-guard-password"), bcrypt.DefaultCost)
+	if err == nil {
+		dummyBcryptHash = h
+	}
+}
 
 // Replicator notifies async replication targets after object mutations.
 type Replicator interface {
@@ -248,8 +256,10 @@ func (s *StorageService) BucketMemberRole(ctx context.Context, user *model.User,
 	if user.Role == model.RoleAdmin {
 		return model.OrgRoleOwner
 	}
-	if bucket.OwnerID == user.ID {
-		return model.OrgRoleOwner
+	if bucket.OrgID == uuid.Nil || bucket.OrgID == bucket.OwnerID {
+		if bucket.OwnerID == user.ID {
+			return model.OrgRoleOwner
+		}
 	}
 	if s.Orgs != nil && bucket.OrgID != uuid.Nil {
 		if role, err := s.Orgs.GetMemberRole(ctx, bucket.OrgID, user.ID); err == nil {
@@ -299,15 +309,17 @@ func CheckAccessKeyScope(ak *model.AccessKey, action, bucketName, key, prefix st
 		}
 	}
 	if ak.AllowedPrefix != "" {
-		target := key
-		if target == "" {
-			target = prefix
-		}
-		if target != "" && !strings.HasPrefix(target, ak.AllowedPrefix) {
-			return false
-		}
-		if target == "" && !isReadOnlyAction(action) && action != "s3:ListBucket" {
-			return false
+		switch action {
+		case "s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads":
+			if !strings.HasPrefix(prefix, ak.AllowedPrefix) {
+				return false
+			}
+		case "s3:GetBucketLocation":
+			// Allowed so SDK clients can resolve bucket region.
+		default:
+			if key == "" || !strings.HasPrefix(key, ak.AllowedPrefix) {
+				return false
+			}
 		}
 	}
 	perm := ak.Permissions
@@ -365,7 +377,7 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 	if isBucketAdmin {
 		return true
 	}
-	if memberRole == model.OrgRoleDeveloper && action != "s3:DeleteBucket" {
+	if memberRole == model.OrgRoleDeveloper && isDeveloperS3Action(action) {
 		return true
 	}
 	if memberRole == model.OrgRoleViewer && isReadOnlyAction(action) {
@@ -375,6 +387,21 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 		return true
 	}
 	return false
+}
+
+func isDeveloperS3Action(action string) bool {
+	if isReadOnlyAction(action) {
+		return true
+	}
+	switch action {
+	case "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion",
+		"s3:PutObjectTagging", "s3:DeleteObjectTagging",
+		"s3:AbortMultipartUpload", "s3:ListMultipartUploadParts", "s3:ListBucketMultipartUploads",
+		"s3:GetBucketVersioning", "s3:GetBucketCORS", "s3:GetLifecycleConfiguration", "s3:GetBucketWebsite":
+		return true
+	default:
+		return false
+	}
 }
 
 func isReadOnlyAction(action string) bool {
@@ -860,6 +887,9 @@ func (s *StorageService) DeleteObjectWithBypass(ctx context.Context, bucket *mod
 func (s *StorageService) ForceDeleteBucket(ctx context.Context, bucket *model.Bucket) error {
 	keys, uploads, err := s.Buckets.ForceDeleteBucket(ctx, bucket.ID)
 	if err != nil {
+		if errors.Is(err, repo.ErrBucketHasLockedObjects) {
+			return ErrObjectLocked
+		}
 		return err
 	}
 	for _, sk := range keys {
@@ -909,6 +939,11 @@ func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, k
 	}
 	wr, err := s.Store.PutPart(uploadID, partNumber, r, s.Cfg.MaxUploadSize)
 	if err != nil {
+		return nil, err
+	}
+	pending, _ := s.Multipart.TotalPendingPartBytesForBucket(ctx, bucket.ID)
+	if err := s.CheckQuota(ctx, bucket, pending+wr.Size, 0); err != nil {
+		_ = s.Store.Delete(wr.StorageKey)
 		return nil, err
 	}
 	part := &model.MultipartPart{
@@ -1097,6 +1132,78 @@ func (s *StorageService) RotateMasterKey(ctx context.Context, oldCipher, newCiph
 	if err := rotateTable("billing_webhooks", `SELECT id::text, secret_enc FROM billing_webhooks WHERE secret_enc <> ''`, `UPDATE billing_webhooks SET secret_enc = $2 WHERE id = $1::uuid`); err != nil {
 		return nil, err
 	}
+	if err := rotateTable("bucket_migrations", `SELECT id::text, source_secret_enc FROM bucket_migrations WHERE source_secret_enc <> ''`, `UPDATE bucket_migrations SET source_secret_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("sessions_oidc", `SELECT token_hash, oidc_id_token_enc FROM sessions WHERE oidc_id_token_enc <> ''`, `UPDATE sessions SET oidc_id_token_enc = $2 WHERE token_hash = $1`); err != nil {
+		return nil, err
+	}
+
+	// Rotate encrypted webhook secrets embedded in buckets.webhooks_json (and migrate legacy plaintext Secret).
+	wrows, err := tx.Query(ctx, `SELECT id::text, webhooks_json FROM buckets WHERE webhooks_json IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	type webhookRow struct {
+		id  string
+		raw []byte
+	}
+	var witems []webhookRow
+	for wrows.Next() {
+		var wr webhookRow
+		if err := wrows.Scan(&wr.id, &wr.raw); err != nil {
+			wrows.Close()
+			return nil, err
+		}
+		witems = append(witems, wr)
+	}
+	wrows.Close()
+	if err := wrows.Err(); err != nil {
+		return nil, err
+	}
+	for _, wr := range witems {
+		if len(wr.raw) == 0 {
+			continue
+		}
+		var rules []model.WebhookRule
+		if err := json.Unmarshal(wr.raw, &rules); err != nil {
+			continue
+		}
+		changed := false
+		for i := range rules {
+			if rules[i].SecretEnc != "" {
+				plain, derr := oldCipher.Decrypt(rules[i].SecretEnc)
+				if derr != nil {
+					return nil, fmt.Errorf("decrypt bucket_webhooks %s: %w", wr.id, derr)
+				}
+				reEnc, eerr := newCipher.Encrypt(plain)
+				if eerr != nil {
+					return nil, fmt.Errorf("encrypt bucket_webhooks %s: %w", wr.id, eerr)
+				}
+				rules[i].SecretEnc = reEnc
+				rules[i].Secret = ""
+				changed = true
+			} else if rules[i].Secret != "" {
+				reEnc, eerr := newCipher.Encrypt(rules[i].Secret)
+				if eerr != nil {
+					return nil, fmt.Errorf("encrypt legacy bucket_webhooks %s: %w", wr.id, eerr)
+				}
+				rules[i].SecretEnc = reEnc
+				rules[i].Secret = ""
+				changed = true
+			}
+		}
+		if changed {
+			updatedRaw, err := json.Marshal(rules)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE buckets SET webhooks_json = $2 WHERE id = $1::uuid`, wr.id, updatedRaw); err != nil {
+				return nil, err
+			}
+			counts["bucket_webhooks"]++
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -1107,9 +1214,15 @@ func (s *StorageService) RotateMasterKey(ctx context.Context, oldCipher, newCiph
 func (s *StorageService) AuthenticateUser(ctx context.Context, identifier, password string) (*model.User, error) {
 	u, err := s.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(identifier))
 	if err != nil {
+		if len(dummyBcryptHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		}
 		return nil, err
 	}
 	if !u.IsActive {
+		if len(dummyBcryptHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		}
 		return nil, ErrForbidden
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {

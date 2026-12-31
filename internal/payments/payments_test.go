@@ -129,7 +129,7 @@ func TestAsaasProvider_MockedAPIAndWebhook(t *testing.T) {
 		t.Fatalf("unexpected Asaas charge: %+v", ch)
 	}
 
-	whBody := []byte(`{"id":"evt_1","event":"PAYMENT_CONFIRMED","payment":{"id":"pay_456","externalReference":"` + inv.ID.String() + `","billingType":"PIX","paymentDate":"2026-12-31"}}`)
+	whBody := []byte(`{"id":"evt_1","event":"PAYMENT_CONFIRMED","payment":{"id":"pay_456","externalReference":"` + inv.ID.String() + `","billingType":"PIX","value":79.00,"paymentDate":"2026-12-31"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(whBody))
 	req.Header.Set("asaas-access-token", "asaas-hook-tok")
 	ev, err := prov.ParseWebhook(req, whBody)
@@ -181,7 +181,7 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 		t.Fatalf("unexpected Stripe charge: %+v", ch)
 	}
 
-	whBody := []byte(`{"id":"evt_s1","type":"checkout.session.completed","data":{"object":{"id":"cs_test_789","payment_status":"paid","client_reference_id":"` + inv.ID.String() + `"}}}`)
+	whBody := []byte(`{"id":"evt_s1","type":"checkout.session.completed","data":{"object":{"id":"cs_test_789","payment_status":"paid","amount_total":29900,"currency":"brl","client_reference_id":"` + inv.ID.String() + `"}}}`)
 	sign := func(ts time.Time, payload []byte) string {
 		tsStr := fmt.Sprintf("%d", ts.Unix())
 		mac := hmac.New(sha256.New, []byte("whsec_test"))
@@ -208,5 +208,18 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 	// Bad signature must fail.
 	if VerifyStripeSignature(fmt.Sprintf("t=%d,v1=badbeef", now.Unix()), whBody, "whsec_test", now) {
 		t.Fatalf("expected invalid Stripe signature to be rejected")
+	}
+	// checkout.session.completed with empty/unpaid payment_status must not yield "paid".
+	for _, ps := range []string{"", "unpaid"} {
+		unpaidBody := []byte(`{"id":"evt_u1","type":"checkout.session.completed","data":{"object":{"id":"cs_test_789","payment_status":"` + ps + `","amount_total":29900,"currency":"brl"}}}`)
+		uReq := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(unpaidBody))
+		uReq.Header.Set("Stripe-Signature", sign(now, unpaidBody))
+		uEv, err := prov.ParseWebhook(uReq, unpaidBody)
+		if err != nil {
+			t.Fatalf("Stripe ParseWebhook unpaid (%q): %v", ps, err)
+		}
+		if uEv.Status == "paid" {
+			t.Fatalf("expected payment_status=%q not to produce paid status, got %+v", ps, uEv)
+		}
 	}
 }

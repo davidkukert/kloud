@@ -5,12 +5,16 @@ import (
 	"time"
 )
 
+const defaultMaxRateLimitEntries = 100000
+
 // SlidingWindowLimiter tracks attempt counts per key inside a sliding duration window (brute-force protection).
 type SlidingWindowLimiter struct {
-	mu      sync.Mutex
-	max     int
-	window  time.Duration
-	entries map[string][]time.Time
+	mu         sync.Mutex
+	max        int
+	window     time.Duration
+	maxEntries int
+	lastSweep  time.Time
+	entries    map[string][]time.Time
 }
 
 func NewSlidingWindowLimiter(maxAttempts int, window time.Duration) *SlidingWindowLimiter {
@@ -21,9 +25,35 @@ func NewSlidingWindowLimiter(maxAttempts int, window time.Duration) *SlidingWind
 		window = 5 * time.Minute
 	}
 	return &SlidingWindowLimiter{
-		max:     maxAttempts,
-		window:  window,
-		entries: make(map[string][]time.Time),
+		max:        maxAttempts,
+		window:     window,
+		maxEntries: defaultMaxRateLimitEntries,
+		entries:    make(map[string][]time.Time),
+	}
+}
+
+func (l *SlidingWindowLimiter) sweepLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	if now.Sub(l.lastSweep) < time.Minute && len(l.entries) < l.maxEntries {
+		return
+	}
+	l.lastSweep = now
+	for k, items := range l.entries {
+		valid := pruneOlder(items, cutoff)
+		if len(valid) == 0 {
+			delete(l.entries, k)
+		} else {
+			l.entries[k] = valid
+		}
+	}
+	if len(l.entries) >= l.maxEntries {
+		// Evict oldest-last-seen entries if still saturated after pruning expired keys.
+		for k := range l.entries {
+			delete(l.entries, k)
+			if len(l.entries) < l.maxEntries {
+				break
+			}
+		}
 	}
 }
 
@@ -31,6 +61,7 @@ func NewSlidingWindowLimiter(maxAttempts int, window time.Duration) *SlidingWind
 func (l *SlidingWindowLimiter) Allow(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.sweepLocked(now)
 	cutoff := now.Add(-l.window)
 	valid := pruneOlder(l.entries[key], cutoff)
 	if len(valid) == 0 {
@@ -52,6 +83,7 @@ func (l *SlidingWindowLimiter) Allow(key string, now time.Time) (bool, time.Dura
 func (l *SlidingWindowLimiter) RecordFailure(key string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.sweepLocked(now)
 	cutoff := now.Add(-l.window)
 	valid := append(pruneOlder(l.entries[key], cutoff), now)
 	l.entries[key] = valid
@@ -82,10 +114,12 @@ type bucketState struct {
 
 // TokenBucketLimiter applies per-key RPS/burst rate limiting (for S3 API traffic).
 type TokenBucketLimiter struct {
-	mu      sync.Mutex
-	rps     float64
-	burst   float64
-	buckets map[string]*bucketState
+	mu         sync.Mutex
+	rps        float64
+	burst      float64
+	maxEntries int
+	lastSweep  time.Time
+	buckets    map[string]*bucketState
 }
 
 func NewTokenBucketLimiter(rps float64, burst int) *TokenBucketLimiter {
@@ -96,9 +130,38 @@ func NewTokenBucketLimiter(rps float64, burst int) *TokenBucketLimiter {
 		burst = 1
 	}
 	return &TokenBucketLimiter{
-		rps:     rps,
-		burst:   float64(burst),
-		buckets: make(map[string]*bucketState),
+		rps:        rps,
+		burst:      float64(burst),
+		maxEntries: defaultMaxRateLimitEntries,
+		buckets:    make(map[string]*bucketState),
+	}
+}
+
+func (l *TokenBucketLimiter) sweepLocked(now time.Time) {
+	if now.Sub(l.lastSweep) < time.Minute && len(l.buckets) < l.maxEntries {
+		return
+	}
+	l.lastSweep = now
+	for k, b := range l.buckets {
+		idle := now.Sub(b.last)
+		if idle > 10*time.Minute || b.tokens+idle.Seconds()*l.rps >= l.burst {
+			delete(l.buckets, k)
+		}
+	}
+	if len(l.buckets) >= l.maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, b := range l.buckets {
+			if first || b.last.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = b.last
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(l.buckets, oldestKey)
+		}
 	}
 }
 
@@ -109,6 +172,7 @@ func (l *TokenBucketLimiter) Allow(key string, now time.Time) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.sweepLocked(now)
 	b, ok := l.buckets[key]
 	if !ok {
 		l.buckets[key] = &bucketState{tokens: l.burst - 1, last: now}

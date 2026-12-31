@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/policy"
 )
 
@@ -35,7 +36,8 @@ func (s *Server) serveCustomDomain(sw *statusResponseWriter, r *http.Request, do
 		return
 	}
 
-	if dom.ForceHTTPS && r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	forwardedHTTPS := netutil.IsTrustedProxy(r.RemoteAddr, s.trustedProxies) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if dom.ForceHTTPS && r.TLS == nil && !forwardedHTTPS {
 		target := "https://" + dom.Domain + r.URL.RequestURI()
 		http.Redirect(sw, r, target, http.StatusMovedPermanently)
 		return

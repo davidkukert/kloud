@@ -72,9 +72,10 @@ func TestWorker_TestConnectionDryRunCopyAndCancel(t *testing.T) {
 		S3PublicURL:        "http://localhost:9000",
 		CORSAllowedOrigins: "*",
 		MaxUploadSize:      50 * 1024 * 1024,
-		RootUser:           "admin",
-		RootEmail:          "admin@kloud.local",
-		RootPassword:       "kloudadmin123",
+		RootUser:            "admin",
+		RootEmail:           "admin@kloud.local",
+		RootPassword:        "kloudadmin123",
+		AllowPrivateTargets: true,
 	}
 	migRepo := repo.NewMigrationRepo(pool)
 	svc := service.NewStorageService(cfg, cipher, store, repo.NewUserRepo(pool), repo.NewBucketRepo(pool), repo.NewObjectRepo(pool), repo.NewMultipartRepo(pool))
@@ -244,5 +245,22 @@ func TestWorker_TestConnectionDryRunCopyAndCancel(t *testing.T) {
 	// CancelJob returns false when no job is running.
 	if worker.CancelJob(uuid.New()) {
 		t.Fatalf("expected CancelJob to return false for unknown job")
+	}
+
+	// When AllowPrivateTargets is false, private/loopback endpoints must be rejected.
+	strictCfg := *cfg
+	strictCfg.AllowPrivateTargets = false
+	strictSvc := service.NewStorageService(&strictCfg, cipher, store, svc.Users, svc.Buckets, svc.Objects, svc.Multipart)
+	strictWorker := migrator.NewWorker(strictSvc, migRepo)
+	defer strictWorker.Close()
+	if _, err := strictWorker.TestConnection(ctx, migrator.TestInput{
+		ProviderPreset: "minio",
+		Endpoint:       s3Srv.URL,
+		Bucket:         srcBucket.Name,
+		AccessKey:      key.AccessKeyID,
+		SecretKey:      secret,
+		UsePathStyle:   true,
+	}); err == nil {
+		t.Fatal("expected TestConnection to reject loopback endpoint when AllowPrivateTargets=false")
 	}
 }

@@ -29,13 +29,25 @@ type Service struct {
 }
 
 func NewService(cfg *config.Config, paymentsRepo *repo.PaymentRepo, billingSvc *billing.Service, audit *repo.AuditRepo) *Service {
-	sim := NewSimulatedProvider(cfg.PaymentWebhookSecret, cfg.ConsolePublicURL, cfg.PixMerchantKey, cfg.PixMerchantName, cfg.PixMerchantCity)
-	asaas := NewAsaasProvider(cfg.AsaasAPIKey, cfg.AsaasBaseURL, cfg.PaymentWebhookSecret)
-	stripe := NewStripeProvider(cfg.StripeSecretKey, cfg.StripeBaseURL, cfg.PaymentWebhookSecret)
 	active := strings.ToLower(strings.TrimSpace(cfg.PaymentProvider))
 	if active == "" {
 		active = "simulated"
 	}
+	simSecret := ""
+	if active == "simulated" {
+		simSecret = cfg.PaymentWebhookSecret
+	}
+	asaasSecret := cfg.AsaasWebhookSecret
+	if asaasSecret == "" && active == "asaas" {
+		asaasSecret = cfg.PaymentWebhookSecret
+	}
+	stripeSecret := cfg.StripeWebhookSecret
+	if stripeSecret == "" && active == "stripe" {
+		stripeSecret = cfg.PaymentWebhookSecret
+	}
+	sim := NewSimulatedProvider(simSecret, cfg.ConsolePublicURL, cfg.PixMerchantKey, cfg.PixMerchantName, cfg.PixMerchantCity)
+	asaas := NewAsaasProvider(cfg.AsaasAPIKey, cfg.AsaasBaseURL, asaasSecret)
+	stripe := NewStripeProvider(cfg.StripeSecretKey, cfg.StripeBaseURL, stripeSecret)
 	return &Service{
 		cfg:          cfg,
 		paymentsRepo: paymentsRepo,
@@ -132,9 +144,13 @@ func (s *Service) CreateInvoicePayment(ctx context.Context, invoiceID, orgID uui
 }
 
 func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *http.Request) (*model.PaymentTransaction, error) {
-	prov, ok := s.providers[strings.ToLower(strings.TrimSpace(providerName))]
+	name := strings.ToLower(strings.TrimSpace(providerName))
+	prov, ok := s.providers[name]
 	if !ok {
 		return nil, ErrProviderNotFound
+	}
+	if !strings.EqualFold(prov.Name(), s.activeProvider) {
+		return nil, ErrInactiveProvider
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -152,10 +168,15 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 	if (tx == nil || errors.Is(err, repo.ErrNotFound)) && ev.InvoiceID != "" {
 		if invID, perr := uuid.Parse(ev.InvoiceID); perr == nil {
 			list, lerr := s.paymentsRepo.ListTransactionsByInvoice(ctx, invID)
-			if lerr == nil && len(list) > 0 {
-				copyTx := list[0]
-				tx = &copyTx
-				err = nil
+			if lerr == nil {
+				for i := range list {
+					if strings.EqualFold(list[i].Provider, prov.Name()) {
+						copyTx := list[i]
+						tx = &copyTx
+						err = nil
+						break
+					}
+				}
 			}
 		}
 	}
@@ -169,6 +190,19 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 	// Idempotent handling: already settled.
 	if tx.Status == "paid" {
 		return tx, nil
+	}
+
+	if ev.Status == "paid" {
+		requiresAmount := prov.Name() == "stripe" || prov.Name() == "asaas"
+		if requiresAmount && ev.AmountCents <= 0 {
+			return nil, ErrAmountMismatch
+		}
+		if ev.AmountCents > 0 && ev.AmountCents != tx.AmountCents {
+			return nil, ErrAmountMismatch
+		}
+		if ev.Currency != "" && tx.Currency != "" && !strings.EqualFold(ev.Currency, tx.Currency) {
+			return nil, ErrAmountMismatch
+		}
 	}
 
 	var paidAtPtr *time.Time
@@ -236,6 +270,8 @@ func (s *Service) SimulateConfirm(ctx context.Context, txID, orgID uuid.UUID) (*
 		"invoice_id":         tx.InvoiceID.String(),
 		"method":             tx.Method,
 		"status":             "paid",
+		"amount_cents":       tx.AmountCents,
+		"currency":           tx.Currency,
 		"paid_at":            time.Now().UTC().Format(time.RFC3339),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/webhooks/payments/simulated", bytes.NewReader(payload))

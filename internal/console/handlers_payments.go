@@ -129,6 +129,10 @@ func (s *Server) handlePaymentWebhook(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, payments.ErrInvalidWebhookSignature):
 			writeJSONError(w, http.StatusUnauthorized, err.Error())
+		case errors.Is(err, payments.ErrInactiveProvider):
+			writeJSONError(w, http.StatusForbidden, err.Error())
+		case errors.Is(err, payments.ErrAmountMismatch):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, payments.ErrProviderNotFound):
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, repo.ErrNotFound):

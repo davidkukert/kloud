@@ -11,12 +11,35 @@ import (
 	"io"
 )
 
+const (
+	maxThumbnailInputBytes = 32 << 20
+	maxThumbnailDimension  = 12000
+	maxThumbnailPixels     = 40_000_000
+)
+
 // GenerateThumbnailJPEG decodes PNG, JPEG, or GIF image data and encodes a bilinear-resized JPEG thumbnail.
 func GenerateThumbnailJPEG(r io.Reader, maxWidth int) ([]byte, error) {
 	if maxWidth <= 0 || maxWidth > 1024 {
 		maxWidth = 320
 	}
-	src, _, err := image.Decode(r)
+	raw, err := io.ReadAll(io.LimitReader(r, maxThumbnailInputBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read image: %w", err)
+	}
+	if len(raw) > maxThumbnailInputBytes {
+		return nil, fmt.Errorf("image exceeds maximum size for thumbnail generation")
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("decode image config: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("empty image dimensions")
+	}
+	if cfg.Width > maxThumbnailDimension || cfg.Height > maxThumbnailDimension || int64(cfg.Width)*int64(cfg.Height) > maxThumbnailPixels {
+		return nil, fmt.Errorf("image dimensions %dx%d exceed thumbnail limit", cfg.Width, cfg.Height)
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
 	}

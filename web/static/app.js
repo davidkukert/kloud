@@ -1458,7 +1458,7 @@ async function batchDownloadZip() {
     const resp = await fetch(`/api/v1/buckets/${encodeURIComponent(state.currentBucket.name)}/objects/batch-download`, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Kloud-Request': '1' },
       body: JSON.stringify({ keys }),
     });
     if (!resp.ok) throw new Error('Falha ao gerar arquivo ZIP');
@@ -1909,7 +1909,7 @@ async function openBucketSettingsModal(activeTab = 'general') {
         await fetch(`/api/v1/buckets/${encodeURIComponent(b.name)}/policy`, {
           method: 'PUT',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Kloud-Request': '1' },
           body: JSON.stringify(parsed),
         }).then(async (r) => {
           if (!r.ok) {
@@ -2054,7 +2054,7 @@ async function openBucketSettingsModal(activeTab = 'general') {
               </div>
               <div class="config-grid">
                 <label class="field" style="grid-column:span 2;"><span class="field-label">URL de destino</span><input type="url" class="input input-sm" style="width:100%" data-wh-field="url" data-idx="${i}" value="${escapeHtml(wh.url || '')}" placeholder="https://api.exemplo.com/webhook" /></label>
-                <label class="field"><span class="field-label">Segredo HMAC</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="secret" data-idx="${i}" value="${escapeHtml(wh.secret || '')}" placeholder="opcional" /></label>
+                <label class="field"><span class="field-label">Segredo HMAC</span><input type="password" class="input input-sm" style="width:100%" data-wh-field="secret" data-idx="${i}" value="" placeholder="${wh.has_secret ? '•••••••• (manter atual)' : 'opcional'}" autocomplete="new-password" /></label>
                 <label class="field"><span class="field-label">Prefixo</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="prefix" data-idx="${i}" value="${escapeHtml(wh.prefix || '')}" placeholder="uploads/" /></label>
                 <label class="field"><span class="field-label">Sufixo</span><input type="text" class="input input-sm" style="width:100%" data-wh-field="suffix" data-idx="${i}" value="${escapeHtml(wh.suffix || '')}" placeholder=".png" /></label>
                 <label class="field"><span class="field-label">Eventos (CSV)</span><input type="text" class="input input-sm" style="width:100%" data-wh-events="${i}" value="${escapeHtml((wh.events || []).join(', '))}" /></label>
@@ -2639,8 +2639,8 @@ async function renderDrawerDetails() {
     previewHtml = `<div class="preview-box"><video class="media-player" controls preload="metadata" src="${inlineUrl}"></video></div>`;
   } else if (canPreviewAudio(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><audio class="audio-player" controls preload="metadata" src="${inlineUrl}"></audio></div>`;
-  } else if (canPreviewPDF(obj.content_type, obj.key)) {
-    previewHtml = `<div class="preview-box"><iframe src="${inlineUrl}" title="${escapeHtml(obj.key)}"></iframe></div>`;
+  } else if (canPreviewPDF(obj.content_type)) {
+    previewHtml = `<div class="preview-box"><iframe src="${inlineUrl}" sandbox="" referrerpolicy="no-referrer" title="${escapeHtml(obj.key)}"></iframe></div>`;
   } else if (canPreviewText(obj.content_type, obj.key) && obj.size <= 512 * 1024) {
     previewHtml = `<div class="preview-box"><pre id="text-preview-slot">Carregando prévia...</pre></div>`;
   }

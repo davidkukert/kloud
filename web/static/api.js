@@ -12,7 +12,7 @@ export function getActiveOrgId() {
 }
 
 export async function apiRequest(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  const headers = { 'X-Kloud-Request': '1', ...(options.headers || {}) };
   if (activeOrgId && !headers['X-Kloud-Org']) {
     headers['X-Kloud-Org'] = activeOrgId;
   }
@@ -54,6 +54,7 @@ export function uploadFileWithProgress(bucket, key, file, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/v1/buckets/${encodeURIComponent(bucket)}/objects/upload`);
     xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Kloud-Request', '1');
     if (activeOrgId) {
       xhr.setRequestHeader('X-Kloud-Org', activeOrgId);
     }

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -22,10 +23,13 @@ import (
 	"github.com/davidkukert/kloud/internal/s3api"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/davidkukert/kloud/web"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const sessionCookieName = "kloud_session"
+
+const defaultConsoleCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
 
 type contextKey int
 
@@ -47,6 +51,9 @@ type Server struct {
 
 	oidcMu sync.Mutex
 	oidcRT *oidcRuntime
+
+	totpMu       sync.Mutex
+	totpUsedStep map[uuid.UUID]int64
 }
 
 func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*lifecycle.Worker) *Server {
@@ -62,6 +69,7 @@ func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*li
 		trustedProxies: netutil.ParseCIDRs(svc.Cfg.TrustedProxies),
 		mux:            http.NewServeMux(),
 		static:         web.StaticFS(),
+		totpUsedStep:   make(map[uuid.UUID]int64),
 	}
 	s.routes()
 	return s
@@ -91,7 +99,71 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	if s.isCookieSecure() {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+	if !strings.HasPrefix(r.URL.Path, "/web/") {
+		w.Header().Set("Content-Security-Policy", defaultConsoleCSP)
+	}
+	if !s.checkCSRF(r) {
+		writeJSONError(w, http.StatusForbidden, "requisição bloqueada por proteção CSRF")
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) checkCSRF(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return true
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/v1/") || strings.HasPrefix(r.URL.Path, "/api/v1/webhooks/") {
+		return true
+	}
+	// Pure Bearer API calls without session cookie are not vulnerable to cookie CSRF.
+	if c, err := r.Cookie(sessionCookieName); (err != nil || c.Value == "") && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return true
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !s.isAllowedConsoleOrigin(r, origin) {
+			return false
+		}
+	} else if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		if u, err := url.Parse(ref); err == nil && u.Scheme != "" && u.Host != "" {
+			if !s.isAllowedConsoleOrigin(r, u.Scheme+"://"+u.Host) {
+				return false
+			}
+		}
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") || strings.HasPrefix(ct, "text/plain") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) isAllowedConsoleOrigin(r *http.Request, origin string) bool {
+	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
+	if pub := strings.TrimRight(strings.ToLower(strings.TrimSpace(s.svc.Cfg.ConsolePublicURL)), "/"); pub != "" {
+		if u, err := url.Parse(pub); err == nil && u.Scheme != "" && u.Host != "" {
+			if norm == strings.ToLower(u.Scheme+"://"+u.Host) {
+				return true
+			}
+		}
+	}
+	if r.Host != "" {
+		h := strings.ToLower(r.Host)
+		if norm == "http://"+h || norm == "https://"+h {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) routes() {
@@ -105,6 +177,8 @@ func (s *Server) routes() {
 		http.Redirect(w, r, "/web/"+r.PathValue("bucket")+"/", http.StatusFound)
 	})
 	s.mux.HandleFunc("GET /web/{bucket}/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		// Opaque null origin prevents user HTML/JS from accessing Console cookies or API.
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups")
 		s3api.ServeStaticWebsite(s.svc, w, r, r.PathValue("bucket"), r.PathValue("path"))
 	})
 	s.mux.HandleFunc("GET /s/{slug}", s.handleViewShare)

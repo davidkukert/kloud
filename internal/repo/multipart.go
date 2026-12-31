@@ -218,6 +218,17 @@ func (r *MultipartRepo) ListMultipartParts(ctx context.Context, uploadID string)
 	return parts, rows.Err()
 }
 
+func (r *MultipartRepo) TotalPendingPartBytesForBucket(ctx context.Context, bucketID uuid.UUID) (int64, error) {
+	var total int64
+	err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(mp.size), 0)
+		FROM multipart_parts mp
+		JOIN multipart_uploads mu ON mu.upload_id = mp.upload_id
+		WHERE mu.bucket_id = $1
+	`, bucketID).Scan(&total)
+	return total, err
+}
+
 func (r *MultipartRepo) DeleteMultipartUpload(ctx context.Context, uploadID string) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM multipart_uploads WHERE upload_id = $1`, uploadID)
 	return err

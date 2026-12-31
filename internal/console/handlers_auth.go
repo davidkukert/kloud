@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -104,7 +105,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secret, decErr := s.svc.Cipher.Decrypt(user.TOTPSecretEnc)
-		if decErr != nil || !crypto.ValidateTOTP(secret, code, now) {
+		if decErr != nil || !s.verifyAndConsumeTOTP(user.ID, secret, code, now) {
 			s.loginLimiter.RecordFailure(limitKey, now)
 			writeJSONError(w, http.StatusUnauthorized, "código 2FA inválido")
 			return
@@ -168,6 +169,7 @@ func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao salvar configuração 2FA")
 		return
 	}
+	s.resetTOTPStep(user.ID)
 	uri := crypto.BuildOTPAuthURI("Kloud", user.Username, secret)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":      secret,
@@ -227,7 +229,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	}
 	verified := false
 	if req.Code != "" && fresh.TOTPSecretEnc != "" {
-		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && crypto.ValidateTOTP(secret, req.Code, time.Now()) {
+		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && s.verifyAndConsumeTOTP(user.ID, secret, req.Code, time.Now()) {
 			verified = true
 		}
 	}
@@ -244,8 +246,32 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao desativar 2FA")
 		return
 	}
+	s.resetTOTPStep(user.ID)
 	s.recordConsoleAudit(r, "Disable2FA", "", "", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": false})
+}
+
+func (s *Server) verifyAndConsumeTOTP(userID uuid.UUID, secret, code string, now time.Time) bool {
+	step, ok := crypto.ValidateTOTPWithStep(secret, code, now)
+	if !ok {
+		return false
+	}
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+	if s.totpUsedStep == nil {
+		s.totpUsedStep = make(map[uuid.UUID]int64)
+	}
+	if last, exists := s.totpUsedStep[userID]; exists && step <= last {
+		return false
+	}
+	s.totpUsedStep[userID] = step
+	return true
+}
+
+func (s *Server) resetTOTPStep(userID uuid.UUID) {
+	s.totpMu.Lock()
+	delete(s.totpUsedStep, userID)
+	s.totpMu.Unlock()
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

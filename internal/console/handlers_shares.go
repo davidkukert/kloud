@@ -7,6 +7,7 @@ import (
 	"html"
 	"io"
 	"math/big"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -80,7 +81,7 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -253,12 +254,21 @@ func (s *Server) handleDownloadShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if link.HasPassword {
+		now := nowUTC()
+		limitKey := "share:" + s.realIP(r) + ":" + slug
+		if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+			renderSharePage(w, http.StatusTooManyRequests, link, obj, "Muitas tentativas incorretas. Aguarde alguns minutos.")
+			return
+		}
 		_ = r.ParseForm()
 		pwd := r.FormValue("password")
 		if bcrypt.CompareHashAndPassword([]byte(link.PasswordHash), []byte(pwd)) != nil {
+			s.loginLimiter.RecordFailure(limitKey, now)
 			renderSharePage(w, http.StatusUnauthorized, link, obj, "Senha incorreta. Tente novamente.")
 			return
 		}
+		s.loginLimiter.Reset(limitKey)
 	}
 	s.streamShareDownload(w, r, link, obj)
 }
@@ -298,8 +308,12 @@ func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, lin
 	}
 	defer rc.Close()
 	filename := filepath.Base(obj.Key)
+	disp := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disp == "" {
+		disp = "attachment"
+	}
 	w.Header().Set("Content-Type", obj.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(filename, `"`, `\"`)))
+	w.Header().Set("Content-Disposition", disp)
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.WriteHeader(http.StatusOK)
 	n, _ := io.Copy(w, rc)

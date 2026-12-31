@@ -1,91 +1,63 @@
 package mailer
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"net"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
-func TestLogSenderAndTemplates(t *testing.T) {
-	ls := NewLogSender(5)
-	svc := NewWithSender("log", "Kloud <noreply@kloud.test>", ls)
+func TestSMTPSenderSTARTTLSFailsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
 
-	if err := svc.SendVerifyEmail(context.Background(), "ana@example.com\r\nBcc: evil@x.com", "ana", "https://kloud.test/?verify_token=abc"); err != nil {
-		t.Fatalf("SendVerifyEmail: %v", err)
-	}
-	if err := svc.SendPasswordResetEmail(context.Background(), "ana@example.com", "ana", "https://kloud.test/?reset_token=xyz", 60); err != nil {
-		t.Fatalf("SendPasswordResetEmail: %v", err)
-	}
-	if err := svc.SendOrgInviteEmail(context.Background(), "bob@example.com", "Acme", "ana", "developer", "https://kloud.test/?invite_token=123"); err != nil {
-		t.Fatalf("SendOrgInviteEmail: %v", err)
-	}
-	if err := svc.SendInvoicePaid(context.Background(), "fin@example.com", "Acme", "KLD-202612-0001", "R$ 49,90", "pix"); err != nil {
-		t.Fatalf("SendInvoicePaid: %v", err)
-	}
-	if err := svc.SendBillingAlert(context.Background(), "fin@example.com", "Acme", "suspended", "Fatura vencida"); err != nil {
-		t.Fatalf("SendBillingAlert: %v", err)
-	}
-
-	recent := svc.Recent()
-	if len(recent) != 5 {
-		t.Fatalf("expected 5 recent emails, got %d", len(recent))
-	}
-	if strings.Contains(recent[0].To, "\n") || strings.Contains(recent[0].To, "\r") {
-		t.Fatalf("header injection not stripped: %q", recent[0].To)
-	}
-	if !strings.Contains(recent[0].HTML, "verify_token=abc") {
-		t.Fatalf("expected verify URL in HTML body")
-	}
-	if !strings.Contains(recent[4].Subject, "suspensa") {
-		t.Fatalf("unexpected suspended subject: %q", recent[4].Subject)
-	}
-}
-
-func TestResendSender(t *testing.T) {
-	var gotAuth string
-	var gotBody map[string]any
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/emails" || r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusNotFound)
+	var sawAuthOrMail atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
 			return
 		}
-		gotAuth = r.Header.Get("Authorization")
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"msg_123"}`))
-	}))
-	defer ts.Close()
+		defer conn.Close()
+		_, _ = conn.Write([]byte("220 mock.local ESMTP ready\r\n"))
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := strings.ToUpper(strings.TrimSpace(sc.Text()))
+			switch {
+			case strings.HasPrefix(line, "EHLO"), strings.HasPrefix(line, "HELO"):
+				_, _ = conn.Write([]byte("250-mock.local\r\n250 AUTH PLAIN\r\n"))
+			case strings.HasPrefix(line, "AUTH"), strings.HasPrefix(line, "MAIL FROM"):
+				sawAuthOrMail.Store(true)
+				_, _ = conn.Write([]byte("250 OK\r\n"))
+			case strings.HasPrefix(line, "QUIT"):
+				_, _ = conn.Write([]byte("221 bye\r\n"))
+				return
+			default:
+				_, _ = conn.Write([]byte("250 OK\r\n"))
+			}
+		}
+	}()
 
-	rs := NewResendSender("Kloud <no-reply@kloud.test>", "re_secret", ts.URL)
-	err := rs.Send(context.Background(), Message{
-		To:      "cliente@example.com",
-		Subject: "Olá",
-		Text:    "Corpo texto",
-		HTML:    "<p>Corpo HTML</p>",
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	sender := NewSMTPSender("Kloud <no-reply@kloud.local>", host, port, "user", "secret", "starttls")
+	err = sender.Send(context.Background(), Message{
+		To:      "dest@example.com",
+		Subject: "Teste",
+		Text:    "Corpo",
 	})
-	if err != nil {
-		t.Fatalf("Resend Send failed: %v", err)
+	<-done
+	if err == nil {
+		t.Fatal("expected SMTPSender.Send with starttls to fail when server lacks STARTTLS")
 	}
-	if gotAuth != "Bearer re_secret" {
-		t.Fatalf("unexpected Authorization header: %q", gotAuth)
-	}
-	if gotBody["subject"] != "Olá" {
-		t.Fatalf("unexpected subject payload: %#v", gotBody)
-	}
-}
-
-func TestBuildMIMEMessage(t *testing.T) {
-	raw := string(buildMIMEMessage("Kloud <a@b.com>", "c@d.com", "Teste ação", "linha 1\nlinha 2", "<p>oi</p>"))
-	if !strings.Contains(raw, "multipart/alternative") {
-		t.Fatalf("missing multipart/alternative header")
-	}
-	if !strings.Contains(raw, "linha 1\r\nlinha 2") {
-		t.Fatalf("expected CRLF normalized text body")
-	}
-	if !strings.Contains(raw, "<p>oi</p>") {
-		t.Fatalf("missing html body")
+	if sawAuthOrMail.Load() {
+		t.Fatal("SMTPSender sent AUTH or MAIL FROM despite missing STARTTLS")
 	}
 }

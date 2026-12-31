@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -164,6 +165,10 @@ func (s *Server) handleUpdateBucket(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "status de versionamento deve ser Enabled ou Suspended")
 			return
 		}
+		if b.ObjectLockEnabled && status == model.VersioningSuspended {
+			writeJSONError(w, http.StatusBadRequest, "não é possível suspender o versionamento em um bucket com Object Lock ativo")
+			return
+		}
 		if err := s.svc.Buckets.UpdateBucketVersioning(r.Context(), b.ID, status); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar versionamento")
 			return
@@ -233,6 +238,10 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
 		err = s.svc.Buckets.DeleteBucket(r.Context(), b.ID)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "o bucket contém objetos protegidos por Object Lock ou Legal Hold")
+			return
+		}
 		if errors.Is(err, repo.ErrBucketNotEmpty) {
 			writeJSONError(w, http.StatusConflict, "o bucket não está vazio; esvazie ou use exclusão forçada")
 			return
@@ -355,9 +364,22 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	maxBody := s.svc.Cfg.MaxUploadSize + (2 << 20)
+	if s.svc.Cfg.MaxUploadSize <= 0 {
+		maxBody = 64 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "arquivo excede o limite máximo de upload")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "falha ao ler formulário de upload")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -439,6 +461,20 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, obj)
 }
 
+func isSafeInlineContentType(ct string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(ct)), ";")
+	base = strings.TrimSpace(base)
+	switch base {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif",
+		"video/mp4", "video/webm", "video/ogg",
+		"audio/mpeg", "audio/ogg", "audio/wav", "audio/webm", "audio/mp4", "audio/flac", "audio/aac",
+		"application/pdf", "text/plain":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	name := r.PathValue("name")
@@ -479,11 +515,16 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 
 	filename := filepath.Base(obj.Key)
 	disposition := "attachment"
-	if r.URL.Query().Get("inline") == "1" {
+	if r.URL.Query().Get("inline") == "1" && isSafeInlineContentType(obj.ContentType) {
 		disposition = "inline"
 	}
+	formattedDisp := mime.FormatMediaType(disposition, map[string]string{"filename": filename})
+	if formattedDisp == "" {
+		formattedDisp = disposition
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Type", obj.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, strings.ReplaceAll(filename, `"`, `\"`)))
+	w.Header().Set("Content-Disposition", formattedDisp)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.Header().Set("x-amz-version-id", obj.VersionID)
@@ -669,8 +710,8 @@ func (s *Server) handleUpdateObjectLegalHold(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
-		writeJSONError(w, http.StatusForbidden, "sem permissão")
+	if !s.svc.CanManageBucketCtx(r.Context(), user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão para alterar Legal Hold")
 		return
 	}
 	var req struct {
@@ -703,15 +744,16 @@ func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanWriteBucketCtx(r.Context(), user, b) {
-		writeJSONError(w, http.StatusForbidden, "sem permissão")
+	if !s.svc.CanManageBucketCtx(r.Context(), user, b) {
+		writeJSONError(w, http.StatusForbidden, "sem permissão para alterar retenção")
 		return
 	}
 	var req struct {
-		Key           string `json:"key"`
-		VersionID     string `json:"version_id"`
-		RetentionMode string `json:"retention_mode"`
-		RetainUntil   string `json:"retain_until"`
+		Key              string `json:"key"`
+		VersionID        string `json:"version_id"`
+		RetentionMode    string `json:"retention_mode"`
+		RetainUntil      string `json:"retain_until"`
+		BypassGovernance bool   `json:"bypass_governance"`
 	}
 	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Key) == "" {
 		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
@@ -751,6 +793,13 @@ func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Requ
 	if existing.RetentionMode == model.RetentionCompliance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
 		if mode != model.RetentionCompliance || until == nil || until.Before(*existing.RetainUntil) {
 			writeJSONError(w, http.StatusForbidden, "retenção COMPLIANCE não pode ser reduzida ou removida antes do vencimento")
+			return
+		}
+	}
+	if existing.RetentionMode == model.RetentionGovernance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
+		reducing := (mode != model.RetentionGovernance && mode != model.RetentionCompliance) || until == nil || until.Before(*existing.RetainUntil)
+		if reducing && !req.BypassGovernance {
+			writeJSONError(w, http.StatusForbidden, "retenção GOVERNANCE ativa exige bypass_governance=true para ser reduzida ou removida")
 			return
 		}
 	}
@@ -836,6 +885,13 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var srcSize int64
+	if srcObj, serr := s.svc.Objects.GetLatestObject(r.Context(), srcBucket.ID, req.SourceKey); serr == nil {
+		srcSize = srcObj.Size
+	}
+	if !s.checkConsoleBilling(w, r, dstBucket.BillingOrgID(), "write", srcSize) {
+		return
+	}
 	dstKey := strings.TrimPrefix(strings.TrimSpace(req.DestKey), "/")
 	moved, err := s.svc.MoveObject(r.Context(), srcBucket, req.SourceKey, dstBucket, dstKey)
 	if err != nil {
@@ -850,6 +906,9 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "falha ao mover objeto: "+err.Error())
 		}
 		return
+	}
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(dstBucket.BillingOrgID(), dstBucket.ID, dstBucket.Name, 0, moved.Size, 1, 0)
 	}
 	s.recordConsoleAudit(r, "MoveObject", dstBucket.Name, dstKey, http.StatusOK)
 	writeJSON(w, http.StatusOK, moved)
@@ -887,6 +946,24 @@ func (s *Server) handleBatchDeleteObjects(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
+const (
+	maxBatchDownloadKeys  = 500
+	maxBatchDownloadBytes = 1 << 30 // 1 GiB
+)
+
+func sanitizeZipEntryName(key string) (string, bool) {
+	k := strings.ReplaceAll(strings.TrimSpace(key), "\\", "/")
+	k = strings.TrimLeft(k, "/")
+	if k == "" {
+		return "", false
+	}
+	cleaned := path.Clean(k)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
 func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	name := r.PathValue("name")
@@ -909,9 +986,42 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "informe ao menos uma chave")
 		return
 	}
+	if len(req.Keys) > maxBatchDownloadKeys {
+		writeJSONError(w, http.StatusBadRequest, "limite máximo de 500 arquivos por download em lote")
+		return
+	}
 
+	type zipTarget struct {
+		obj   *model.ObjectVersion
+		entry string
+	}
+	targets := make([]zipTarget, 0, len(req.Keys))
+	seen := make(map[string]bool, len(req.Keys))
+	var expectedTotal int64
+	for _, key := range req.Keys {
+		obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
+		if err != nil || obj.IsDeleteMarker {
+			continue
+		}
+		entryName, ok := sanitizeZipEntryName(obj.Key)
+		if !ok || seen[entryName] {
+			continue
+		}
+		seen[entryName] = true
+		expectedTotal += obj.Size
+		if expectedTotal > maxBatchDownloadBytes {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "o tamanho total do download em lote excede 1 GiB")
+			return
+		}
+		targets = append(targets, zipTarget{obj: obj, entry: entryName})
+	}
+
+	disp := mime.FormatMediaType("attachment", map[string]string{"filename": b.Name + "-arquivos.zip"})
+	if disp == "" {
+		disp = "attachment"
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-arquivos.zip"`, b.Name))
+	w.Header().Set("Content-Disposition", disp)
 	w.WriteHeader(http.StatusOK)
 
 	zw := zip.NewWriter(w)
@@ -919,16 +1029,12 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 
 	var totalBytes int64
 	var filesCount int64
-	for _, key := range req.Keys {
-		obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
-		if err != nil || obj.IsDeleteMarker {
-			continue
-		}
-		rc, err := s.svc.OpenObject(obj)
+	for _, t := range targets {
+		rc, err := s.svc.OpenObject(t.obj)
 		if err != nil {
 			continue
 		}
-		entry, err := zw.Create(strings.TrimPrefix(obj.Key, "/"))
+		entry, err := zw.Create(t.entry)
 		if err == nil {
 			n, _ := io.Copy(entry, rc)
 			totalBytes += n
@@ -1027,6 +1133,9 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "versão não encontrada")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", src.Size) {
+		return
+	}
 	restored, err := s.svc.CopyObject(r.Context(), src, b, req.Key, src.ContentType, src.UserMetadata)
 	if err != nil {
 		if errors.Is(err, service.ErrQuotaExceeded) {
@@ -1035,6 +1144,9 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao restaurar versão")
 		return
+	}
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.BillingOrgID(), b.ID, b.Name, 0, restored.Size, 1, 0)
 	}
 	writeJSON(w, http.StatusOK, restored)
 }
@@ -1193,9 +1305,22 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", incoming) {
 		return
 	}
-	part, err := s.svc.UploadPart(r.Context(), b, key, uploadID, partNum, r.Body)
+	maxPart := s.svc.Cfg.MaxUploadSize
+	if maxPart <= 0 {
+		maxPart = 64 << 20
+	}
+	body := http.MaxBytesReader(w, r.Body, maxPart)
+	part, err := s.svc.UploadPart(r.Context(), b, key, uploadID, partNum, body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || errors.Is(err, service.ErrQuotaExceeded) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "parte excede o limite de upload ou cota de armazenamento")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao enviar parte")
+		return
+	}
+	if part.Size > incoming && !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", part.Size) {
 		return
 	}
 	if s.svc.Billing != nil {

@@ -190,10 +190,11 @@ func (p *AsaasProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEven
 		ID      string `json:"id"`
 		Event   string `json:"event"`
 		Payment struct {
-			ID                string `json:"id"`
-			ExternalReference string `json:"externalReference"`
-			BillingType       string `json:"billingType"`
-			PaymentDate       string `json:"paymentDate"`
+			ID                string  `json:"id"`
+			ExternalReference string  `json:"externalReference"`
+			BillingType       string  `json:"billingType"`
+			PaymentDate       string  `json:"paymentDate"`
+			Value             float64 `json:"value"`
 		} `json:"payment"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -220,12 +221,18 @@ func (p *AsaasProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEven
 			paidAt = parsed
 		}
 	}
+	var amountCents int64
+	if payload.Payment.Value > 0 {
+		amountCents = int64(payload.Payment.Value*100 + 0.5)
+	}
 	return &WebhookEvent{
 		EventID:          payload.ID,
 		ProviderChargeID: payload.Payment.ID,
 		InvoiceID:        payload.Payment.ExternalReference,
 		Method:           method,
 		Status:           status,
+		AmountCents:      amountCents,
+		Currency:         "BRL",
 		PaidAt:           paidAt,
 		Raw:              json.RawMessage(body),
 	}, nil

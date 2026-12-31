@@ -37,11 +37,12 @@ func makeChunkReader(r *http.Request, authRes *s3auth.AuthResult) io.Reader {
 	}
 	if s3auth.RequiresChunkSignatureVerification(r) && authRes != nil && len(authRes.SigningKey) > 0 {
 		return s3auth.NewAWSChunkedReaderWithVerify(r.Body, s3auth.ChunkVerifyConfig{
-			VerifySignatures: true,
-			SigningKey:       authRes.SigningKey,
-			AmzDate:          authRes.AmzDate,
-			Scope:            authRes.Scope,
-			SeedSignature:    authRes.SeedSignature,
+			VerifySignatures:       true,
+			VerifyTrailerSignature: r.Header.Get("X-Amz-Content-Sha256") == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+			SigningKey:             authRes.SigningKey,
+			AmzDate:                authRes.AmzDate,
+			Scope:                  authRes.Scope,
+			SeedSignature:          authRes.SeedSignature,
 		})
 	}
 	return s3auth.NewAWSChunkedReader(r.Body)
@@ -291,8 +292,14 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	}
 
 	q := r.URL.Query()
+	safeOverride := func(val string) string {
+		if user == nil || val == "" || strings.ContainsAny(val, "\r\n") {
+			return ""
+		}
+		return val
+	}
 	contentType := obj.ContentType
-	if override := q.Get("response-content-type"); override != "" {
+	if override := safeOverride(q.Get("response-content-type")); override != "" {
 		contentType = override
 	}
 	w.Header().Set("Content-Type", contentType)
@@ -317,10 +324,10 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	if bucket.VersioningStatus != model.VersioningUnversioned || obj.VersionID != model.NullVersionID {
 		w.Header().Set("x-amz-version-id", obj.VersionID)
 	}
-	if disp := q.Get("response-content-disposition"); disp != "" {
+	if disp := safeOverride(q.Get("response-content-disposition")); disp != "" {
 		w.Header().Set("Content-Disposition", disp)
 	}
-	if cc := q.Get("response-cache-control"); cc != "" {
+	if cc := safeOverride(q.Get("response-cache-control")); cc != "" {
 		w.Header().Set("Cache-Control", cc)
 	}
 	for k, v := range obj.UserMetadata {
@@ -384,7 +391,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	versionID := r.URL.Query().Get("versionId")
-	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && user != nil && (user.Role == model.RoleAdmin || bucket.OwnerID == user.ID)
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
 	res, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, key, versionID, bypass)
 	if err != nil {
 		if errors.Is(err, service.ErrObjectLocked) {

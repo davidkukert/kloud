@@ -19,10 +19,14 @@ import (
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/netutil"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
+
+// ErrPlanChangeBlocked is returned when self-service plan change is disallowed due to status, unpaid invoices, or usage over target hard limits.
+var ErrPlanChangeBlocked = errors.New("alteração de plano bloqueada")
 
 const (
 	defaultFlushInterval = 5 * time.Second
@@ -81,13 +85,14 @@ type Service struct {
 }
 
 func NewService(cfg *config.Config, billingRepo *repo.BillingRepo, users *repo.UserRepo, audit *repo.AuditRepo, cipher *crypto.Cipher) *Service {
+	allowPrivate := cfg != nil && cfg.AllowPrivateTargets
 	return &Service{
 		cfg:        cfg,
 		repo:       billingRepo,
 		users:      users,
 		audit:      audit,
 		cipher:     cipher,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+		httpClient: netutil.SafeHTTPClient(5*time.Second, allowPrivate, false),
 		buffer:     make(map[usageKey]*usageDelta),
 		cache:      make(map[uuid.UUID]*cachedEnforcement),
 		stopCh:     make(chan struct{}),
@@ -506,10 +511,39 @@ func (s *Service) ChangePlan(ctx context.Context, orgID, planID uuid.UUID, actor
 		return nil, err
 	}
 	if !plan.IsActive {
-		return nil, fmt.Errorf("plano indisponível para contratação")
+		return nil, fmt.Errorf("%w: plano indisponível para contratação", ErrPlanChangeBlocked)
 	}
-	if _, err := s.repo.EnsureAccount(ctx, orgID, false); err != nil {
+	cur, err := s.repo.EnsureAccount(ctx, orgID, false)
+	if err != nil {
 		return nil, err
+	}
+	if cur.Status == model.BillingStatusSuspended || cur.Status == model.BillingStatusPastDue {
+		return nil, fmt.Errorf("%w: regularize faturas pendentes antes de alterar o plano", ErrPlanChangeBlocked)
+	}
+	if cur.Plan != nil && plan.MonthlyPriceCents < cur.Plan.MonthlyPriceCents {
+		invs, ierr := s.repo.ListInvoices(ctx, &orgID, "", 50)
+		if ierr != nil {
+			return nil, ierr
+		}
+		for _, inv := range invs {
+			if (inv.Status == model.InvoiceStatusOpen || inv.Status == model.InvoiceStatusOverdue) && inv.TotalCents > 0 {
+				return nil, fmt.Errorf("%w: existem faturas em aberto; quite-as antes de fazer downgrade", ErrPlanChangeBlocked)
+			}
+		}
+		if plan.OveragePolicy == model.OverageBlock {
+			_ = s.Flush(ctx)
+			start, end := MonthBounds(time.Now().UTC())
+			usage, uerr := s.repo.GetUsageSummary(ctx, orgID, start, end)
+			if uerr == nil && usage != nil {
+				if (plan.IncludedStorageBytes > 0 && usage.CurrentStorageBytes > plan.IncludedStorageBytes) ||
+					(plan.IncludedEgressBytes > 0 && usage.EgressBytes > plan.IncludedEgressBytes) ||
+					(plan.IncludedIngressBytes > 0 && usage.IngressBytes > plan.IncludedIngressBytes) ||
+					(plan.IncludedClassAOps > 0 && usage.ClassAOps > plan.IncludedClassAOps) ||
+					(plan.IncludedClassBOps > 0 && usage.ClassBOps > plan.IncludedClassBOps) {
+					return nil, fmt.Errorf("%w: o uso atual excede os limites do plano selecionado", ErrPlanChangeBlocked)
+				}
+			}
+		}
 	}
 	acct, err := s.repo.UpdateAccountPlan(ctx, orgID, planID)
 	if err != nil {

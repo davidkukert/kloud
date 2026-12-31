@@ -49,6 +49,7 @@ func setupBillingTest(t *testing.T) (*Service, *repo.UserRepo, *repo.BucketRepo,
 		BillingDueDays:        10,
 		UsageSnapshotInterval: time.Hour,
 		BillingCheckInterval:  time.Hour,
+		AllowPrivateTargets:   true,
 	}
 	userRepo := repo.NewUserRepo(pool)
 	bucketRepo := repo.NewBucketRepo(pool)
@@ -203,5 +204,87 @@ func TestBillingService_LifecycleCreditsOverdueAndWebhooks(t *testing.T) {
 	}
 	if len(gotEvents) < 3 {
 		t.Fatalf("expected multiple billing webhook events, got %v", gotEvents)
+	}
+}
+
+func TestBillingChangePlanBlockedGuards(t *testing.T) {
+	svc, userRepo, bucketRepo, cleanup := setupBillingTest(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	u := &model.User{
+		ID:           uuid.New(),
+		Username:     "plan-guard",
+		Email:        "plan-guard@example.com",
+		PasswordHash: "x",
+		Role:         model.RoleUser,
+		IsActive:     true,
+	}
+	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	b := &model.Bucket{
+		ID:               uuid.New(),
+		Name:             "guard-bkt",
+		OwnerID:          u.ID,
+		Region:           "us-east-1",
+		VersioningStatus: model.VersioningUnversioned,
+	}
+	if err := bucketRepo.CreateBucket(ctx, b); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	free, err := svc.Repo().GetPlanBySlug(ctx, "free")
+	if err != nil {
+		t.Fatalf("get free plan: %v", err)
+	}
+	pro, err := svc.Repo().GetPlanBySlug(ctx, "pro")
+	if err != nil {
+		t.Fatalf("get pro plan: %v", err)
+	}
+	if _, err := svc.Repo().EnsureAccount(ctx, u.ID, false); err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+
+	// Upgrade to pro succeeds when active and no overdue invoices.
+	if _, err := svc.ChangePlan(ctx, u.ID, pro.ID, &u.ID, u.Username); err != nil {
+		t.Fatalf("upgrade to pro failed: %v", err)
+	}
+
+	// Downgrade blocked when open invoice exists.
+	if _, err := svc.GenerateInvoiceForUser(ctx, u.ID, time.Now().UTC().Format("2006-01"), &u.ID, "test"); err != nil {
+		t.Fatalf("generate open invoice: %v", err)
+	}
+	if _, err := svc.ChangePlan(ctx, u.ID, free.ID, &u.ID, u.Username); !errors.Is(err, ErrPlanChangeBlocked) {
+		t.Fatalf("expected ErrPlanChangeBlocked on downgrade with open invoice, got %v", err)
+	}
+
+	// ChangePlan blocked when account is suspended/past_due.
+	if err := svc.Repo().SetAccountStatus(ctx, u.ID, model.BillingStatusSuspended); err != nil {
+		t.Fatalf("suspend: %v", err)
+	}
+	if _, err := svc.ChangePlan(ctx, u.ID, free.ID, &u.ID, u.Username); !errors.Is(err, ErrPlanChangeBlocked) {
+		t.Fatalf("expected ErrPlanChangeBlocked when suspended, got %v", err)
+	}
+	if err := svc.Repo().SetAccountStatus(ctx, u.ID, model.BillingStatusPastDue); err != nil {
+		t.Fatalf("past_due: %v", err)
+	}
+	if _, err := svc.ChangePlan(ctx, u.ID, free.ID, &u.ID, u.Username); !errors.Is(err, ErrPlanChangeBlocked) {
+		t.Fatalf("expected ErrPlanChangeBlocked when past_due, got %v", err)
+	}
+
+	// Set active, mark invoice paid, then seed storage above free hard limit (OverageBlock).
+	invs, err := svc.Repo().ListInvoices(ctx, &u.ID, "", 10)
+	if err != nil || len(invs) == 0 {
+		t.Fatalf("list invoices: %v len=%d", err, len(invs))
+	}
+	if _, err := svc.MarkInvoicePaid(ctx, invs[0].ID, "pix", "E2E-G1", "ok", time.Now().UTC(), &u.ID, "admin"); err != nil {
+		t.Fatalf("mark paid: %v", err)
+	}
+	if _, err := userRepo.Pool().Exec(ctx, `INSERT INTO objects (id, bucket_id, object_key, version_id, is_latest, is_delete_marker, size, stored_size, etag, content_type, storage_key) VALUES ($1, $2, 'big.bin', 'v1', true, false, $3, $3, 'abc', 'application/octet-stream', 'p')`, uuid.New(), b.ID, free.IncludedStorageBytes+1024); err != nil {
+		t.Fatalf("insert oversized object: %v", err)
+	}
+	if _, err := svc.ChangePlan(ctx, u.ID, free.ID, &u.ID, u.Username); !errors.Is(err, ErrPlanChangeBlocked) {
+		t.Fatalf("expected ErrPlanChangeBlocked on downgrade exceeding target OverageBlock storage limit, got %v", err)
 	}
 }
