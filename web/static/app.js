@@ -41,15 +41,23 @@ const state = {
 const el = (id) => document.getElementById(id);
 
 function applyTheme(theme) {
-  const isDark = theme === 'dark';
+  const isDark = theme !== 'light';
   document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
   localStorage.setItem('kloud-theme', isDark ? 'dark' : 'light');
   const lbl = el('theme-toggle-label');
   if (lbl) lbl.textContent = isDark ? 'Modo claro' : 'Modo escuro';
+  const meta = el('meta-theme-color');
+  if (meta) meta.setAttribute('content', isDark ? '#111111' : '#f6f6f6');
+  const icon = el('theme-toggle-icon');
+  if (icon) {
+    icon.innerHTML = isDark
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
+      : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+  }
 }
 
 function init() {
-  applyTheme(localStorage.getItem('kloud-theme') || 'light');
+  applyTheme(localStorage.getItem('kloud-theme') || 'dark');
 
   el('login-form').addEventListener('submit', onLoginSubmit);
   el('logout-btn').addEventListener('click', onLogout);

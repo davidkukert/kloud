@@ -356,18 +356,18 @@ func renderSharePage(w http.ResponseWriter, status int, link *model.ShareLink, o
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>%s — Kloud</title>
 <style>
-:root{--bg:#f4f6f9;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#0284c7;--accent-h:#0369a1;--err:#dc2626;}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#38bdf8;--accent-h:#0ea5e9;--err:#f87171;}}
+:root{--bg:#111111;--card:#181818;--text:#f2f2f2;--muted:#a3a3a3;--border:#262626;--accent:#14b8a6;--accent-h:#2dd4bf;--accent-fg:#071312;--err:#f87171;}
+@media (prefers-color-scheme:light){:root{--bg:#f6f6f6;--card:#fff;--text:#111111;--muted:#525252;--border:#e5e5e5;--accent:#0f766e;--accent-h:#115e59;--accent-fg:#fff;--err:#dc2626;}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);}
-.card{width:100%%;max-width:440px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:0 12px 32px rgba(0,0,0,.08);}
+.card{width:100%%;max-width:440px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:0 16px 40px rgba(0,0,0,.45);}
 .brand{font-weight:700;font-size:15px;color:var(--accent);letter-spacing:.02em;margin-bottom:20px;}
 h1{font-size:20px;margin:0 0 8px;word-break:break-word;}.sub{font-size:13px;color:var(--muted);margin-bottom:16px;}
 .meta-item{font-size:12px;color:var(--muted);margin-top:4px;}
 .sep{height:1px;background:var(--border);margin:20px 0;}
 input{width:100%%;padding:11px 13px;border:1px solid var(--border);border-radius:10px;background:transparent;color:var(--text);font-size:14px;margin-bottom:12px;}
-button,.btn{display:block;width:100%%;text-align:center;text-decoration:none;border:0;border-radius:10px;padding:12px;background:var(--accent);color:#fff;font-weight:600;font-size:14px;cursor:pointer;}
+button,.btn{display:block;width:100%%;text-align:center;text-decoration:none;border:0;border-radius:10px;padding:12px;background:var(--accent);color:var(--accent-fg);font-weight:600;font-size:14px;cursor:pointer;}
 button:hover,.btn:hover{background:var(--accent-h);}
-.err{background:rgba(220,38,38,.12);color:var(--err);padding:8px 12px;border-radius:8px;font-size:13px;margin-bottom:12px;}
+.err{background:rgba(248,113,113,.14);color:var(--err);padding:8px 12px;border-radius:8px;font-size:13px;margin-bottom:12px;}
 </style>
 </head>
 <body>
@@ -390,8 +390,8 @@ func renderShareMessage(w http.ResponseWriter, status int, title, body string) {
 <html lang="pt-BR"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>%s — Kloud</title>
 <style>
-:root{--bg:#f4f6f9;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#0284c7;}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#38bdf8;}}
+:root{--bg:#111111;--card:#181818;--text:#f2f2f2;--muted:#a3a3a3;--border:#262626;--accent:#14b8a6;}
+@media (prefers-color-scheme:light){:root{--bg:#f6f6f6;--card:#fff;--text:#111111;--muted:#525252;--border:#e5e5e5;--accent:#0f766e;}}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);}
 .card{width:100%%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px;text-align:center;}
 .brand{font-weight:700;font-size:14px;color:var(--accent);margin-bottom:16px;}h1{font-size:20px;margin:0 0 8px;}p{font-size:14px;color:var(--muted);margin:0;}
