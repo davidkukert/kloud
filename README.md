@@ -1,13 +1,13 @@
 # Kloud
 
-Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3**, escrito em **Go**, com metadados em **PostgreSQL 16**, armazenamento de blobs em **disco local** e **Painel Web embutido** em um único binário.
+Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3**, escrito em **Go**, com metadados em **PostgreSQL 19**, armazenamento de blobs em **disco local** e **Painel Web embutido** em um único binário.
 
 ## Arquitetura
 
 - **Listener S3 API (`:9000`)** — roteador HTTP próprio (sem `http.ServeMux`, preservando `//`, barra final e percent-encoding nas chaves S3). Suporta **Path-Style**, **Virtual-Hosted-Style** (`KLOUD_S3_DOMAIN`), **Static Website Hosting** (`KLOUD_WEBSITE_DOMAIN`) e **rate limiting por IP** (`503 SlowDown`).
 - **Listener Console Web & API Admin (`:9001`)** — serve o SPA embutido via `//go:embed`, API JSON `/api/v1/...`, preview de sites estáticos (`/web/{bucket}/`), links curtos de compartilhamento (`/s/{slug}`), `/healthz` e métricas **Prometheus** em `/metrics`.
 - **Armazenamento de objetos em disco (`KLOUD_DATA_DIR`)** — blobs imutáveis endereçados por UUID (`objects/<h0:2>/<h2:4>/<uuid>`) com escrita atômica (`tmp` → `fsync` → `rename`), **compressão transparente `zstd`** (por bucket ou global), **deduplicação segura por SHA-256** (com contagem de referência transacional) e **SSE-S3 (AES-256-GCM em chunks de 64 KiB com random-access para Range)**.
-- **Metadados em PostgreSQL 16** — migrations automáticas com `pg_advisory_lock`, controle transacional de versões, trilha de auditoria (`audit_logs`), links compartilhados (`share_links`), regras de replicação (`replication_rules`) e ordenação lexicográfica compatível com S3 (`COLLATE "C"`).
+- **Metadados em PostgreSQL 19** — migrations automáticas com `pg_advisory_lock`, controle transacional de versões, trilha de auditoria (`audit_logs`), links compartilhados (`share_links`), regras de replicação (`replication_rules`) e ordenação lexicográfica compatível com S3 (`COLLATE "C"`).
 - **Workers em background** — **Lifecycle Rules**, **Garbage Collector**, **Integrity Scrub** (verificação periódica de SHA-256 de todos os blobs), **Webhooks HMAC-SHA256** (com retry/backoff) e **Replicação assíncrona** (bucket local ou S3 remoto).
 - **Segurança** — senhas `bcrypt`, chaves secretas/DEKs/TOTP/credenciais de replicação criptografadas com AES-256-GCM, **rotação da chave mestra** sem reescrever blobs, **2FA TOTP (RFC 6238)**, **SSO / OpenID Connect (OIDC)**, **chaves S3 com escopo** (buckets, prefixo, read/write/readwrite, expiração), proteção contra força bruta no login (`429`), **Trusted Proxies** (`X-Forwarded-For`), e **TLS nativo / Let's Encrypt ACME**.
 
@@ -67,6 +67,8 @@ docker compose up --build -d
 - **Healthcheck**: <http://localhost:9001/healthz>
 - **Métricas Prometheus**: <http://localhost:9001/metrics>
 
+> **Nota (PostgreSQL 19):** a imagem `postgres:19-alpine` monta o volume em `/var/lib/postgresql` (dados em `/var/lib/postgresql/19/docker`). Ao migrar de um volume anterior do PostgreSQL 16, faça backup/restauração com `pg_dump`/`pg_restore` (ou `docker compose down -v` apenas em ambiente de desenvolvimento).
+
 ## TLS Nativo & Let's Encrypt (ACME)
 
 - **Certificados manuais**: defina `KLOUD_TLS_CERT` e `KLOUD_TLS_KEY`.
@@ -75,7 +77,7 @@ docker compose up --build -d
 ## Grafana & CI/CD
 
 - **Grafana**: importe [`deploy/grafana-dashboard.json`](deploy/grafana-dashboard.json) apontando para seu datasource Prometheus que coleta `GET :9001/metrics`.
-- **GitHub Actions**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa `node --check`, `go vet ./...`, `go test -p 1 -race -v ./...` com PostgreSQL 16, build do binário e build/publicação da imagem Docker no GHCR em pushes para `main`/tags `v*`.
+- **GitHub Actions**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa `node --check`, `go vet ./...`, `go test -p 1 -race -v ./...` com PostgreSQL 19, build do binário e build/publicação da imagem Docker no GHCR em pushes para `main`/tags `v*`.
 
 ## Variáveis de Ambiente
 
