@@ -178,6 +178,7 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		type bucketExport struct {
 			model.Bucket
 			ReplicationRules []model.ReplicationRule `json:"replication_rules,omitempty"`
+			CustomDomains    []model.BucketDomain    `json:"custom_domains,omitempty"`
 		}
 		exported := make([]bucketExport, 0, len(buckets))
 		for _, b := range buckets {
@@ -190,7 +191,16 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 					rules = rr
 				}
 			}
-			exported = append(exported, bucketExport{Bucket: b, ReplicationRules: rules})
+			var domains []model.BucketDomain
+			if svc.Domains != nil {
+				if dd, dErr := svc.Domains.ListDomainsByBucket(ctx, b.ID); dErr == nil {
+					for i := range dd {
+						svc.PopulateDomainHints(&dd[i])
+					}
+					domains = dd
+				}
+			}
+			exported = append(exported, bucketExport{Bucket: b, ReplicationRules: rules, CustomDomains: domains})
 		}
 		_ = pool
 		payload := map[string]any{
@@ -204,6 +214,31 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 			fmt.Fprintf(os.Stderr, "erro ao serializar JSON: %v\n", err)
 			return 1
 		}
+		return 0
+
+	case "verify-domain":
+		fs := flag.NewFlagSet("admin verify-domain", flag.ContinueOnError)
+		domainArg := fs.String("domain", "", "domínio personalizado cadastrado (ex.: cdn.meusite.com.br)")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		host := strings.ToLower(strings.Trim(strings.TrimSpace(*domainArg), "."))
+		if host == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --domain")
+			return 1
+		}
+		dom, err := svc.Domains.GetDomainByHost(ctx, host)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro: domínio %q não encontrado: %v\n", host, err)
+			return 1
+		}
+		updated, err := svc.VerifyBucketDomain(ctx, dom.ID, true)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao verificar domínio: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(updated, "", "  ")
+		fmt.Println(string(out))
 		return 0
 
 	case "billing-snapshot":
@@ -273,6 +308,7 @@ Comandos disponíveis:
   gc
   lifecycle
   scrub
+  verify-domain    --domain <host>
   billing-snapshot [--hours 1.0]
   billing-generate [--month YYYY-MM] [--user <id>]
   export-config`)

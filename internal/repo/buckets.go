@@ -52,7 +52,8 @@ const bucketSelectSQL = `
 	       b.quota_bytes, b.policy_json, b.cors_json, b.lifecycle_json, b.default_encryption,
 	       b.object_lock_enabled, b.default_retention_mode, b.default_retention_days,
 	       b.compression, b.website_json, b.webhooks_json,
-	       b.created_at, COALESCE(agg.obj_count, 0), COALESCE(agg.total_size, 0)
+	       b.created_at, COALESCE(agg.obj_count, 0), COALESCE(agg.total_size, 0),
+	       COALESCE((SELECT COUNT(*) FROM bucket_domains bd WHERE bd.bucket_id = b.id AND bd.is_verified = true), 0)
 	FROM buckets b
 	JOIN users u ON u.id = b.owner_id
 	LEFT JOIN (
@@ -71,7 +72,7 @@ func scanBucket(row rowScanner) (*model.Bucket, error) {
 		&b.QuotaBytes, &policyRaw, &corsRaw, &lifecycleRaw, &b.DefaultEncryption,
 		&b.ObjectLockEnabled, &b.DefaultRetentionMode, &b.DefaultRetentionDays,
 		&b.Compression, &websiteRaw, &webhooksRaw,
-		&b.CreatedAt, &b.ObjectCount, &b.TotalSize,
+		&b.CreatedAt, &b.ObjectCount, &b.TotalSize, &b.CustomDomainCount,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

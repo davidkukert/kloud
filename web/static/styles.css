@@ -1165,15 +1165,19 @@ table.data-table tbody tr:hover {
 
 /* Enhancements: Search, Batch Bar, Modal Tabs, Tags, Quota, Monitoring */
 .modal-wide {
-  width: min(680px, 95vw);
+  width: min(760px, 95vw);
 }
 .modal-tabs {
   display: flex;
-  gap: 18px;
+  gap: 14px;
   border-bottom: 1px solid var(--border);
   margin: -6px 0 16px;
   overflow-x: auto;
   overflow-y: hidden;
+}
+.modal-tabs .tab-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .textarea {
   width: 100%;
@@ -1824,5 +1828,52 @@ table.data-table tbody tr:hover {
   font-size: 12.5px;
   color: var(--text-secondary);
   cursor: pointer;
+}
+
+/* ==================== CUSTOM DOMAINS ==================== */
+
+.dns-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.dns-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.dns-type {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+  text-align: center;
+}
+.dns-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .dns-row {
+    grid-template-columns: 58px 1fr auto;
+  }
+  .dns-row .dns-val:nth-child(3) {
+    grid-column: 1 / -1;
+  }
 }
 

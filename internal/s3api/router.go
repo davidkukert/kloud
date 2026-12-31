@@ -93,6 +93,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw.Header().Set("x-amz-id-2", reqID)
 	sw.Header().Set("Server", "kloud")
 
+	// Per-bucket verified custom domains (CNAME) routed before website wildcard and S3 API.
+	if s.svc.Domains != nil {
+		if dom, ok := s.svc.LookupVerifiedDomain(r.Context(), r.Host); ok {
+			s.serveCustomDomain(sw, r, dom, s.realIP(r), start)
+			return
+		}
+	}
+
 	// Static website virtual-host routing (*.KLOUD_WEBSITE_DOMAIN) before S3 auth.
 	if webBucket, ok := s.matchWebsiteBucket(r); ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		decodedPath, err := url.PathUnescape(r.URL.EscapedPath())

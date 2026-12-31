@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/config"
@@ -55,7 +56,7 @@ type BillingController interface {
 	CheckAccess(ctx context.Context, ownerUserID uuid.UUID, accessKind string, incomingBytes int64) error
 }
 
-// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, replication, and billing.
+// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, replication, billing, and custom domains.
 type StorageService struct {
 	Cfg         *config.Config
 	Cipher      *crypto.Cipher
@@ -67,10 +68,16 @@ type StorageService struct {
 	Audit       *repo.AuditRepo
 	Shares      *repo.ShareRepo
 	Replication *repo.ReplicationRepo
+	Domains     *repo.DomainRepo
+	DNSResolver DNSResolver
 	Metrics     *metrics.Registry
 	Events      *events.Dispatcher
 	Replicator  Replicator
 	Billing     BillingController
+
+	domainCacheMu  sync.RWMutex
+	domainCache    map[string]model.BucketDomain
+	domainCacheExp time.Time
 }
 
 func NewStorageService(

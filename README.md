@@ -31,15 +31,21 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 - **Modo Escuro / Claro** (**Obsidian Carbon `#111111` + Mineral Teal** por padrão, com tema claro equivalente) persistido em `localStorage`
 - **Atalhos de teclado** no explorador: `/` (busca), `u` (upload), `n` (nova pasta), `g` (alternar Lista/Grade), `Esc` (fechar modal/painel)
 - **Uso & Cobrança (BRL)** com 4 abas: **Visão Geral & Uso** (KPIs, medidores de franquia, gráfico diário egress/ingress, quebra por bucket, estimativa detalhada, exportação CSV e perfil fiscal), **Faturas & Créditos** (fatura HTML imprimível, exportação CSV e extrato/ledger de créditos), **Planos** (comparação e CRUD admin com política `charge`/`warn`/`block`) e **Contas & Webhooks** (admin: alteração de plano/status, créditos, geração/baixa/cancelamento de faturas, snapshot manual e webhooks HMAC-SHA256)
-- **Buckets** com badges de visibilidade, versionamento, **SSE-S3 AES256**, **zstd** e **Object Lock**
+- **Buckets** com badges de visibilidade, versionamento, **SSE-S3 AES256**, **zstd**, **Object Lock** e **domínios verificados**
 - **Explorador** com breadcrumbs, **Visualização em Lista ou Grade** com **miniaturas JPEG reais** (`/objects/thumbnail`), **upload de pastas** (`webkitdirectory` e drag-and-drop recursivo), busca por chave, seleção múltipla (**Baixar ZIP** / **Excluir em lote**), **Mover / Renomear** e fila de uploads com auto-fechamento
 - **Painel lateral do objeto** com preview inline (imagem, **vídeo/áudio HTML5 com seek via Range 206**, texto/código, JSON, PDF), economia de **compressão `zstd`**, **Object Lock / Retenção / Legal Hold**, **editor de Metadados & Content-Type**, **editor de Tags**, **criação de Link Curto (`/s/<slug>`)**, **Presigned URLs** (`GET`/`PUT`) e histórico de versões com restauração
-- **Configurações do Bucket (7 abas)**: **Geral** (visibilidade, versionamento, SSE-S3, compressão `zstd`, cota, Object Lock), **Política JSON**, **CORS**, **Lifecycle**, **Webhooks**, **Site Estático** (com preview `/web/<bucket>/` e fallback SPA) e **Replicação** (local ou S3 remoto + botão **Sincronizar agora**)
+- **Configurações do Bucket (8 abas)**: **Geral** (visibilidade, versionamento, SSE-S3, compressão `zstd`, cota, Object Lock), **Política JSON**, **CORS**, **Lifecycle**, **Webhooks**, **Site Estático** (com preview `/web/<bucket>/` e fallback SPA), **Domínios** (CNAME próprio por bucket com verificação DNS TXT, prefixo raiz, `Cache-Control`, `Force HTTPS` e aprovação manual admin) e **Replicação** (local ou S3 remoto + botão **Sincronizar agora**)
 - **Aba Compartilhamentos**: gerenciamento central de links curtos (`/s/<slug>`) com status de senha, downloads e revogação
 - **Chaves de Acesso S3**: criação de chaves **com escopo** (permissões, buckets permitidos, prefixo, expiração) e exibição de badges de escopo
 - **Segurança 2FA (TOTP)** no rodapé da barra lateral + suporte a **SSO / OIDC** na tela de login
 - **Monitoramento** (admin): capacidade do disco, `/metrics`, **Verificar Integridade (Scrub)**, **Lifecycle**, **Garbage Collector** e **Trilha de Auditoria** filtrável (incl. origem `billing`)
 - **Guia S3 / CLI** pronto para AWS CLI, Go, Python (`boto3`), Node.js e `rclone`
+
+## Domínios Personalizados por Bucket (CNAME + ACME)
+
+- **Cadastro e verificação DNS**: vincule domínios arbitrários (ex.: `cdn.meusite.com.br`) a qualquer bucket com prefixo raiz opcional (com bloqueio contra traversal `../`), modo `auto` / `objects` / `website`, cabeçalho `Cache-Control` padrão e opção `force_https` (`301`). A posse é validada via registro DNS `TXT` em `_kloud-verify.<dominio>` (ou no próprio ápice).
+- **Entrega compatível com CDN/Site**: roteamento pelo header `Host` antes da API S3 com suporte a `GET`/`HEAD`/`OPTIONS`, CORS do bucket, `Range` (`206`/`416`), `ETag` + `304 Not Modified`, negação explícita de Bucket Policy (`403`), rate limiting, métricas Prometheus (`CustomDomainGet`) e cobrança de egress/requisições Classe B (`402` se suspenso).
+- **TLS / ACME dinâmico**: ao ativar `KLOUD_ACME_AUTO_CUSTOM_DOMAINS=true`, o `autocert.Manager` consulta automaticamente o PostgreSQL (cache em memória de 5s) para emitir/renovar certificados Let's Encrypt apenas para domínios verificados.
 
 ## Sistema de Cobrança e Uso (BRL)
 
@@ -59,9 +65,10 @@ kloud admin rotate-key --old-key "$OLD_KEY" --new-key "$NEW_KEY"
 kloud admin gc
 kloud admin lifecycle
 kloud admin scrub                               # retorna exit code 2 se detectar blob corrompido ou ausente
+kloud admin verify-domain --domain cdn.site.com # aprova manualmente um domínio personalizado
 kloud admin billing-snapshot [--hours 1.0]      # registra amostra de armazenamento em usage_daily
 kloud admin billing-generate [--month YYYY-MM] [--user <id>]
-kloud admin export-config                       # exporta buckets e regras de replicação (sem segredos) em JSON
+kloud admin export-config                       # exporta buckets, domínios e regras de replicação (sem segredos) em JSON
 ```
 
 ## Início Rápido com Docker Compose
@@ -82,7 +89,7 @@ docker compose up --build -d
 ## TLS Nativo & Let's Encrypt (ACME)
 
 - **Certificados manuais**: defina `KLOUD_TLS_CERT` e `KLOUD_TLS_KEY`.
-- **Let's Encrypt automático**: defina `KLOUD_ACME_DOMAINS` (ex.: `s3.exemplo.com,console.exemplo.com`), `KLOUD_ACME_EMAIL` e `KLOUD_ACME_CACHE_DIR` (expõe desafio HTTP-01 na porta `:80`).
+- **Let's Encrypt automático**: defina `KLOUD_ACME_DOMAINS` (ex.: `s3.exemplo.com,console.exemplo.com`), `KLOUD_ACME_EMAIL` e `KLOUD_ACME_CACHE_DIR` (expõe desafio HTTP-01 na porta `:80`). Defina `KLOUD_ACME_AUTO_CUSTOM_DOMAINS=true` para incluir automaticamente os domínios personalizados verificados no banco.
 
 ## Grafana & CI/CD
 
@@ -99,6 +106,7 @@ docker compose up --build -d
 | `KLOUD_CONSOLE_PUBLIC_URL` | `http://localhost:9001` | URL pública usada em links `/s/<slug>` e `/web/<bucket>/` |
 | `KLOUD_S3_DOMAIN` | `""` | Domínio base opcional para Virtual-Hosted-Style |
 | `KLOUD_WEBSITE_DOMAIN` | `""` | Domínio base opcional para sites estáticos (`*.dominio`) |
+| `KLOUD_CUSTOM_DOMAIN_CNAME_TARGET` | *(host de `KLOUD_S3_PUBLIC_URL`)* | Destino exibido nas instruções DNS CNAME dos domínios personalizados |
 | `KLOUD_REGION` | `us-east-1` | Região padrão |
 | `KLOUD_DATABASE_URL` | `postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable` | String de conexão PostgreSQL |
 | `KLOUD_DATA_DIR` | `./data` | Diretório local para armazenamento dos blobs |
@@ -115,6 +123,7 @@ docker compose up --build -d
 | `KLOUD_TRUSTED_PROXIES` | `""` | CIDRs/IPs CSV autorizados a informar `X-Forwarded-For` / `X-Real-IP` |
 | `KLOUD_TLS_CERT` / `KLOUD_TLS_KEY` | `""` | Certificado e chave TLS manuais |
 | `KLOUD_ACME_DOMAINS` | `""` | Domínios CSV para certificados Let's Encrypt automáticos |
+| `KLOUD_ACME_AUTO_CUSTOM_DOMAINS` | `false` | Habilita emissão/renovação ACME dinâmica para domínios personalizados verificados |
 | `KLOUD_ACME_CACHE_DIR` | `./acme-cache` | Diretório de cache dos certificados ACME |
 | `KLOUD_ACME_EMAIL` | `""` | E-mail de contato ACME / Let's Encrypt |
 | `KLOUD_LOGIN_MAX_ATTEMPTS` | `10` | Limite de tentativas falhas de login na janela |

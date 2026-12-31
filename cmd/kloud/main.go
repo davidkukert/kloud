@@ -81,6 +81,7 @@ func main() {
 	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Events = events.NewDispatcher(256, 4)
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
@@ -134,22 +135,24 @@ func main() {
 
 	var acmeMgr *autocert.Manager
 	var acmeHTTPServer *http.Server
-	if len(cfg.ACMEDomains) > 0 {
+	if len(cfg.ACMEDomains) > 0 || cfg.ACMEAutoCustomDomains {
 		acmeMgr = &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(cfg.ACMEDomains...),
+			HostPolicy: svc.AllowACMEHost,
 			Cache:      autocert.DirCache(cfg.ACMECacheDir),
 			Email:      cfg.ACMEEmail,
 		}
 		s3Server.TLSConfig = acmeMgr.TLSConfig()
-		consoleServer.TLSConfig = acmeMgr.TLSConfig()
+		if len(cfg.ACMEDomains) > 0 {
+			consoleServer.TLSConfig = acmeMgr.TLSConfig()
+		}
 		acmeHTTPServer = &http.Server{
 			Addr:              ":80",
 			Handler:           acmeMgr.HTTPHandler(nil),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
-			slog.Info("ACME HTTP-01 escutando", "addr", ":80", "domains", cfg.ACMEDomains)
+			slog.Info("ACME HTTP-01 escutando", "addr", ":80", "domains", cfg.ACMEDomains, "auto_custom_domains", cfg.ACMEAutoCustomDomains)
 			if err := acmeHTTPServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				slog.Warn("ACME HTTP-01 listener encerrado", "err", err)
 			}
@@ -157,7 +160,7 @@ func main() {
 	}
 
 	listenAndServe := func(srv *http.Server) error {
-		if acmeMgr != nil {
+		if srv.TLSConfig != nil {
 			return srv.ListenAndServeTLS("", "")
 		}
 		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
@@ -166,22 +169,25 @@ func main() {
 		return srv.ListenAndServe()
 	}
 
-	tlsMode := "none"
-	if acmeMgr != nil {
-		tlsMode = "acme"
-	} else if cfg.TLSCertFile != "" {
-		tlsMode = "manual"
+	tlsModeFor := func(srv *http.Server) string {
+		if srv.TLSConfig != nil {
+			return "acme"
+		}
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			return "manual"
+		}
+		return "none"
 	}
 
 	errCh := make(chan error, 2)
 	go func() {
-		slog.Info("API S3 escutando", "addr", cfg.S3Addr, "public_url", cfg.S3PublicURL, "region", cfg.Region, "tls", tlsMode)
+		slog.Info("API S3 escutando", "addr", cfg.S3Addr, "public_url", cfg.S3PublicURL, "region", cfg.Region, "tls", tlsModeFor(s3Server))
 		if err := listenAndServe(s3Server); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
 	go func() {
-		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr, "metrics", cfg.MetricsEnabled, "tls", tlsMode)
+		slog.Info("Console Web escutando", "addr", cfg.ConsoleAddr, "metrics", cfg.MetricsEnabled, "tls", tlsModeFor(consoleServer))
 		if err := listenAndServe(consoleServer); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

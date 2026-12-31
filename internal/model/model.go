@@ -157,7 +157,35 @@ type Bucket struct {
 	WebhooksJSON         json.RawMessage `json:"webhooks_json,omitempty"`
 	ObjectCount          int64           `json:"object_count"`
 	TotalSize            int64           `json:"total_size"`
+	CustomDomainCount    int64           `json:"custom_domain_count,omitempty"`
 	CreatedAt            time.Time       `json:"created_at"`
+}
+
+const (
+	DomainModeAuto    = "auto"
+	DomainModeObjects = "objects"
+	DomainModeWebsite = "website"
+)
+
+// BucketDomain represents a custom hostname (CNAME) mapped to a bucket with DNS ownership verification.
+type BucketDomain struct {
+	ID                uuid.UUID  `json:"id"`
+	BucketID          uuid.UUID  `json:"bucket_id"`
+	BucketName        string     `json:"bucket_name,omitempty"`
+	Domain            string     `json:"domain"`
+	Prefix            string     `json:"prefix"`
+	Mode              string     `json:"mode"`
+	CacheControl      string     `json:"cache_control"`
+	ForceHTTPS        bool       `json:"force_https"`
+	VerificationToken string     `json:"verification_token"`
+	VerifyRecordName  string     `json:"verify_record_name"`
+	CNAMETarget       string     `json:"cname_target"`
+	IsVerified        bool       `json:"is_verified"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	LastCheckAt       *time.Time `json:"last_check_at,omitempty"`
+	LastError         string     `json:"last_error,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // ObjectVersion represents a stored object version or delete marker.

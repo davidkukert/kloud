@@ -65,7 +65,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		pool.Close()
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE TABLE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
 		pool.Close()
 		t.Fatalf("truncate: %v", err)
 	}
@@ -113,6 +113,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Events = events.NewDispatcher(64, 2)
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
@@ -991,4 +992,151 @@ func TestConsoleBillingAndUsage(t *testing.T) {
 		t.Fatalf("expected valid HMAC webhook deliveries (>=2), got valid=%v events=%v", gotValidSig, gotEvents)
 	}
 }
+
+type mockDNS struct {
+	records map[string][]string
+}
+
+func (m *mockDNS) LookupTXT(_ context.Context, name string) ([]string, error) {
+	return m.records[name], nil
+}
+
+func TestConsoleCustomDomains(t *testing.T) {
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.CustomDomainCNAMETarget = "edge.kloud.local"
+	})
+	dns := &mockDNS{records: map[string][]string{}}
+	env.svc.DNSResolver = dns
+
+	jar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: jar}
+	loginResp, err := adminClient.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %v", err)
+	}
+	_ = loginResp.Body.Close()
+
+	doReq := func(c *http.Client, method, path, body string) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, env.consoleSrv.URL+path, rd)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// Create regular user and bucket owned by regular user to verify non-admin force=true rejection.
+	cuResp := doReq(adminClient, http.MethodPost, "/api/v1/users", `{"username":"alice","email":"alice@kloud.local","password":"password123","role":"user"}`)
+	if cuResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(cuResp.Body)
+		t.Fatalf("create alice: status=%d body=%s", cuResp.StatusCode, b)
+	}
+	_ = cuResp.Body.Close()
+
+	aliceJar, _ := cookiejar.New(nil)
+	aliceClient := &http.Client{Jar: aliceJar}
+	alResp, err := aliceClient.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"alice","password":"password123"}`))
+	if err != nil || alResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice login failed: %v", err)
+	}
+	_ = alResp.Body.Close()
+
+	cbResp := doReq(aliceClient, http.MethodPost, "/api/v1/buckets", `{"name":"alice-cdn","is_public":true}`)
+	if cbResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(cbResp.Body)
+		t.Fatalf("create bucket: status=%d body=%s", cbResp.StatusCode, b)
+	}
+	_ = cbResp.Body.Close()
+
+	// Create domain via console API.
+	cdResp := doReq(aliceClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains", `{"domain":"cdn.alice.com.br","prefix":"pub","mode":"objects","cache_control":"public, max-age=120","force_https":false}`)
+	if cdResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(cdResp.Body)
+		t.Fatalf("create domain: status=%d body=%s", cdResp.StatusCode, b)
+	}
+	var dom model.BucketDomain
+	_ = json.NewDecoder(cdResp.Body).Decode(&dom)
+	_ = cdResp.Body.Close()
+	if dom.Prefix != "pub/" || dom.CNAMETarget != "edge.kloud.local" || dom.IsVerified {
+		t.Fatalf("unexpected created domain: %+v", dom)
+	}
+
+	// Non-admin force=true must return 403.
+	fResp := doReq(aliceClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains/"+dom.ID.String()+"/verify", `{"force":true}`)
+	_ = fResp.Body.Close()
+	if fResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-admin calls verify force=true, got %d", fResp.StatusCode)
+	}
+
+	// Verify fails cleanly when DNS TXT missing.
+	vFail := doReq(aliceClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains/"+dom.ID.String()+"/verify", `{}`)
+	var domAfterFail model.BucketDomain
+	_ = json.NewDecoder(vFail.Body).Decode(&domAfterFail)
+	_ = vFail.Body.Close()
+	if vFail.StatusCode != http.StatusOK || domAfterFail.IsVerified || domAfterFail.LastError == "" {
+		t.Fatalf("expected 200 unverified with last_error, got status=%d dom=%+v", vFail.StatusCode, domAfterFail)
+	}
+
+	// Add TXT record and verify success.
+	dns.records[dom.VerifyRecordName] = []string{dom.VerificationToken}
+	vOk := doReq(aliceClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains/"+dom.ID.String()+"/verify", `{}`)
+	var domAfterOk model.BucketDomain
+	_ = json.NewDecoder(vOk.Body).Decode(&domAfterOk)
+	_ = vOk.Body.Close()
+	if vOk.StatusCode != http.StatusOK || !domAfterOk.IsVerified {
+		t.Fatalf("expected verified after DNS TXT added, got status=%d dom=%+v", vOk.StatusCode, domAfterOk)
+	}
+
+	// Bucket list must report custom_domain_count == 1.
+	lbResp := doReq(aliceClient, http.MethodGet, "/api/v1/buckets", "")
+	var lbData struct {
+		Buckets []model.Bucket `json:"buckets"`
+	}
+	_ = json.NewDecoder(lbResp.Body).Decode(&lbData)
+	_ = lbResp.Body.Close()
+	if len(lbData.Buckets) != 1 || lbData.Buckets[0].CustomDomainCount != 1 {
+		t.Fatalf("expected custom_domain_count=1, got %+v", lbData.Buckets)
+	}
+
+	// Admin can PATCH and force-verify another domain, then DELETE both.
+	pResp := doReq(aliceClient, http.MethodPatch, "/api/v1/buckets/alice-cdn/domains/"+dom.ID.String(), `{"cache_control":"public, max-age=86400","force_https":true}`)
+	var patched model.BucketDomain
+	_ = json.NewDecoder(pResp.Body).Decode(&patched)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !patched.ForceHTTPS || patched.CacheControl != "public, max-age=86400" {
+		t.Fatalf("unexpected patched domain: status=%d dom=%+v", pResp.StatusCode, patched)
+	}
+
+	cd2 := doReq(adminClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains", `{"domain":"www.alice.com.br","mode":"website"}`)
+	var dom2 model.BucketDomain
+	_ = json.NewDecoder(cd2.Body).Decode(&dom2)
+	_ = cd2.Body.Close()
+	fvAdm := doReq(adminClient, http.MethodPost, "/api/v1/buckets/alice-cdn/domains/"+dom2.ID.String()+"/verify", `{"force":true}`)
+	var dom2Ver model.BucketDomain
+	_ = json.NewDecoder(fvAdm.Body).Decode(&dom2Ver)
+	_ = fvAdm.Body.Close()
+	if fvAdm.StatusCode != http.StatusOK || !dom2Ver.IsVerified {
+		t.Fatalf("expected admin force verify ok, got status=%d dom=%+v", fvAdm.StatusCode, dom2Ver)
+	}
+
+	for _, id := range []string{dom.ID.String(), dom2.ID.String()} {
+		dr := doReq(aliceClient, http.MethodDelete, "/api/v1/buckets/alice-cdn/domains/"+id, "")
+		_ = dr.Body.Close()
+		if dr.StatusCode != http.StatusOK {
+			t.Fatalf("delete domain %s status=%d", id, dr.StatusCode)
+		}
+	}
+}
+
 

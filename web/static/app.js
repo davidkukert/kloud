@@ -476,6 +476,9 @@ async function renderBucketsView() {
           const lockBadge = b.object_lock_enabled
             ? ` <span class="badge badge-lock" title="Object Lock (WORM) ativo">Lock</span>`
             : '';
+          const domBadge = b.custom_domain_count > 0
+            ? ` <span class="badge badge-accent" title="Domínio(s) personalizado(s) verificado(s)">${b.custom_domain_count} ${b.custom_domain_count === 1 ? 'domínio' : 'domínios'}</span>`
+            : '';
           const verBadge = b.versioning_status === 'Enabled'
             ? `<span class="badge badge-accent">Ativo</span>`
             : b.versioning_status === 'Suspended'
@@ -492,7 +495,7 @@ async function renderBucketsView() {
                   <span>${escapeHtml(b.name)}</span>
                 </button>
               </td>
-              <td>${visBadge}${encBadge}${compBadge}${lockBadge}</td>
+              <td>${visBadge}${encBadge}${compBadge}${lockBadge}${domBadge}</td>
               <td>${verBadge}</td>
               <td class="cell-mono">${b.object_count}</td>
               <td class="cell-mono">${sizeLabel}</td>
@@ -1296,6 +1299,7 @@ async function openBucketSettingsModal(activeTab = 'general') {
       <button id="stab-lifecycle" type="button" class="tab-btn ${activeTab === 'lifecycle' ? 'active' : ''}" data-stab="lifecycle">Lifecycle</button>
       <button id="stab-webhooks" type="button" class="tab-btn ${activeTab === 'webhooks' ? 'active' : ''}" data-stab="webhooks">Webhooks</button>
       <button id="stab-website" type="button" class="tab-btn ${activeTab === 'website' ? 'active' : ''}" data-stab="website">Site Estático</button>
+      <button id="stab-domains" type="button" class="tab-btn ${activeTab === 'domains' ? 'active' : ''}" data-stab="domains">Domínios</button>
       <button id="stab-replication" type="button" class="tab-btn ${activeTab === 'replication' ? 'active' : ''}" data-stab="replication">Replicação</button>
     </div>
     <div id="stab-content">Carregando...</div>
@@ -1710,6 +1714,218 @@ async function openBucketSettingsModal(activeTab = 'general') {
         });
         showToast('Site estático configurado');
         openBucketSettingsModal('website');
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      }
+    });
+    return;
+  }
+
+  if (activeTab === 'domains') {
+    const isAdmin = state.user?.role === 'admin';
+    const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains`);
+    const domains = res.domains || [];
+    const defaultTarget = res.cname_target || 'localhost';
+    const modeLabel = (m) => (m === 'website' ? 'Site Estático' : m === 'objects' ? 'Objetos' : 'Auto');
+
+    const listHtml = domains.length === 0
+      ? `<p class="field-hint">Nenhum domínio personalizado vinculado a este bucket.</p>`
+      : domains.map((d) => `
+          <div class="config-card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  ${d.is_verified
+                    ? `<a href="https://${escapeHtml(d.domain)}" target="_blank" rel="noopener" style="font-weight:600;color:var(--accent-text);text-decoration:none;">${escapeHtml(d.domain)}</a>`
+                    : `<strong>${escapeHtml(d.domain)}</strong>`}
+                  <span class="status-pill ${d.is_verified ? 'status-pill-active' : 'status-pill-warning'}">${d.is_verified ? 'Verificado' : 'Pendente DNS'}</span>
+                  <span class="badge badge-neutral">${escapeHtml(modeLabel(d.mode))}</span>
+                  ${d.prefix ? `<span class="badge badge-neutral">Prefixo: ${escapeHtml(d.prefix)}</span>` : ''}
+                  ${d.force_https ? `<span class="badge badge-accent">HTTPS</span>` : ''}
+                  ${d.cache_control ? `<span class="badge badge-neutral">${escapeHtml(d.cache_control)}</span>` : ''}
+                </div>
+                ${d.verified_at ? `<div class="field-hint" style="margin-top:4px;">Verificado em ${formatDate(d.verified_at)}</div>` : ''}
+                ${d.last_error ? `<div style="color:var(--danger);font-size:11.5px;margin-top:4px;word-break:break-word;">${escapeHtml(d.last_error)}</div>` : ''}
+              </div>
+              <div class="row-actions" style="flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" data-verify-dom="${escapeHtml(d.id)}">Verificar DNS</button>
+                ${isAdmin && !d.is_verified ? `<button type="button" class="btn btn-primary btn-sm" data-force-dom="${escapeHtml(d.id)}">Aprovar manualmente</button>` : ''}
+                <button type="button" class="btn btn-secondary btn-sm" data-edit-dom-toggle="${escapeHtml(d.id)}">Editar</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" data-del-dom="${escapeHtml(d.id)}">Excluir</button>
+              </div>
+            </div>
+            <div class="dns-box">
+              <div class="dns-row">
+                <span class="dns-type">CNAME</span>
+                <span class="dns-val" title="${escapeHtml(d.domain)}">${escapeHtml(d.domain)}</span>
+                <span class="dns-val" title="${escapeHtml(d.cname_target || defaultTarget)}">→ ${escapeHtml(d.cname_target || defaultTarget)}</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-dns="${escapeHtml(d.cname_target || defaultTarget)}">Copiar</button>
+              </div>
+              <div class="dns-row">
+                <span class="dns-type">TXT</span>
+                <span class="dns-val" title="${escapeHtml(d.verify_record_name)}">${escapeHtml(d.verify_record_name)}</span>
+                <span class="dns-val" title="${escapeHtml(d.verification_token)}">${escapeHtml(d.verification_token)}</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-dns="${escapeHtml(d.verification_token)}">Copiar</button>
+              </div>
+            </div>
+            <form class="form-stack hidden" data-edit-dom-form="${escapeHtml(d.id)}" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+              <div class="config-grid">
+                <label class="field"><span class="field-label">Prefixo raiz</span><input name="prefix" type="text" class="input input-sm" style="width:100%" value="${escapeHtml(d.prefix || '')}" placeholder="public/" /></label>
+                <label class="field">
+                  <span class="field-label">Modo de entrega</span>
+                  <select name="mode" class="select select-sm" style="width:100%">
+                    <option value="auto" ${d.mode === 'auto' ? 'selected' : ''}>Auto (Site se configurado)</option>
+                    <option value="objects" ${d.mode === 'objects' ? 'selected' : ''}>Objetos (CDN)</option>
+                    <option value="website" ${d.mode === 'website' ? 'selected' : ''}>Site Estático</option>
+                  </select>
+                </label>
+                <label class="field"><span class="field-label">Cache-Control padrão</span><input name="cache_control" type="text" class="input input-sm" style="width:100%" value="${escapeHtml(d.cache_control || '')}" placeholder="public, max-age=3600" /></label>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <label class="checkbox-inline"><input name="force_https" type="checkbox" ${d.force_https ? 'checked' : ''} /> Forçar redirecionamento HTTPS (301)</label>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn btn-secondary btn-sm" data-cancel-dom-edit="${escapeHtml(d.id)}">Cancelar</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Salvar domínio</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        `).join('');
+
+    content.innerHTML = `
+      <div id="dom-err" class="inline-alert inline-alert-danger hidden"></div>
+      <div class="inline-alert inline-alert-info" style="font-size:12px;">
+        Aponte um registro <strong>CNAME</strong> para <code>${escapeHtml(defaultTarget)}</code> e adicione o registro <strong>TXT</strong> exibido abaixo para validar a posse.
+        ${res.acme_auto ? ' Certificados TLS Let\'s Encrypt serão emitidos automaticamente após verificação.' : ''}
+      </div>
+      ${listHtml}
+      <hr class="section-divider" />
+      <h3 class="section-heading">Adicionar domínio personalizado</h3>
+      <form id="dom-form" class="form-stack">
+        <div class="config-grid">
+          <label class="field"><span class="field-label">Domínio (FQDN)</span><input id="dom-host" type="text" class="input input-sm" style="width:100%" placeholder="cdn.meusite.com.br" required /></label>
+          <label class="field"><span class="field-label">Prefixo raiz (opcional)</span><input id="dom-prefix" type="text" class="input input-sm" style="width:100%" placeholder="public/" /></label>
+          <label class="field">
+            <span class="field-label">Modo de entrega</span>
+            <select id="dom-mode" class="select select-sm" style="width:100%">
+              <option value="auto">Auto (Site se configurado)</option>
+              <option value="objects">Objetos (CDN)</option>
+              <option value="website">Site Estático</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">Cache-Control padrão</span><input id="dom-cc" type="text" class="input input-sm" style="width:100%" placeholder="public, max-age=3600" /></label>
+        </div>
+        <label class="checkbox-inline">
+          <input id="dom-https" type="checkbox" />
+          <span>Forçar HTTPS (redirecionamento 301)</span>
+        </label>
+        <div class="modal-actions">
+          <button id="btn-create-dom" type="submit" class="btn btn-primary">Adicionar domínio</button>
+        </div>
+      </form>
+    `;
+
+    content.querySelectorAll('[data-copy-dns]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await copyText(btn.dataset.copyDns);
+        showToast('Valor DNS copiado');
+      });
+    });
+    content.querySelectorAll('[data-edit-dom-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = content.querySelector(`[data-edit-dom-form="${btn.dataset.editDomToggle}"]`);
+        if (f) f.classList.toggle('hidden');
+      });
+    });
+    content.querySelectorAll('[data-cancel-dom-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = content.querySelector(`[data-edit-dom-form="${btn.dataset.cancelDomEdit}"]`);
+        if (f) f.classList.add('hidden');
+      });
+    });
+    content.querySelectorAll('[data-edit-dom-form]').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const errBox = el('dom-err');
+        errBox.classList.add('hidden');
+        try {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains/${encodeURIComponent(form.dataset.editDomForm)}`, {
+            method: 'PATCH',
+            body: {
+              prefix: form.elements.prefix.value.trim(),
+              mode: form.elements.mode.value,
+              cache_control: form.elements.cache_control.value.trim(),
+              force_https: form.elements.force_https.checked,
+            },
+          });
+          showToast('Domínio atualizado');
+          openBucketSettingsModal('domains');
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove('hidden');
+        }
+      });
+    });
+    content.querySelectorAll('[data-verify-dom]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Verificando...';
+        try {
+          const out = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains/${encodeURIComponent(btn.dataset.verifyDom)}/verify`, { method: 'POST', body: {} });
+          if (out.is_verified) {
+            showToast('Domínio verificado com sucesso');
+          } else {
+            showToast('Registro TXT ainda não localizado', 'error');
+          }
+          openBucketSettingsModal('domains');
+        } catch (err) {
+          showToast(err.message, 'error');
+          btn.disabled = false;
+          btn.textContent = 'Verificar DNS';
+        }
+      });
+    });
+    content.querySelectorAll('[data-force-dom]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains/${encodeURIComponent(btn.dataset.forceDom)}/verify`, { method: 'POST', body: { force: true } });
+          showToast('Domínio aprovado manualmente');
+          openBucketSettingsModal('domains');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+    content.querySelectorAll('[data-del-dom]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('Remover este domínio personalizado?')) return;
+        try {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains/${encodeURIComponent(btn.dataset.delDom)}`, { method: 'DELETE' });
+          showToast('Domínio removido');
+          openBucketSettingsModal('domains');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+    el('dom-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = el('dom-err');
+      errBox.classList.add('hidden');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/domains`, {
+          method: 'POST',
+          body: {
+            domain: el('dom-host').value.trim(),
+            prefix: el('dom-prefix').value.trim(),
+            mode: el('dom-mode').value,
+            cache_control: el('dom-cc').value.trim(),
+            force_https: el('dom-https').checked,
+          },
+        });
+        showToast('Domínio adicionado — configure os registros DNS');
+        openBucketSettingsModal('domains');
       } catch (err) {
         errBox.textContent = err.message;
         errBox.classList.remove('hidden');

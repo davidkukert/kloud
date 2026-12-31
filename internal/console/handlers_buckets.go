@@ -199,6 +199,7 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir bucket")
 		return
 	}
+	s.svc.InvalidateDomainCache()
 	s.recordConsoleAudit(r, "DeleteBucket", b.Name, "", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

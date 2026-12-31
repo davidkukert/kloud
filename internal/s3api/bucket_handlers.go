@@ -148,6 +148,7 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
+	s.svc.InvalidateDomainCache()
 	w.WriteHeader(http.StatusNoContent)
 }
 

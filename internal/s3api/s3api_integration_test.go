@@ -67,7 +67,7 @@ func setupTestEnvWithConfig(t *testing.T, tweak func(*config.Config)) *testEnv {
 		t.Fatalf("db.Migrate: %v", err)
 	}
 	// Clean tables for isolated test run.
-	_, err = pool.Exec(ctx, `TRUNCATE TABLE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
+	_, err = pool.Exec(ctx, `TRUNCATE TABLE bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
 	if err != nil {
 		pool.Close()
 		t.Fatalf("truncate tables: %v", err)
@@ -106,6 +106,7 @@ func setupTestEnvWithConfig(t *testing.T, tweak func(*config.Config)) *testEnv {
 	)
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
+	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Events = events.NewDispatcher(64, 2)
 	if err := svc.Bootstrap(ctx); err != nil {
 		svc.Events.Close()
@@ -1418,5 +1419,222 @@ func TestS3BillingMeteringAndEnforcement(t *testing.T) {
 		t.Fatalf("expected DeleteObject exempt while suspended, got: %v", err)
 	}
 }
+
+func TestS3CustomDomainDelivery(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	billingRepo := repo.NewBillingRepo(env.pool)
+	billingSvc := billing.NewService(env.svc.Cfg, billingRepo, env.svc.Users, env.svc.Audit, env.svc.Cipher)
+	if err := billingSvc.Seed(ctx); err != nil {
+		t.Fatalf("billingSvc.Seed: %v", err)
+	}
+	env.svc.Billing = billingSvc
+	defer billingSvc.Close()
+
+	client := env.newS3Client(t, env.adminAK, env.adminSK)
+	const bucketName = "custom-dom-bkt"
+	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucketName)}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	bMeta, err := env.svc.Buckets.GetBucketByName(ctx, bucketName)
+	if err != nil {
+		t.Fatalf("GetBucketByName: %v", err)
+	}
+
+	// Upload objects under public/, root secret.txt, denied.txt, and website docs.
+	put := func(key, body, ct string) {
+		t.Helper()
+		if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      aws.String(bucketName),
+			Key:         aws.String(key),
+			ContentType: aws.String(ct),
+			Body:        strings.NewReader(body),
+		}); err != nil {
+			t.Fatalf("PutObject %s: %v", key, err)
+		}
+	}
+	put("public/app.txt", "0123456789abcdef", "text/plain")
+	put("secret.txt", "TOP-SECRET", "text/plain")
+	put("public/denied.txt", "BLOCKED", "text/plain")
+	put("site/index.html", "<h1>Home</h1>", "text/html")
+	put("site/404.html", "<h1>Custom404</h1>", "text/html")
+
+	// Add explicit bucket policy Deny for public/denied.txt and CORS rule.
+	policyDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + bucketName + `/public/denied.txt"}]}`
+	if err := env.svc.Buckets.UpdateBucketPolicy(ctx, bMeta.ID, json.RawMessage(policyDoc)); err != nil {
+		t.Fatalf("UpdateBucketPolicy: %v", err)
+	}
+	corsDoc := `[{"id":"cdn-cors","allowed_origins":["https://app.cliente.com"],"allowed_methods":["GET","HEAD"],"allowed_headers":["*"]}]`
+	if err := env.svc.Buckets.UpdateBucketCORS(ctx, bMeta.ID, json.RawMessage(corsDoc)); err != nil {
+		t.Fatalf("UpdateBucketCORS: %v", err)
+	}
+	webDoc := `{"index_document":"index.html","error_document":"404.html","spa_fallback":true}`
+	if err := env.svc.Buckets.UpdateBucketWebsite(ctx, bMeta.ID, json.RawMessage(webDoc)); err != nil {
+		t.Fatalf("UpdateBucketWebsite: %v", err)
+	}
+
+	// Create objects-mode domain (initially unverified) with prefix public/.
+	dom, err := env.svc.CreateBucketDomain(ctx, bMeta, "cdn.cliente.com.br", "public/", model.DomainModeObjects, "public, max-age=3600", false)
+	if err != nil {
+		t.Fatalf("CreateBucketDomain: %v", err)
+	}
+
+	noRedir := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	doHost := func(method, host, rawPath string, headers map[string]string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, env.server.URL+rawPath, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Host = host
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := noRedir.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s %s: %v", method, host, rawPath, err)
+		}
+		return resp
+	}
+
+	// 1. Unverified domain must NOT route to bucket content.
+	rUnv := doHost(http.MethodGet, "cdn.cliente.com.br", "/app.txt", nil)
+	_ = rUnv.Body.Close()
+	if rUnv.StatusCode == http.StatusOK {
+		t.Fatalf("expected unverified domain not to serve bucket object, got 200")
+	}
+
+	// 2. Verify domain manually and test GET, Cache-Control, ETag 304, Range 206, CORS, 405, Policy Deny, and traversal block.
+	if _, err := env.svc.VerifyBucketDomain(ctx, dom.ID, true); err != nil {
+		t.Fatalf("VerifyBucketDomain force: %v", err)
+	}
+
+	rGet := doHost(http.MethodGet, "cdn.cliente.com.br", "/app.txt", map[string]string{"Origin": "https://app.cliente.com"})
+	body, _ := io.ReadAll(rGet.Body)
+	_ = rGet.Body.Close()
+	if rGet.StatusCode != http.StatusOK || string(body) != "0123456789abcdef" {
+		t.Fatalf("custom domain GET failed: status=%d body=%q", rGet.StatusCode, body)
+	}
+	if rGet.Header.Get("Cache-Control") != "public, max-age=3600" {
+		t.Fatalf("unexpected Cache-Control: %q", rGet.Header.Get("Cache-Control"))
+	}
+	if rGet.Header.Get("Access-Control-Allow-Origin") != "https://app.cliente.com" {
+		t.Fatalf("unexpected CORS header: %q", rGet.Header.Get("Access-Control-Allow-Origin"))
+	}
+	etag := rGet.Header.Get("ETag")
+
+	// ETag 304
+	r304 := doHost(http.MethodGet, "cdn.cliente.com.br", "/app.txt", map[string]string{"If-None-Match": etag})
+	_ = r304.Body.Close()
+	if r304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", r304.StatusCode)
+	}
+
+	// Range 206
+	r206 := doHost(http.MethodGet, "cdn.cliente.com.br", "/app.txt", map[string]string{"Range": "bytes=2-5"})
+	pBody, _ := io.ReadAll(r206.Body)
+	_ = r206.Body.Close()
+	if r206.StatusCode != http.StatusPartialContent || string(pBody) != "2345" {
+		t.Fatalf("expected 206 '2345', got status=%d body=%q", r206.StatusCode, pBody)
+	}
+
+	// OPTIONS preflight
+	rOpt := doHost(http.MethodOptions, "cdn.cliente.com.br", "/app.txt", map[string]string{
+		"Origin":                        "https://app.cliente.com",
+		"Access-Control-Request-Method": "GET",
+	})
+	_ = rOpt.Body.Close()
+	if rOpt.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on CORS OPTIONS, got %d", rOpt.StatusCode)
+	}
+
+	// Method not allowed (PUT)
+	rPut := doHost(http.MethodPut, "cdn.cliente.com.br", "/app.txt", nil)
+	_ = rPut.Body.Close()
+	if rPut.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on PUT, got %d", rPut.StatusCode)
+	}
+
+	// Explicit Bucket Policy Deny -> 403
+	rDeny := doHost(http.MethodGet, "cdn.cliente.com.br", "/denied.txt", nil)
+	_ = rDeny.Body.Close()
+	if rDeny.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on policy-denied object, got %d", rDeny.StatusCode)
+	}
+
+	// Path traversal "../secret.txt" tested directly against ServeHTTP so client doesn't normalize it.
+	s3Handler := s3api.NewServer(env.svc)
+	travReq := httptest.NewRequest(http.MethodGet, "http://cdn.cliente.com.br/../secret.txt", nil)
+	travReq.Host = "cdn.cliente.com.br"
+	travRec := httptest.NewRecorder()
+	s3Handler.ServeHTTP(travRec, travReq)
+	if travRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on ../secret.txt traversal, got %d body=%q", travRec.Code, travRec.Body.String())
+	}
+
+	// 3. ForceHTTPS -> 301 redirect.
+	if _, err := env.svc.UpdateBucketDomain(ctx, dom.ID, "public/", model.DomainModeObjects, "public, max-age=3600", true); err != nil {
+		t.Fatalf("UpdateBucketDomain force_https: %v", err)
+	}
+	r301 := doHost(http.MethodGet, "cdn.cliente.com.br", "/app.txt", nil)
+	_ = r301.Body.Close()
+	if r301.StatusCode != http.StatusMovedPermanently || r301.Header.Get("Location") != "https://cdn.cliente.com.br/app.txt" {
+		t.Fatalf("expected 301 redirect to https, got status=%d loc=%q", r301.StatusCode, r301.Header.Get("Location"))
+	}
+
+	// 4. Website mode with prefix site/ serves index.html on root and SPA fallback on missing route.
+	siteDom, err := env.svc.CreateBucketDomain(ctx, bMeta, "www.cliente.com.br", "site/", model.DomainModeWebsite, "", false)
+	if err != nil {
+		t.Fatalf("CreateBucketDomain site: %v", err)
+	}
+	if _, err := env.svc.VerifyBucketDomain(ctx, siteDom.ID, true); err != nil {
+		t.Fatalf("VerifyBucketDomain site: %v", err)
+	}
+	rSite := doHost(http.MethodGet, "www.cliente.com.br", "/", nil)
+	sBody, _ := io.ReadAll(rSite.Body)
+	_ = rSite.Body.Close()
+	if rSite.StatusCode != http.StatusOK || string(sBody) != "<h1>Home</h1>" {
+		t.Fatalf("website root failed: status=%d body=%q", rSite.StatusCode, sBody)
+	}
+	rSPA := doHost(http.MethodGet, "www.cliente.com.br", "/dashboard/overview", nil)
+	spaBody, _ := io.ReadAll(rSPA.Body)
+	_ = rSPA.Body.Close()
+	if rSPA.StatusCode != http.StatusOK || string(spaBody) != "<h1>Home</h1>" {
+		t.Fatalf("website SPA fallback failed: status=%d body=%q", rSPA.StatusCode, spaBody)
+	}
+
+	// 5. Billing metering recorded egress & Class B reads.
+	if err := billingSvc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	start, end := billing.MonthBounds(time.Now().UTC())
+	sum, err := billingRepo.GetUsageSummary(ctx, env.admin.ID, start, end)
+	if err != nil {
+		t.Fatalf("GetUsageSummary: %v", err)
+	}
+	if sum.EgressBytes < 16+4+13 || sum.ClassBOps < 3 {
+		t.Fatalf("expected custom domain egress & Class B metered, got egress=%d classB=%d", sum.EgressBytes, sum.ClassBOps)
+	}
+
+	// 6. Suspended owner returns 402 PaymentRequired on custom domain.
+	if _, err := billingRepo.EnsureAccount(ctx, env.admin.ID, true); err != nil {
+		t.Fatalf("EnsureAccount: %v", err)
+	}
+	if err := billingRepo.SetAccountStatus(ctx, env.admin.ID, model.BillingStatusSuspended); err != nil {
+		t.Fatalf("SetAccountStatus: %v", err)
+	}
+	billingSvc.InvalidateCache(env.admin.ID)
+	r402 := doHost(http.MethodGet, "www.cliente.com.br", "/", nil)
+	_ = r402.Body.Close()
+	if r402.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 PaymentRequired when owner suspended, got %d", r402.StatusCode)
+	}
+}
+
 
 
