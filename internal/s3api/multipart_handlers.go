@@ -72,6 +72,9 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
+	if sw, ok := w.(*statusResponseWriter); ok {
+		sw.ingressBytes = part.Size
+	}
 	w.Header().Set("ETag", model.QuotedETag(part.ETag))
 	w.WriteHeader(http.StatusOK)
 }

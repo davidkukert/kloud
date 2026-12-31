@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
@@ -42,6 +43,7 @@ import (
 type consoleTestEnv struct {
 	pool       *pgxpool.Pool
 	svc        *service.StorageService
+	billingSvc *billing.Service
 	s3Srv      *httptest.Server
 	consoleSrv *httptest.Server
 	cipher     *crypto.Cipher
@@ -63,7 +65,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		pool.Close()
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE TABLE replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
 		pool.Close()
 		t.Fatalf("truncate: %v", err)
 	}
@@ -91,19 +93,24 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		RootUser:           "admin",
 		RootEmail:          "admin@kloud.local",
 		RootPassword:       "kloudadmin123",
+		BillingCurrency:    "BRL",
+		BillingDueDays:     10,
 	}
 	if tweak != nil {
 		tweak(cfg)
 	}
 	bucketRepo := repo.NewBucketRepo(pool)
+	userRepo := repo.NewUserRepo(pool)
+	auditRepo := repo.NewAuditRepo(pool)
+	billingRepo := repo.NewBillingRepo(pool)
 	svc := service.NewStorageService(
 		cfg, cipher, store,
-		repo.NewUserRepo(pool),
+		userRepo,
 		bucketRepo,
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
-	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
 	svc.Events = events.NewDispatcher(64, 2)
@@ -115,7 +122,16 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
 
+	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	if err := billingSvc.Seed(ctx); err != nil {
+		svc.Events.Close()
+		pool.Close()
+		t.Fatalf("billingSvc.Seed: %v", err)
+	}
+	svc.Billing = billingSvc
+
 	if err := svc.Bootstrap(ctx); err != nil {
+		billingSvc.Close()
 		svc.Events.Close()
 		pool.Close()
 		t.Fatalf("Bootstrap: %v", err)
@@ -127,18 +143,21 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	lcWorker := lifecycle.NewWorker(svc)
 	consoleHandler := console.NewServer(svc, pool, lcWorker)
 	consoleHandler.SetReplicator(repWorker)
+	consoleHandler.SetBilling(billingSvc)
 	consoleSrv := httptest.NewServer(consoleHandler)
 	cfg.ConsolePublicURL = consoleSrv.URL
 
 	t.Cleanup(func() {
 		consoleSrv.Close()
 		s3Srv.Close()
+		billingSvc.Close()
 		svc.Events.Close()
 		pool.Close()
 	})
 	return &consoleTestEnv{
 		pool:       pool,
 		svc:        svc,
+		billingSvc: billingSvc,
 		s3Srv:      s3Srv,
 		consoleSrv: consoleSrv,
 		cipher:     cipher,
@@ -761,3 +780,215 @@ func TestConsoleSharesThumbnailsRangeMetadataWebhooksScrubAndRotateKey(t *testin
 		t.Fatalf("unexpected payload after key rotation: %q", string(afterRot))
 	}
 }
+
+func TestConsoleBillingAndUsage(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var gotEvents []string
+	var gotValidSig bool
+	const whSecret = "console-wh-secret"
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte(whSecret))
+		mac.Write(body)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		mu.Lock()
+		gotEvents = append(gotEvents, r.Header.Get("X-Kloud-Event"))
+		if r.Header.Get("X-Kloud-Signature-256") == wantSig {
+			gotValidSig = true
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	loginResp, err := client.Post(env.consoleSrv.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"identifier":"admin","password":"kloudadmin123"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: resp=%v err=%v", loginResp, err)
+	}
+	var loginData struct {
+		User model.User `json:"user"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
+	_ = loginResp.Body.Close()
+
+	doReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, env.consoleSrv.URL+path, rd)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// Summary & profile update.
+	sumResp := doReq(http.MethodGet, "/api/v1/billing/summary", "")
+	if sumResp.StatusCode != http.StatusOK {
+		t.Fatalf("billing summary status = %d", sumResp.StatusCode)
+	}
+	var sumData struct {
+		Account model.BillingAccount `json:"account"`
+		Plan    model.BillingPlan    `json:"plan"`
+	}
+	_ = json.NewDecoder(sumResp.Body).Decode(&sumData)
+	_ = sumResp.Body.Close()
+	if sumData.Plan.Slug != "enterprise" {
+		t.Fatalf("expected admin assigned enterprise plan, got %q", sumData.Plan.Slug)
+	}
+
+	profResp := doReq(http.MethodPatch, "/api/v1/billing/profile", `{"billing_email":"fin@kloud.local","company_name":"Kloud LTDA","tax_id":"12.345.678/0001-99","alert_threshold_pct":75}`)
+	if profResp.StatusCode != http.StatusOK {
+		t.Fatalf("billing profile status = %d", profResp.StatusCode)
+	}
+	_ = profResp.Body.Close()
+
+	// Admin plan CRUD (create, update, delete) + 409 when deleting assigned plan.
+	cpResp := doReq(http.MethodPost, "/api/v1/admin/billing/plans", `{"slug":"starter","name":"Starter","monthly_price_cents":1990,"included_storage_bytes":53687091200,"overage_policy":"charge"}`)
+	if cpResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(cpResp.Body)
+		t.Fatalf("create plan status = %d body=%s", cpResp.StatusCode, b)
+	}
+	var createdPlan model.BillingPlan
+	_ = json.NewDecoder(cpResp.Body).Decode(&createdPlan)
+	_ = cpResp.Body.Close()
+
+	upResp := doReq(http.MethodPatch, "/api/v1/admin/billing/plans/"+createdPlan.ID.String(), `{"name":"Starter Plus","monthly_price_cents":2490,"overage_policy":"warn"}`)
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("update plan status = %d", upResp.StatusCode)
+	}
+	_ = upResp.Body.Close()
+
+	delInUse := doReq(http.MethodDelete, "/api/v1/admin/billing/plans/"+sumData.Plan.ID.String(), "")
+	if delInUse.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleting plan in use, got %d", delInUse.StatusCode)
+	}
+	_ = delInUse.Body.Close()
+
+	delResp := doReq(http.MethodDelete, "/api/v1/admin/billing/plans/"+createdPlan.ID.String(), "")
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete starter plan status = %d", delResp.StatusCode)
+	}
+	_ = delResp.Body.Close()
+
+	// Create billing webhook and confirm has_secret: true.
+	whResp := doReq(http.MethodPost, "/api/v1/admin/billing/webhooks", `{"name":"Receiver","url":"`+whSrv.URL+`","secret":"`+whSecret+`","events":["*"]}`)
+	if whResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create billing webhook status = %d", whResp.StatusCode)
+	}
+	_ = whResp.Body.Close()
+
+	whlResp := doReq(http.MethodGet, "/api/v1/admin/billing/webhooks", "")
+	var whList struct {
+		Webhooks []model.BillingWebhook `json:"webhooks"`
+	}
+	_ = json.NewDecoder(whlResp.Body).Decode(&whList)
+	_ = whlResp.Body.Close()
+	if len(whList.Webhooks) != 1 || !whList.Webhooks[0].HasSecret {
+		t.Fatalf("unexpected webhook list: %+v", whList.Webhooks)
+	}
+
+	// Adjust credits +2500 cents and verify ledger.
+	crResp := doReq(http.MethodPost, "/api/v1/admin/billing/accounts/"+loginData.User.ID.String()+"/credits", `{"amount_cents":2500,"reason":"Crédito inicial"}`)
+	if crResp.StatusCode != http.StatusOK {
+		t.Fatalf("adjust credits status = %d", crResp.StatusCode)
+	}
+	_ = crResp.Body.Close()
+
+	// Run snapshot and generate monthly invoice.
+	snResp := doReq(http.MethodPost, "/api/v1/admin/billing/snapshot", "")
+	if snResp.StatusCode != http.StatusOK {
+		t.Fatalf("snapshot status = %d", snResp.StatusCode)
+	}
+	_ = snResp.Body.Close()
+
+	month := time.Now().UTC().Format("2006-01")
+	genResp := doReq(http.MethodPost, "/api/v1/admin/billing/invoices/generate", `{"month":"`+month+`"}`)
+	if genResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(genResp.Body)
+		t.Fatalf("generate invoices status = %d body=%s", genResp.StatusCode, b)
+	}
+	var genData struct {
+		Created []model.BillingInvoice `json:"created"`
+	}
+	_ = json.NewDecoder(genResp.Body).Decode(&genData)
+	_ = genResp.Body.Close()
+	if len(genData.Created) != 1 || genData.Created[0].CreditsAppliedCents != 2500 {
+		t.Fatalf("unexpected generated invoices: %+v", genData.Created)
+	}
+	inv := genData.Created[0]
+
+	// HTML invoice & CSV exports.
+	htmlResp := doReq(http.MethodGet, "/api/v1/billing/invoices/"+inv.ID.String()+"/html", "")
+	htmlBody, _ := io.ReadAll(htmlResp.Body)
+	_ = htmlResp.Body.Close()
+	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBody), inv.InvoiceNumber) || !strings.Contains(string(htmlBody), "R$") {
+		t.Fatalf("unexpected html invoice: status=%d len=%d", htmlResp.StatusCode, len(htmlBody))
+	}
+	for _, csvPath := range []string{"/api/v1/billing/usage.csv", "/api/v1/billing/invoices.csv"} {
+		cr := doReq(http.MethodGet, csvPath, "")
+		ct := cr.Header.Get("Content-Type")
+		_ = cr.Body.Close()
+		if cr.StatusCode != http.StatusOK || !strings.Contains(ct, "text/csv") {
+			t.Fatalf("%s status=%d ct=%q", csvPath, cr.StatusCode, ct)
+		}
+	}
+
+	// Credit ledger should include +2500 and -2500.
+	ledResp := doReq(http.MethodGet, "/api/v1/billing/credits", "")
+	var ledData struct {
+		Credits []model.BillingCreditEntry `json:"credits"`
+	}
+	_ = json.NewDecoder(ledResp.Body).Decode(&ledData)
+	_ = ledResp.Body.Close()
+	if len(ledData.Credits) != 2 {
+		t.Fatalf("expected 2 ledger entries, got %+v", ledData.Credits)
+	}
+
+	// Pay invoice and verify status == paid.
+	payResp := doReq(http.MethodPost, "/api/v1/admin/billing/invoices/"+inv.ID.String()+"/pay", `{"payment_method":"pix","payment_ref":"PIX-001"}`)
+	if payResp.StatusCode != http.StatusOK {
+		t.Fatalf("pay invoice status = %d", payResp.StatusCode)
+	}
+	var paidInv model.BillingInvoice
+	_ = json.NewDecoder(payResp.Body).Decode(&paidInv)
+	_ = payResp.Body.Close()
+	if paidInv.Status != model.InvoiceStatusPaid {
+		t.Fatalf("expected paid status, got %q", paidInv.Status)
+	}
+
+	// Verify RotateMasterKey re-encrypts billing_webhooks.
+	newCipher, err := crypto.NewCipher("new-billing-rotated-key-32bytes!")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	counts, err := env.svc.RotateMasterKey(ctx, env.cipher, newCipher)
+	if err != nil {
+		t.Fatalf("RotateMasterKey: %v", err)
+	}
+	if counts["billing_webhooks"] < 1 {
+		t.Fatalf("expected billing_webhooks rotated >= 1, got %+v", counts)
+	}
+
+	env.billingSvc.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if !gotValidSig || len(gotEvents) < 2 {
+		t.Fatalf("expected valid HMAC webhook deliveries (>=2), got valid=%v events=%v", gotValidSig, gotEvents)
+	}
+}
+

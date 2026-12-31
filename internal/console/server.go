@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/lifecycle"
 	"github.com/davidkukert/kloud/internal/model"
@@ -34,6 +35,7 @@ type Server struct {
 	pool           *pgxpool.Pool
 	lifecycle      *lifecycle.Worker
 	replicator     *replication.Worker
+	billing        *billing.Service
 	loginLimiter   *ratelimit.SlidingWindowLimiter
 	trustedProxies []netip.Prefix
 	mux            *http.ServeMux
@@ -63,6 +65,10 @@ func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*li
 
 func (s *Server) SetReplicator(w *replication.Worker) {
 	s.replicator = w
+}
+
+func (s *Server) SetBilling(b *billing.Service) {
+	s.billing = b
 }
 
 func (s *Server) realIP(r *http.Request) string {
@@ -170,11 +176,40 @@ func (s *Server) routes() {
 	// Audit Logs
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.requireAuth(s.handleListAuditLogs))
 
-	// Users & System Maintenance (admin only)
+	// Billing & Usage (authenticated user)
+	s.mux.HandleFunc("GET /api/v1/billing/summary", s.requireAuth(s.handleBillingSummary))
+	s.mux.HandleFunc("PATCH /api/v1/billing/profile", s.requireAuth(s.handleBillingUpdateProfile))
+	s.mux.HandleFunc("GET /api/v1/billing/usage.csv", s.requireAuth(s.handleBillingUsageCSV))
+	s.mux.HandleFunc("GET /api/v1/billing/plans", s.requireAuth(s.handleBillingListPlans))
+	s.mux.HandleFunc("GET /api/v1/billing/invoices", s.requireAuth(s.handleBillingListInvoices))
+	s.mux.HandleFunc("GET /api/v1/billing/invoices.csv", s.requireAuth(s.handleBillingInvoicesCSV))
+	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}", s.requireAuth(s.handleBillingGetInvoice))
+	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}/html", s.requireAuth(s.handleBillingInvoiceHTML))
+	s.mux.HandleFunc("GET /api/v1/billing/credits", s.requireAuth(s.handleBillingListCredits))
+
+	// Users, Billing Admin & System Maintenance (admin only)
 	s.mux.HandleFunc("GET /api/v1/users", s.requireAdmin(s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.requireAdmin(s.handleCreateUser))
 	s.mux.HandleFunc("PATCH /api/v1/users/{id}", s.requireAdmin(s.handleUpdateUser))
 	s.mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAdmin(s.handleDeleteUser))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/overview", s.requireAdmin(s.handleAdminBillingOverview))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/plans", s.requireAdmin(s.handleAdminBillingListPlans))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/plans", s.requireAdmin(s.handleAdminBillingCreatePlan))
+	s.mux.HandleFunc("PATCH /api/v1/admin/billing/plans/{id}", s.requireAdmin(s.handleAdminBillingUpdatePlan))
+	s.mux.HandleFunc("DELETE /api/v1/admin/billing/plans/{id}", s.requireAdmin(s.handleAdminBillingDeletePlan))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/accounts", s.requireAdmin(s.handleAdminBillingListAccounts))
+	s.mux.HandleFunc("PATCH /api/v1/admin/billing/accounts/{userId}", s.requireAdmin(s.handleAdminBillingUpdateAccount))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/accounts/{userId}/credits", s.requireAdmin(s.handleAdminBillingAdjustCredits))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/invoices", s.requireAdmin(s.handleAdminBillingListInvoices))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/invoices/generate", s.requireAdmin(s.handleAdminBillingGenerateInvoices))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/invoices/{id}/pay", s.requireAdmin(s.handleAdminBillingPayInvoice))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/invoices/{id}/void", s.requireAdmin(s.handleAdminBillingVoidInvoice))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/snapshot", s.requireAdmin(s.handleAdminBillingSnapshot))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/check-overdue", s.requireAdmin(s.handleAdminBillingCheckOverdue))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/webhooks", s.requireAdmin(s.handleAdminBillingListWebhooks))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/webhooks", s.requireAdmin(s.handleAdminBillingCreateWebhook))
+	s.mux.HandleFunc("PATCH /api/v1/admin/billing/webhooks/{id}", s.requireAdmin(s.handleAdminBillingUpdateWebhook))
+	s.mux.HandleFunc("DELETE /api/v1/admin/billing/webhooks/{id}", s.requireAdmin(s.handleAdminBillingDeleteWebhook))
 	s.mux.HandleFunc("GET /api/v1/admin/system/health", s.requireAdmin(s.handleSystemHealth))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/lifecycle", s.requireAdmin(s.handleRunLifecycle))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/gc", s.requireAdmin(s.handleRunGC))

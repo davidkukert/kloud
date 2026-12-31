@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/lifecycle"
@@ -18,7 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, svc *service.StorageService, lcWorker *lifecycle.Worker, args []string) int {
+func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, svc *service.StorageService, lcWorker *lifecycle.Worker, billingSvc *billing.Service, args []string) int {
 	if len(args) == 0 {
 		printAdminUsage()
 		return 1
@@ -205,6 +206,56 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		}
 		return 0
 
+	case "billing-snapshot":
+		fs := flag.NewFlagSet("admin billing-snapshot", flag.ContinueOnError)
+		hours := fs.Float64("hours", 1.0, "peso em horas do snapshot de armazenamento")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		count, err := billingSvc.RunSnapshot(ctx, *hours)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro no snapshot de armazenamento: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(map[string]any{"buckets_sampled": count, "hours": *hours}, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "billing-generate":
+		fs := flag.NewFlagSet("admin billing-generate", flag.ContinueOnError)
+		month := fs.String("month", "", "mês de referência YYYY-MM (padrão: mês atual)")
+		userRef := fs.String("user", "", "username ou e-mail opcional para gerar fatura individual")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*userRef) != "" {
+			u, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*userRef))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "erro: usuário %q não encontrado: %v\n", *userRef, err)
+				return 1
+			}
+			inv, err := billingSvc.GenerateInvoiceForUser(ctx, u.ID, *month, nil, "cli")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "erro ao gerar fatura: %v\n", err)
+				return 1
+			}
+			out, _ := json.MarshalIndent(inv, "", "  ")
+			fmt.Println(string(out))
+			return 0
+		}
+		created, skipped, err := billingSvc.GenerateInvoicesForMonth(ctx, *month, nil, "cli")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao gerar faturas: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(map[string]any{
+			"created_count": len(created),
+			"skipped_count": skipped,
+			"invoices":      created,
+		}, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
 	default:
 		fmt.Fprintf(os.Stderr, "subcomando admin desconhecido: %q\n", sub)
 		printAdminUsage()
@@ -216,11 +267,13 @@ func printAdminUsage() {
 	fmt.Fprintln(os.Stderr, `Uso: kloud admin <comando> [opções]
 
 Comandos disponíveis:
-  reset-password --user <id> --password <nova_senha>
-  create-key     --user <id> [--name <desc>] [--buckets a,b] [--prefix p/] [--permissions read|write|readwrite] [--expires-days N]
-  rotate-key     --old-key <atual> --new-key <nova>
+  reset-password   --user <id> --password <nova_senha>
+  create-key       --user <id> [--name <desc>] [--buckets a,b] [--prefix p/] [--permissions read|write|readwrite] [--expires-days N]
+  rotate-key       --old-key <atual> --new-key <nova>
   gc
   lifecycle
   scrub
+  billing-snapshot [--hours 1.0]
+  billing-generate [--month YYYY-MM] [--user <id>]
   export-config`)
 }

@@ -31,6 +31,8 @@ var (
 	ErrInvalidInput       = errors.New("invalid input")
 	ErrInvalidTags        = errors.New("invalid tags")
 	ErrQuotaExceeded      = errors.New("quota exceeded")
+	ErrPaymentRequired    = errors.New("payment required")
+	ErrPlanLimitExceeded  = errors.New("plan limit exceeded")
 	ErrObjectLocked       = errors.New("object is locked by retention or legal hold")
 	ErrPartNotFound       = errors.New("invalid part")
 	ErrInvalidPartOrder   = errors.New("invalid part order")
@@ -47,7 +49,13 @@ type Replicator interface {
 	NotifyDelete(srcBucket *model.Bucket, key string)
 }
 
-// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, and replication.
+// BillingController enforces plan/payment rules and meters per-user S3 and console usage.
+type BillingController interface {
+	RecordUsage(ownerUserID, bucketID uuid.UUID, bucketName string, egressBytes, ingressBytes, classAOps, classBOps int64)
+	CheckAccess(ctx context.Context, ownerUserID uuid.UUID, accessKind string, incomingBytes int64) error
+}
+
+// StorageService coordinates repositories, disk storage, encryption, compression, dedup, policies, Object Lock, quotas, metrics, events, replication, and billing.
 type StorageService struct {
 	Cfg         *config.Config
 	Cipher      *crypto.Cipher
@@ -62,6 +70,7 @@ type StorageService struct {
 	Metrics     *metrics.Registry
 	Events      *events.Dispatcher
 	Replicator  Replicator
+	Billing     BillingController
 }
 
 func NewStorageService(
@@ -988,6 +997,9 @@ func (s *StorageService) RotateMasterKey(ctx context.Context, oldCipher, newCiph
 		return nil, err
 	}
 	if err := rotateTable("replication_rules", `SELECT id::text, dest_secret_enc FROM replication_rules WHERE dest_secret_enc <> ''`, `UPDATE replication_rules SET dest_secret_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("billing_webhooks", `SELECT id::text, secret_enc FROM billing_webhooks WHERE secret_enc <> ''`, `UPDATE billing_webhooks SET secret_enc = $2 WHERE id = $1::uuid`); err != nil {
 		return nil, err
 	}
 

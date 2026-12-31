@@ -281,6 +281,13 @@ func (s *Server) loadShareObject(r *http.Request, link *model.ShareLink) (*model
 }
 
 func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, link *model.ShareLink, obj *model.ObjectVersion) {
+	b, _ := s.svc.Buckets.GetBucketByID(r.Context(), link.BucketID)
+	if b != nil && s.svc.Billing != nil {
+		if err := s.svc.Billing.CheckAccess(r.Context(), b.OwnerID, "read", 0); err != nil {
+			renderShareMessage(w, http.StatusPaymentRequired, "Download indisponível", "O proprietário deste arquivo atingiu o limite do plano ou possui pendência financeira.")
+			return
+		}
+	}
 	if err := s.svc.Shares.IncrementShareDownload(r.Context(), link.ID); err != nil {
 		renderShareMessage(w, http.StatusGone, "Link expirado", "Este link atingiu o limite de downloads ou expirou.")
 		return
@@ -296,7 +303,10 @@ func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, lin
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(filename, `"`, `\"`)))
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, rc)
+	n, _ := io.Copy(w, rc)
+	if b != nil && s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+	}
 }
 
 func shareExpiredOrExhausted(link *model.ShareLink) bool {

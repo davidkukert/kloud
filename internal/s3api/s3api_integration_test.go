@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/db"
@@ -66,7 +67,7 @@ func setupTestEnvWithConfig(t *testing.T, tweak func(*config.Config)) *testEnv {
 		t.Fatalf("db.Migrate: %v", err)
 	}
 	// Clean tables for isolated test run.
-	_, err = pool.Exec(ctx, `TRUNCATE TABLE replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
+	_, err = pool.Exec(ctx, `TRUNCATE TABLE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`)
 	if err != nil {
 		pool.Close()
 		t.Fatalf("truncate tables: %v", err)
@@ -1285,4 +1286,137 @@ func TestS3RateLimitSlowDown(t *testing.T) {
 		t.Fatalf("expected 503 SlowDown under burst rate limit")
 	}
 }
+
+func TestS3BillingMeteringAndEnforcement(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	billingRepo := repo.NewBillingRepo(env.pool)
+	billingSvc := billing.NewService(env.svc.Cfg, billingRepo, env.svc.Users, env.svc.Audit, env.svc.Cipher)
+	if err := billingSvc.Seed(ctx); err != nil {
+		t.Fatalf("billingSvc.Seed: %v", err)
+	}
+	env.svc.Billing = billingSvc
+	defer billingSvc.Close()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("userpass123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	u := &model.User{
+		ID:           uuid.New(),
+		Username:     "billinguser",
+		Email:        "billinguser@test.local",
+		PasswordHash: string(hash),
+		Role:         model.RoleUser,
+		IsActive:     true,
+	}
+	if err := env.svc.Users.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	ak, sk, err := env.svc.CreateAccessKey(ctx, u.ID, "billing-key")
+	if err != nil {
+		t.Fatalf("CreateAccessKey: %v", err)
+	}
+	client := env.newS3Client(t, ak.AccessKeyID, sk)
+
+	const bucketName = "billing-metered"
+	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucketName)}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	payload := bytes.Repeat([]byte("A"), 512)
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(bucketName),
+		Key:         aws.String("hello.txt"),
+		ContentType: aws.String("text/plain"),
+		Body:        bytes.NewReader(payload),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucketName),
+		Key:    aws.String("hello.txt"),
+	})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	gotBytes, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("payload mismatch")
+	}
+
+	if err := billingSvc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	start, end := billing.MonthBounds(time.Now().UTC())
+	summary, err := billingRepo.GetUsageSummary(ctx, u.ID, start, end)
+	if err != nil {
+		t.Fatalf("GetUsageSummary: %v", err)
+	}
+	if summary.IngressBytes != int64(len(payload)) {
+		t.Fatalf("IngressBytes = %d, want %d", summary.IngressBytes, len(payload))
+	}
+	if summary.EgressBytes != int64(len(payload)) {
+		t.Fatalf("EgressBytes = %d, want %d", summary.EgressBytes, len(payload))
+	}
+	if summary.ClassAOps < 1 || summary.ClassBOps < 1 {
+		t.Fatalf("expected ClassA >= 1 and ClassB >= 1, got A=%d B=%d", summary.ClassAOps, summary.ClassBOps)
+	}
+	if len(summary.Buckets) != 1 || summary.Buckets[0].BucketName != bucketName {
+		t.Fatalf("unexpected bucket breakdown: %+v", summary.Buckets)
+	}
+
+	// Assign a tiny blocking plan and verify 402 QuotaExceeded on oversized write while ListBuckets & DeleteObject still work.
+	tinyPlan := &model.BillingPlan{
+		ID:                   uuid.New(),
+		Slug:                 "tiny-block",
+		Name:                 "Tiny Block",
+		Currency:             "BRL",
+		IncludedStorageBytes: 10,
+		OveragePolicy:        model.OverageBlock,
+		BlockOnOverdue:       true,
+		GracePeriodDays:      1,
+		IsActive:             true,
+	}
+	if err := billingRepo.CreatePlan(ctx, tinyPlan); err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	if _, err := billingRepo.UpdateAccountAdmin(ctx, u.ID, tinyPlan.ID, model.BillingStatusActive, "", 80); err != nil {
+		t.Fatalf("UpdateAccountAdmin: %v", err)
+	}
+	billingSvc.InvalidateCache(u.ID)
+
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucketName),
+		Key:    aws.String("too-big.txt"),
+		Body:   bytes.NewReader(bytes.Repeat([]byte("B"), 100)),
+	})
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "QuotaExceeded" {
+		t.Fatalf("expected QuotaExceeded on blocked plan write, got: %v", err)
+	}
+	if _, err := client.ListBuckets(ctx, &s3.ListBucketsInput{}); err != nil {
+		t.Fatalf("expected ListBuckets allowed while write-blocked, got: %v", err)
+	}
+
+	// Suspend account and verify 402 PaymentRequired on GetObject and PutObject while DeleteObject stays exempt.
+	if err := billingRepo.SetAccountStatus(ctx, u.ID, model.BillingStatusSuspended); err != nil {
+		t.Fatalf("SetAccountStatus: %v", err)
+	}
+	billingSvc.InvalidateCache(u.ID)
+
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucketName), Key: aws.String("hello.txt")})
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "PaymentRequired" {
+		t.Fatalf("expected PaymentRequired on GetObject while suspended, got: %v", err)
+	}
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucketName), Key: aws.String("blocked.txt"), Body: bytes.NewReader([]byte("x"))})
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "PaymentRequired" {
+		t.Fatalf("expected PaymentRequired on PutObject while suspended, got: %v", err)
+	}
+	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String("hello.txt")}); err != nil {
+		t.Fatalf("expected DeleteObject exempt while suspended, got: %v", err)
+	}
+}
+
 

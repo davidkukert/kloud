@@ -1,0 +1,888 @@
+package console
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/billing"
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/google/uuid"
+)
+
+var planSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
+
+func (s *Server) ensureBillingReady(w http.ResponseWriter) bool {
+	if s.billing == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "sistema de cobrança indisponível")
+		return false
+	}
+	return true
+}
+
+func validOveragePolicy(p string, allowEmpty bool) bool {
+	if allowEmpty && p == "" {
+		return true
+	}
+	return p == model.OverageCharge || p == model.OverageWarn || p == model.OverageBlock
+}
+
+func validAccountStatus(st string) bool {
+	return st == model.BillingStatusActive || st == model.BillingStatusWarning || st == model.BillingStatusPastDue || st == model.BillingStatusSuspended
+}
+
+func (s *Server) handleBillingSummary(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	month := strings.TrimSpace(r.URL.Query().Get("month"))
+	acct, usage, est, err := s.billing.EstimateForUser(r.Context(), user.ID, month)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account":  acct,
+		"plan":     acct.Plan,
+		"usage":    usage,
+		"estimate": est,
+	})
+}
+
+func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	var req struct {
+		BillingEmail      string `json:"billing_email"`
+		TaxID             string `json:"tax_id"`
+		CompanyName       string `json:"company_name"`
+		AlertThresholdPct int    `json:"alert_threshold_pct"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	if _, err := s.billing.Repo().EnsureAccount(r.Context(), user.ID, user.Role == model.RoleAdmin); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao preparar conta")
+		return
+	}
+	acct, err := s.billing.Repo().UpdateAccountProfile(
+		r.Context(),
+		user.ID,
+		strings.TrimSpace(req.BillingEmail),
+		strings.TrimSpace(req.TaxID),
+		strings.TrimSpace(req.CompanyName),
+		req.AlertThresholdPct,
+	)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar dados de cobrança")
+		return
+	}
+	s.billing.InvalidateCache(user.ID)
+	writeJSON(w, http.StatusOK, acct)
+}
+
+func (s *Server) handleBillingUsageCSV(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	month := strings.TrimSpace(r.URL.Query().Get("month"))
+	_, usage, _, err := s.billing.EstimateForUser(r.Context(), user.ID, month)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	fname := "kloud-uso-" + usage.PeriodStart[:7] + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	_ = billing.WriteUsageCSV(w, usage)
+}
+
+func (s *Server) handleBillingListPlans(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	plans, err := s.billing.Repo().ListPlans(r.Context(), false)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar planos")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plans": plans})
+}
+
+func (s *Server) handleBillingListInvoices(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), &user.ID, status, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar faturas")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invoices": invoices})
+}
+
+func (s *Server) handleBillingInvoicesCSV(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	var filterUser *uuid.UUID
+	if user.Role != model.RoleAdmin || r.URL.Query().Get("all") != "1" {
+		filterUser = &user.ID
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), filterUser, status, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao exportar faturas")
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="kloud-faturas.csv"`)
+	_ = billing.WriteInvoicesCSV(w, invoices)
+}
+
+func (s *Server) handleBillingGetInvoice(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	inv, err := s.billing.Repo().GetInvoice(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "fatura não encontrada")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar fatura")
+		return
+	}
+	if user.Role != model.RoleAdmin && inv.UserID != user.ID {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	writeJSON(w, http.StatusOK, inv)
+}
+
+func (s *Server) handleBillingInvoiceHTML(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	inv, err := s.billing.Repo().GetInvoice(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "fatura não encontrada")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar fatura")
+		return
+	}
+	if user.Role != model.RoleAdmin && inv.UserID != user.ID {
+		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(billing.RenderInvoiceHTML(inv)))
+}
+
+func (s *Server) handleBillingListCredits(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	user := currentUser(r)
+	targetID := user.ID
+	if qUser := strings.TrimSpace(r.URL.Query().Get("user_id")); qUser != "" && user.Role == model.RoleAdmin {
+		if parsed, err := uuid.Parse(qUser); err == nil {
+			targetID = parsed
+		}
+	}
+	entries, err := s.billing.Repo().ListCreditLedger(r.Context(), targetID, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar extrato de créditos")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credits": entries})
+}
+
+func (s *Server) handleAdminBillingOverview(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	start, end := billing.MonthBounds(time.Now().UTC())
+	ov, err := s.billing.Repo().GetOverviewAdmin(r.Context(), start, end)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar resumo financeiro")
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleAdminBillingListPlans(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	plans, err := s.billing.Repo().ListPlans(r.Context(), true)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar planos")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plans": plans})
+}
+
+type planPayload struct {
+	Slug                     string `json:"slug"`
+	Name                     string `json:"name"`
+	Description              string `json:"description"`
+	Currency                 string `json:"currency"`
+	MonthlyPriceCents        int64  `json:"monthly_price_cents"`
+	IncludedStorageBytes     int64  `json:"included_storage_bytes"`
+	IncludedEgressBytes      int64  `json:"included_egress_bytes"`
+	IncludedIngressBytes     int64  `json:"included_ingress_bytes"`
+	IncludedClassAOps        int64  `json:"included_class_a_ops"`
+	IncludedClassBOps        int64  `json:"included_class_b_ops"`
+	OverageStorageCentsPerGB int64  `json:"overage_storage_cents_per_gb"`
+	OverageEgressCentsPerGB  int64  `json:"overage_egress_cents_per_gb"`
+	OverageIngressCentsPerGB int64  `json:"overage_ingress_cents_per_gb"`
+	OverageClassACentsPer10k int64  `json:"overage_class_a_cents_per_10k"`
+	OverageClassBCentsPer10k int64  `json:"overage_class_b_cents_per_10k"`
+	OveragePolicy            string `json:"overage_policy"`
+	BlockOnOverdue           *bool  `json:"block_on_overdue"`
+	GracePeriodDays          *int   `json:"grace_period_days"`
+	IsActive                 *bool  `json:"is_active"`
+	IsDefault                *bool  `json:"is_default"`
+}
+
+func (s *Server) handleAdminBillingCreatePlan(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	var req planPayload
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	name := strings.TrimSpace(req.Name)
+	if !planSlugRe.MatchString(slug) || name == "" {
+		writeJSONError(w, http.StatusBadRequest, "informe um slug válido (a-z, 0-9, -, _) e um nome")
+		return
+	}
+	policy := strings.TrimSpace(req.OveragePolicy)
+	if policy == "" {
+		policy = model.OverageCharge
+	}
+	if !validOveragePolicy(policy, false) {
+		writeJSONError(w, http.StatusBadRequest, "overage_policy inválida (charge, warn ou block)")
+		return
+	}
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currency == "" {
+		currency = s.svc.Cfg.BillingCurrency
+		if currency == "" {
+			currency = "BRL"
+		}
+	}
+	blockOnOverdue := true
+	if req.BlockOnOverdue != nil {
+		blockOnOverdue = *req.BlockOnOverdue
+	}
+	graceDays := 5
+	if req.GracePeriodDays != nil && *req.GracePeriodDays >= 0 {
+		graceDays = *req.GracePeriodDays
+	}
+	isActive := true
+	if req.IsActive != nil {
+		isActive = *req.IsActive
+	}
+	isDefault := false
+	if req.IsDefault != nil {
+		isDefault = *req.IsDefault
+	}
+
+	p := &model.BillingPlan{
+		ID:                       uuid.New(),
+		Slug:                     slug,
+		Name:                     name,
+		Description:              strings.TrimSpace(req.Description),
+		Currency:                 currency,
+		MonthlyPriceCents:        maxInt64(req.MonthlyPriceCents, 0),
+		IncludedStorageBytes:     maxInt64(req.IncludedStorageBytes, 0),
+		IncludedEgressBytes:      maxInt64(req.IncludedEgressBytes, 0),
+		IncludedIngressBytes:     maxInt64(req.IncludedIngressBytes, 0),
+		IncludedClassAOps:        maxInt64(req.IncludedClassAOps, 0),
+		IncludedClassBOps:        maxInt64(req.IncludedClassBOps, 0),
+		OverageStorageCentsPerGB: maxInt64(req.OverageStorageCentsPerGB, 0),
+		OverageEgressCentsPerGB:  maxInt64(req.OverageEgressCentsPerGB, 0),
+		OverageIngressCentsPerGB: maxInt64(req.OverageIngressCentsPerGB, 0),
+		OverageClassACentsPer10k: maxInt64(req.OverageClassACentsPer10k, 0),
+		OverageClassBCentsPer10k: maxInt64(req.OverageClassBCentsPer10k, 0),
+		OveragePolicy:            policy,
+		BlockOnOverdue:           blockOnOverdue,
+		GracePeriodDays:          graceDays,
+		IsActive:                 isActive,
+		IsDefault:                isDefault,
+	}
+	if err := s.billing.Repo().CreatePlan(r.Context(), p); err != nil {
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, "já existe um plano com esse slug")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao criar plano")
+		return
+	}
+	s.billing.InvalidateAll()
+	s.recordConsoleAudit(r, "BillingPlanCreate", "", p.Slug, http.StatusCreated)
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Server) handleAdminBillingUpdatePlan(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	existing, err := s.billing.Repo().GetPlanByID(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "plano não encontrado")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar plano")
+		return
+	}
+	var req planPayload
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	if req.Slug != "" {
+		slug := strings.ToLower(strings.TrimSpace(req.Slug))
+		if !planSlugRe.MatchString(slug) {
+			writeJSONError(w, http.StatusBadRequest, "slug inválido")
+			return
+		}
+		existing.Slug = slug
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		existing.Name = strings.TrimSpace(req.Name)
+	}
+	existing.Description = strings.TrimSpace(req.Description)
+	if strings.TrimSpace(req.Currency) != "" {
+		existing.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
+	}
+	existing.MonthlyPriceCents = maxInt64(req.MonthlyPriceCents, 0)
+	existing.IncludedStorageBytes = maxInt64(req.IncludedStorageBytes, 0)
+	existing.IncludedEgressBytes = maxInt64(req.IncludedEgressBytes, 0)
+	existing.IncludedIngressBytes = maxInt64(req.IncludedIngressBytes, 0)
+	existing.IncludedClassAOps = maxInt64(req.IncludedClassAOps, 0)
+	existing.IncludedClassBOps = maxInt64(req.IncludedClassBOps, 0)
+	existing.OverageStorageCentsPerGB = maxInt64(req.OverageStorageCentsPerGB, 0)
+	existing.OverageEgressCentsPerGB = maxInt64(req.OverageEgressCentsPerGB, 0)
+	existing.OverageIngressCentsPerGB = maxInt64(req.OverageIngressCentsPerGB, 0)
+	existing.OverageClassACentsPer10k = maxInt64(req.OverageClassACentsPer10k, 0)
+	existing.OverageClassBCentsPer10k = maxInt64(req.OverageClassBCentsPer10k, 0)
+	if req.OveragePolicy != "" {
+		if !validOveragePolicy(req.OveragePolicy, false) {
+			writeJSONError(w, http.StatusBadRequest, "overage_policy inválida")
+			return
+		}
+		existing.OveragePolicy = req.OveragePolicy
+	}
+	if req.BlockOnOverdue != nil {
+		existing.BlockOnOverdue = *req.BlockOnOverdue
+	}
+	if req.GracePeriodDays != nil && *req.GracePeriodDays >= 0 {
+		existing.GracePeriodDays = *req.GracePeriodDays
+	}
+	if req.IsActive != nil {
+		existing.IsActive = *req.IsActive
+	}
+	if req.IsDefault != nil {
+		existing.IsDefault = *req.IsDefault
+	}
+	if err := s.billing.Repo().UpdatePlan(r.Context(), existing); err != nil {
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, "já existe um plano com esse slug")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar plano")
+		return
+	}
+	s.billing.InvalidateAll()
+	s.recordConsoleAudit(r, "BillingPlanUpdate", "", existing.Slug, http.StatusOK)
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (s *Server) handleAdminBillingDeletePlan(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	err = s.billing.Repo().DeletePlan(r.Context(), id)
+	if errors.Is(err, repo.ErrPlanInUse) {
+		writeJSONError(w, http.StatusConflict, "não é possível excluir um plano vinculado a contas")
+		return
+	}
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "plano não encontrado")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir plano")
+		return
+	}
+	s.billing.InvalidateAll()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminBillingListAccounts(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	accounts, err := s.billing.Repo().ListAccounts(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar contas")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
+}
+
+func (s *Server) handleAdminBillingUpdateAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	userID, err := uuid.Parse(r.PathValue("userId"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "userId inválido")
+		return
+	}
+	existing, err := s.billing.Repo().EnsureAccount(r.Context(), userID, false)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "conta não encontrada")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar conta")
+		return
+	}
+	var req struct {
+		PlanID              string `json:"plan_id"`
+		Status              string `json:"status"`
+		CustomOveragePolicy string `json:"custom_overage_policy"`
+		AlertThresholdPct   int    `json:"alert_threshold_pct"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	planID := existing.PlanID
+	if strings.TrimSpace(req.PlanID) != "" {
+		parsed, err := uuid.Parse(strings.TrimSpace(req.PlanID))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "plan_id inválido")
+			return
+		}
+		planID = parsed
+	}
+	status := existing.Status
+	if strings.TrimSpace(req.Status) != "" {
+		if !validAccountStatus(strings.TrimSpace(req.Status)) {
+			writeJSONError(w, http.StatusBadRequest, "status inválido")
+			return
+		}
+		status = strings.TrimSpace(req.Status)
+	}
+	customPolicy := strings.TrimSpace(req.CustomOveragePolicy)
+	if !validOveragePolicy(customPolicy, true) {
+		writeJSONError(w, http.StatusBadRequest, "custom_overage_policy inválida")
+		return
+	}
+	threshold := existing.AlertThresholdPct
+	if req.AlertThresholdPct > 0 && req.AlertThresholdPct <= 100 {
+		threshold = req.AlertThresholdPct
+	}
+	updated, err := s.billing.Repo().UpdateAccountAdmin(r.Context(), userID, planID, status, customPolicy, threshold)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar conta")
+		return
+	}
+	s.billing.InvalidateCache(userID)
+	s.recordConsoleAudit(r, "BillingAccountUpdate", "", updated.Username, http.StatusOK)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleAdminBillingAdjustCredits(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	actor := currentUser(r)
+	userID, err := uuid.Parse(r.PathValue("userId"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "userId inválido")
+		return
+	}
+	var req struct {
+		AmountCents int64  `json:"amount_cents"`
+		Reason      string `json:"reason"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	if req.AmountCents == 0 || strings.TrimSpace(req.Reason) == "" {
+		writeJSONError(w, http.StatusBadRequest, "informe amount_cents diferente de zero e o motivo")
+		return
+	}
+	if _, err := s.billing.Repo().EnsureAccount(r.Context(), userID, false); err != nil {
+		writeJSONError(w, http.StatusNotFound, "conta não encontrada")
+		return
+	}
+	entry, err := s.billing.Repo().AdjustCredits(r.Context(), userID, req.AmountCents, strings.TrimSpace(req.Reason), nil, &actor.ID)
+	if errors.Is(err, repo.ErrInsufficientCredits) {
+		writeJSONError(w, http.StatusBadRequest, "saldo de créditos insuficiente para débito")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao ajustar créditos")
+		return
+	}
+	s.billing.InvalidateCache(userID)
+	s.recordConsoleAudit(r, "BillingCreditAdjust", "", userID.String(), http.StatusOK)
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleAdminBillingListInvoices(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	var userID *uuid.UUID
+	if rawUser := strings.TrimSpace(r.URL.Query().Get("user_id")); rawUser != "" {
+		if parsed, err := uuid.Parse(rawUser); err == nil {
+			userID = &parsed
+		}
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	invoices, err := s.billing.Repo().ListInvoices(r.Context(), userID, status, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar faturas")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invoices": invoices})
+}
+
+func (s *Server) handleAdminBillingGenerateInvoices(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	actor := currentUser(r)
+	var req struct {
+		Month  string `json:"month"`
+		UserID string `json:"user_id"`
+	}
+	_ = decodeJSON(r, &req)
+	if strings.TrimSpace(req.UserID) != "" {
+		uid, err := uuid.Parse(strings.TrimSpace(req.UserID))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "user_id inválido")
+			return
+		}
+		inv, err := s.billing.GenerateInvoiceForUser(r.Context(), uid, req.Month, &actor.ID, actor.Username)
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, "já existe fatura para este usuário e período")
+			return
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"created": []model.BillingInvoice{*inv}, "skipped": 0})
+		return
+	}
+	created, skipped, err := s.billing.GenerateInvoicesForMonth(r.Context(), req.Month, &actor.ID, actor.Username)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"created": created, "skipped": skipped})
+}
+
+func (s *Server) handleAdminBillingPayInvoice(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	actor := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	var req struct {
+		PaymentMethod string `json:"payment_method"`
+		PaymentRef    string `json:"payment_ref"`
+		Notes         string `json:"notes"`
+	}
+	_ = decodeJSON(r, &req)
+	method := strings.TrimSpace(req.PaymentMethod)
+	if method == "" {
+		method = "manual"
+	}
+	inv, err := s.billing.MarkInvoicePaid(r.Context(), id, method, strings.TrimSpace(req.PaymentRef), strings.TrimSpace(req.Notes), time.Now().UTC(), &actor.ID, actor.Username)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "fatura não encontrada")
+		return
+	}
+	if errors.Is(err, repo.ErrInvalidTransition) {
+		writeJSONError(w, http.StatusConflict, "apenas faturas abertas ou vencidas podem ser baixadas")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao registrar pagamento")
+		return
+	}
+	writeJSON(w, http.StatusOK, inv)
+}
+
+func (s *Server) handleAdminBillingVoidInvoice(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	actor := currentUser(r)
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	var req struct {
+		Notes string `json:"notes"`
+	}
+	_ = decodeJSON(r, &req)
+	inv, err := s.billing.VoidInvoice(r.Context(), id, strings.TrimSpace(req.Notes), &actor.ID, actor.Username)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "fatura não encontrada")
+		return
+	}
+	if errors.Is(err, repo.ErrInvalidTransition) {
+		writeJSONError(w, http.StatusConflict, "apenas faturas abertas ou vencidas podem ser canceladas")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao cancelar fatura")
+		return
+	}
+	writeJSON(w, http.StatusOK, inv)
+}
+
+func (s *Server) handleAdminBillingSnapshot(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	n, err := s.billing.RunSnapshot(r.Context(), 1.0)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao registrar snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"buckets_sampled": n})
+}
+
+func (s *Server) handleAdminBillingCheckOverdue(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	marked, suspended, err := s.billing.RunOverdueCheck(r.Context(), time.Now().UTC())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao verificar faturas vencidas")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"marked_overdue": marked, "suspended": suspended})
+}
+
+func (s *Server) handleAdminBillingListWebhooks(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	hooks, err := s.billing.Repo().ListWebhooks(r.Context(), false)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar webhooks")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"webhooks": hooks})
+}
+
+func (s *Server) handleAdminBillingCreateWebhook(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	var req struct {
+		Name     string   `json:"name"`
+		URL      string   `json:"url"`
+		Secret   string   `json:"secret"`
+		Events   []string `json:"events"`
+		IsActive *bool    `json:"is_active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	targetURL := strings.TrimSpace(req.URL)
+	if name == "" || (!strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://")) {
+		writeJSONError(w, http.StatusBadRequest, "informe um nome e URL http(s) válida")
+		return
+	}
+	secretEnc := ""
+	if strings.TrimSpace(req.Secret) != "" {
+		var err error
+		secretEnc, err = s.svc.Cipher.Encrypt(strings.TrimSpace(req.Secret))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "falha ao criptografar segredo")
+			return
+		}
+	}
+	events := req.Events
+	if len(events) == 0 {
+		events = []string{"*"}
+	}
+	isActive := true
+	if req.IsActive != nil {
+		isActive = *req.IsActive
+	}
+	wh := &model.BillingWebhook{
+		ID:        uuid.New(),
+		Name:      name,
+		URL:       targetURL,
+		SecretEnc: secretEnc,
+		Events:    events,
+		IsActive:  isActive,
+	}
+	if err := s.billing.Repo().CreateWebhook(r.Context(), wh); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao criar webhook")
+		return
+	}
+	writeJSON(w, http.StatusCreated, wh)
+}
+
+func (s *Server) handleAdminBillingUpdateWebhook(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	existing, err := s.billing.Repo().GetWebhook(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "webhook não encontrado")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar webhook")
+		return
+	}
+	var req struct {
+		Name     *string  `json:"name"`
+		URL      *string  `json:"url"`
+		Secret   *string  `json:"secret"`
+		Events   []string `json:"events"`
+		IsActive *bool    `json:"is_active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		existing.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.URL != nil && strings.TrimSpace(*req.URL) != "" {
+		u := strings.TrimSpace(*req.URL)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			writeJSONError(w, http.StatusBadRequest, "URL inválida")
+			return
+		}
+		existing.URL = u
+	}
+	updateSecret := false
+	if req.Secret != nil {
+		updateSecret = true
+		if strings.TrimSpace(*req.Secret) == "" {
+			existing.SecretEnc = ""
+		} else {
+			enc, err := s.svc.Cipher.Encrypt(strings.TrimSpace(*req.Secret))
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "falha ao criptografar segredo")
+				return
+			}
+			existing.SecretEnc = enc
+		}
+		existing.HasSecret = existing.SecretEnc != ""
+	}
+	if req.Events != nil {
+		if len(req.Events) == 0 {
+			existing.Events = []string{"*"}
+		} else {
+			existing.Events = req.Events
+		}
+	}
+	if req.IsActive != nil {
+		existing.IsActive = *req.IsActive
+	}
+	if err := s.billing.Repo().UpdateWebhook(r.Context(), existing, updateSecret); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao atualizar webhook")
+		return
+	}
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (s *Server) handleAdminBillingDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	if err := s.billing.Repo().DeleteWebhook(r.Context(), id); errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "webhook não encontrado")
+		return
+	} else if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao excluir webhook")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func maxInt64(v, floor int64) int64 {
+	if v < floor {
+		return floor
+	}
+	return v
+}

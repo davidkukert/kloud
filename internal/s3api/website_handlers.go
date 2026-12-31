@@ -99,6 +99,12 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 		http.NotFound(w, r)
 		return
 	}
+	if svc.Billing != nil {
+		if err := svc.Billing.CheckAccess(r.Context(), bucket.OwnerID, "read", 0); err != nil {
+			http.Error(w, "payment required or plan limit exceeded", http.StatusPaymentRequired)
+			return
+		}
+	}
 	var cfg model.WebsiteConfig
 	if err := json.Unmarshal(bucket.WebsiteJSON, &cfg); err != nil || cfg.IndexDocument == "" {
 		http.NotFound(w, r)
@@ -123,23 +129,23 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 	if err != nil || obj.IsDeleteMarker {
 		if cfg.SPAFallback {
 			if idxObj, idxErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.IndexDocument); idxErr == nil && !idxObj.IsDeleteMarker {
-				streamWebsiteObject(svc, w, idxObj, http.StatusOK)
+				streamWebsiteObject(svc, bucket, w, idxObj, http.StatusOK)
 				return
 			}
 		}
 		if cfg.ErrorDocument != "" {
 			if errObj, eErr := svc.Objects.GetLatestObject(r.Context(), bucket.ID, cfg.ErrorDocument); eErr == nil && !errObj.IsDeleteMarker {
-				streamWebsiteObject(svc, w, errObj, http.StatusNotFound)
+				streamWebsiteObject(svc, bucket, w, errObj, http.StatusNotFound)
 				return
 			}
 		}
 		http.NotFound(w, r)
 		return
 	}
-	streamWebsiteObject(svc, w, obj, http.StatusOK)
+	streamWebsiteObject(svc, bucket, w, obj, http.StatusOK)
 }
 
-func streamWebsiteObject(svc *service.StorageService, w http.ResponseWriter, obj *model.ObjectVersion, status int) {
+func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w http.ResponseWriter, obj *model.ObjectVersion, status int) {
 	rc, err := svc.OpenObject(obj)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -149,5 +155,8 @@ func streamWebsiteObject(svc *service.StorageService, w http.ResponseWriter, obj
 	w.Header().Set("Content-Type", obj.ContentType)
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))
 	w.WriteHeader(status)
-	_, _ = io.Copy(w, rc)
+	n, _ := io.Copy(w, rc)
+	if svc.Billing != nil {
+		svc.Billing.RecordUsage(bucket.OwnerID, bucket.ID, bucket.Name, n, 0, 0, 1)
+	}
 }

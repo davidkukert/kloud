@@ -1,0 +1,207 @@
+package billing
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/config"
+	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/db"
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
+)
+
+func setupBillingTest(t *testing.T) (*Service, *repo.UserRepo, *repo.BucketRepo, func()) {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate db: %v", err)
+	}
+	_, _ = pool.Exec(ctx, `TRUNCATE billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
+
+	cipher, err := crypto.NewCipher("test-billing-encryption-key")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	cfg := &config.Config{
+		BillingCurrency:       "BRL",
+		BillingDueDays:        10,
+		UsageSnapshotInterval: time.Hour,
+		BillingCheckInterval:  time.Hour,
+	}
+	userRepo := repo.NewUserRepo(pool)
+	bucketRepo := repo.NewBucketRepo(pool)
+	auditRepo := repo.NewAuditRepo(pool)
+	billingRepo := repo.NewBillingRepo(pool)
+	svc := NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	if err := svc.Seed(ctx); err != nil {
+		t.Fatalf("seed plans: %v", err)
+	}
+	return svc, userRepo, bucketRepo, func() {
+		svc.Close()
+		pool.Close()
+	}
+}
+
+func TestBillingService_LifecycleCreditsOverdueAndWebhooks(t *testing.T) {
+	svc, userRepo, bucketRepo, cleanup := setupBillingTest(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var gotEvents []string
+	var gotSigValid bool
+	const whSecret = "super-secret-hmac"
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte(whSecret))
+		mac.Write(body)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		mu.Lock()
+		gotEvents = append(gotEvents, r.Header.Get("X-Kloud-Event"))
+		if r.Header.Get("X-Kloud-Signature-256") == wantSig {
+			gotSigValid = true
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	encSecret, err := svc.cipher.Encrypt(whSecret)
+	if err != nil {
+		t.Fatalf("encrypt secret: %v", err)
+	}
+	if err := svc.Repo().CreateWebhook(ctx, &model.BillingWebhook{
+		Name:      "test-hook",
+		URL:       whSrv.URL,
+		SecretEnc: encSecret,
+		Events:    []string{"*"},
+		IsActive:  true,
+	}); err != nil {
+		t.Fatalf("create webhook: %v", err)
+	}
+
+	u := &model.User{
+		ID:           uuid.New(),
+		Username:     "cliente",
+		Email:        "cliente@example.com",
+		PasswordHash: "x",
+		Role:         model.RoleUser,
+		IsActive:     true,
+	}
+	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	b := &model.Bucket{
+		ID:               uuid.New(),
+		Name:             "cliente-bkt",
+		OwnerID:          u.ID,
+		Region:           "us-east-1",
+		VersioningStatus: model.VersioningUnversioned,
+	}
+	if err := bucketRepo.CreateBucket(ctx, b); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	// Ensure default free plan blocks overage while allowing exempt deletes.
+	acct, err := svc.Repo().EnsureAccount(ctx, u.ID, false)
+	if err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+	if acct.Plan.Slug != "free" {
+		t.Fatalf("expected free plan for regular user, got %q", acct.Plan.Slug)
+	}
+	if err := svc.CheckAccess(ctx, u.ID, "write", 10*1024*1024*1024); !errors.Is(err, service.ErrPlanLimitExceeded) {
+		t.Fatalf("expected ErrPlanLimitExceeded on 10 GiB write under free plan, got %v", err)
+	}
+	if err := svc.CheckAccess(ctx, u.ID, "exempt", 0); err != nil {
+		t.Fatalf("expected exempt op to remain allowed, got %v", err)
+	}
+
+	// Record usage and flush.
+	svc.RecordUsage(u.ID, b.ID, b.Name, 1024*1024, 2048, 3, 5)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	// Upgrade to Pro and add R$ 20,00 credit.
+	pro, err := svc.Repo().GetPlanBySlug(ctx, "pro")
+	if err != nil {
+		t.Fatalf("get pro plan: %v", err)
+	}
+	if _, err := svc.Repo().UpdateAccountAdmin(ctx, u.ID, pro.ID, model.BillingStatusActive, "", 80); err != nil {
+		t.Fatalf("upgrade to pro: %v", err)
+	}
+	if _, err := svc.Repo().AdjustCredits(ctx, u.ID, 2000, "Bônus de boas-vindas", nil, nil); err != nil {
+		t.Fatalf("adjust credits: %v", err)
+	}
+	svc.InvalidateCache(u.ID)
+
+	period := time.Now().UTC().Format("2006-01")
+	inv, err := svc.GenerateInvoiceForUser(ctx, u.ID, period, nil, "test")
+	if err != nil {
+		t.Fatalf("generate invoice: %v", err)
+	}
+	if inv.CreditsAppliedCents != 2000 || inv.TotalCents != 2990 || inv.Status != model.InvoiceStatusOpen {
+		t.Fatalf("unexpected invoice: credits=%d total=%d status=%s", inv.CreditsAppliedCents, inv.TotalCents, inv.Status)
+	}
+
+	// Verify HTML invoice renders cleanly.
+	htmlOut := RenderInvoiceHTML(inv)
+	if !strings.Contains(htmlOut, inv.InvoiceNumber) || !strings.Contains(htmlOut, "R$ 29,90") {
+		t.Fatalf("html invoice missing expected fields")
+	}
+
+	// Force overdue past grace period and check suspension + 402 enforcement.
+	if _, err := userRepo.Pool().Exec(ctx, `UPDATE billing_invoices SET due_at = $2 WHERE id = $1`, inv.ID, time.Now().UTC().Add(-10*24*time.Hour)); err != nil {
+		t.Fatalf("backdate due_at: %v", err)
+	}
+	marked, susp, err := svc.RunOverdueCheck(ctx, time.Now().UTC())
+	if err != nil || marked != 1 || susp != 1 {
+		t.Fatalf("RunOverdueCheck = (%d, %d, %v), want (1, 1, nil)", marked, susp, err)
+	}
+	if err := svc.CheckAccess(ctx, u.ID, "read", 0); !errors.Is(err, service.ErrPaymentRequired) {
+		t.Fatalf("expected ErrPaymentRequired while suspended, got %v", err)
+	}
+
+	// Pay invoice and verify reactivation.
+	paid, err := svc.MarkInvoicePaid(ctx, inv.ID, "pix", "E2E-123", "Confirmado", time.Now().UTC(), nil, "admin")
+	if err != nil || paid.Status != model.InvoiceStatusPaid {
+		t.Fatalf("MarkInvoicePaid failed: %v %+v", err, paid)
+	}
+	if err := svc.CheckAccess(ctx, u.ID, "read", 0); err != nil {
+		t.Fatalf("expected access restored after payment, got %v", err)
+	}
+
+	// Wait for async webhooks.
+	svc.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if !gotSigValid {
+		t.Fatalf("expected valid HMAC webhook signature, events=%v", gotEvents)
+	}
+	if len(gotEvents) < 3 {
+		t.Fatalf("expected multiple billing webhook events, got %v", gotEvents)
+	}
+}

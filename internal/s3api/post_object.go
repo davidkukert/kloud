@@ -83,6 +83,18 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName+"/"+key)
 		return
 	}
+	if s.svc.Billing != nil {
+		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.OwnerID, "write", header.Size); err != nil {
+			if errors.Is(err, service.ErrPaymentRequired) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+bucketName+"/"+key)
+				return
+			}
+			if errors.Is(err, service.ErrPlanLimitExceeded) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+bucketName+"/"+key)
+				return
+			}
+		}
+	}
 
 	contentType := fields["Content-Type"]
 	if contentType == "" {
@@ -114,6 +126,9 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
+	if sw, ok := w.(*statusResponseWriter); ok {
+		sw.ingressBytes = ver.Size
+	}
 	location := fmt.Sprintf("%s/%s/%s", s.svc.Cfg.S3PublicURL, bucket.Name, s3auth.AWSEncodeURI(key))
 	w.Header().Set("ETag", model.QuotedETag(ver.ETag))
 	w.Header().Set("Location", location)

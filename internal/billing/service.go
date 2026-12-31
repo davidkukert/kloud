@@ -1,0 +1,844 @@
+package billing
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/davidkukert/kloud/internal/config"
+	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
+	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
+)
+
+const (
+	defaultFlushInterval = 5 * time.Second
+	defaultCacheTTL      = 5 * time.Second
+)
+
+type usageKey struct {
+	day        string
+	userID     uuid.UUID
+	bucketID   uuid.UUID
+	bucketName string
+}
+
+type usageDelta struct {
+	egress  int64
+	ingress int64
+	classA  int64
+	classB  int64
+}
+
+type cachedEnforcement struct {
+	expiresAt time.Time
+	period    string
+	acct      *model.BillingAccount
+	usage     *model.UsageSummary
+	est       *model.BillingEstimate
+}
+
+// Service handles buffered usage metering, plan enforcement, monthly invoicing, overdue checks, and HMAC billing webhooks.
+type Service struct {
+	cfg        *config.Config
+	repo       *repo.BillingRepo
+	users      *repo.UserRepo
+	audit      *repo.AuditRepo
+	cipher     *crypto.Cipher
+	httpClient *http.Client
+
+	bufMu  sync.Mutex
+	buffer map[usageKey]*usageDelta
+
+	cacheMu sync.RWMutex
+	cache   map[uuid.UUID]*cachedEnforcement
+
+	stopCh    chan struct{}
+	startOnce sync.Once
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func NewService(cfg *config.Config, billingRepo *repo.BillingRepo, users *repo.UserRepo, audit *repo.AuditRepo, cipher *crypto.Cipher) *Service {
+	return &Service{
+		cfg:        cfg,
+		repo:       billingRepo,
+		users:      users,
+		audit:      audit,
+		cipher:     cipher,
+		httpClient: &http.Client{Timeout: 5 * time.Second},
+		buffer:     make(map[usageKey]*usageDelta),
+		cache:      make(map[uuid.UUID]*cachedEnforcement),
+		stopCh:     make(chan struct{}),
+	}
+}
+
+func (s *Service) Repo() *repo.BillingRepo { return s.repo }
+
+// Seed initializes default billing plans idempotently.
+func (s *Service) Seed(ctx context.Context) error {
+	return s.repo.SeedDefaultPlans(ctx)
+}
+
+// Start launches background flush, storage snapshot, and overdue/monthly-close tickers.
+func (s *Service) Start(ctx context.Context) {
+	s.startOnce.Do(func() {
+		snapInterval := s.cfg.UsageSnapshotInterval
+		if snapInterval <= 0 {
+			snapInterval = time.Hour
+		}
+		checkInterval := s.cfg.BillingCheckInterval
+		if checkInterval <= 0 {
+			checkInterval = time.Hour
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			flushTicker := time.NewTicker(defaultFlushInterval)
+			snapTicker := time.NewTicker(snapInterval)
+			checkTicker := time.NewTicker(checkInterval)
+			defer flushTicker.Stop()
+			defer snapTicker.Stop()
+			defer checkTicker.Stop()
+
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.stopCh:
+					return
+				case <-flushTicker.C:
+					if err := s.Flush(context.Background()); err != nil {
+						slog.Warn("billing flush failed", "error", err)
+					}
+				case <-snapTicker.C:
+					if _, err := s.RunSnapshot(context.Background(), snapInterval.Hours()); err != nil {
+						slog.Warn("billing storage snapshot failed", "error", err)
+					}
+				case <-checkTicker.C:
+					if _, _, err := s.RunOverdueCheck(context.Background(), time.Now().UTC()); err != nil {
+						slog.Warn("billing overdue check failed", "error", err)
+					}
+				}
+			}
+		}()
+	})
+}
+
+// Close stops background loops, waits for in-flight workers, and flushes buffered usage.
+func (s *Service) Close() {
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		s.wg.Wait()
+		if err := s.Flush(context.Background()); err != nil {
+			slog.Warn("billing final flush failed", "error", err)
+		}
+	})
+}
+
+// InvalidateCache clears the cached enforcement state for a single user.
+func (s *Service) InvalidateCache(userID uuid.UUID) {
+	s.cacheMu.Lock()
+	delete(s.cache, userID)
+	s.cacheMu.Unlock()
+}
+
+// InvalidateAll clears the enforcement cache across all users (e.g., after editing a plan).
+func (s *Service) InvalidateAll() {
+	s.cacheMu.Lock()
+	s.cache = make(map[uuid.UUID]*cachedEnforcement)
+	s.cacheMu.Unlock()
+}
+
+// RecordUsage queues metering counters in memory and updates live cached counters immediately.
+func (s *Service) RecordUsage(ownerUserID, bucketID uuid.UUID, bucketName string, egressBytes, ingressBytes, classAOps, classBOps int64) {
+	if ownerUserID == uuid.Nil {
+		return
+	}
+	if egressBytes <= 0 && ingressBytes <= 0 && classAOps <= 0 && classBOps <= 0 {
+		return
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	k := usageKey{day: day, userID: ownerUserID, bucketID: bucketID, bucketName: bucketName}
+
+	s.bufMu.Lock()
+	d, ok := s.buffer[k]
+	if !ok {
+		d = &usageDelta{}
+		s.buffer[k] = d
+	}
+	if egressBytes > 0 {
+		d.egress += egressBytes
+	}
+	if ingressBytes > 0 {
+		d.ingress += ingressBytes
+	}
+	if classAOps > 0 {
+		d.classA += classAOps
+	}
+	if classBOps > 0 {
+		d.classB += classBOps
+	}
+	s.bufMu.Unlock()
+
+	// Keep cached enforcement view fresh within the 5s cache window.
+	s.cacheMu.Lock()
+	if c, exists := s.cache[ownerUserID]; exists && c.usage != nil {
+		if egressBytes > 0 {
+			c.usage.EgressBytes += egressBytes
+		}
+		if ingressBytes > 0 {
+			c.usage.IngressBytes += ingressBytes
+			c.usage.CurrentStorageBytes += ingressBytes
+		}
+		if classAOps > 0 {
+			c.usage.ClassAOps += classAOps
+		}
+		if classBOps > 0 {
+			c.usage.ClassBOps += classBOps
+		}
+	}
+	s.cacheMu.Unlock()
+}
+
+// Flush drains buffered usage counters into PostgreSQL.
+func (s *Service) Flush(ctx context.Context) error {
+	s.bufMu.Lock()
+	if len(s.buffer) == 0 {
+		s.bufMu.Unlock()
+		return nil
+	}
+	drained := s.buffer
+	s.buffer = make(map[usageKey]*usageDelta)
+	s.bufMu.Unlock()
+
+	rows := make([]model.UsageDaily, 0, len(drained))
+	for k, d := range drained {
+		var bid *uuid.UUID
+		if k.bucketID != uuid.Nil {
+			idCopy := k.bucketID
+			bid = &idCopy
+		}
+		rows = append(rows, model.UsageDaily{
+			Day:          k.day,
+			UserID:       k.userID,
+			BucketID:     bid,
+			BucketName:   k.bucketName,
+			EgressBytes:  d.egress,
+			IngressBytes: d.ingress,
+			ClassAOps:    d.classA,
+			ClassBOps:    d.classB,
+		})
+	}
+	if err := s.repo.UpsertUsageDailyBatch(ctx, rows); err != nil {
+		// Re-queue counters on transient DB failure so usage is not dropped.
+		s.bufMu.Lock()
+		for k, d := range drained {
+			cur, ok := s.buffer[k]
+			if !ok {
+				s.buffer[k] = d
+			} else {
+				cur.egress += d.egress
+				cur.ingress += d.ingress
+				cur.classA += d.classA
+				cur.classB += d.classB
+			}
+		}
+		s.bufMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (s *Service) pendingDeltasForUser(userID uuid.UUID, periodStart, periodEnd string) usageDelta {
+	var sum usageDelta
+	s.bufMu.Lock()
+	for k, d := range s.buffer {
+		if k.userID == userID && k.day >= periodStart && k.day <= periodEnd {
+			sum.egress += d.egress
+			sum.ingress += d.ingress
+			sum.classA += d.classA
+			sum.classB += d.classB
+		}
+	}
+	s.bufMu.Unlock()
+	return sum
+}
+
+func (s *Service) isUserAdmin(ctx context.Context, userID uuid.UUID) bool {
+	if s.users == nil {
+		return false
+	}
+	u, err := s.users.GetUserByID(ctx, userID)
+	if err != nil {
+		return false
+	}
+	return u.Role == model.RoleAdmin
+}
+
+func (s *Service) loadEnforcement(ctx context.Context, ownerUserID uuid.UUID) (*cachedEnforcement, error) {
+	now := time.Now().UTC()
+	period := now.Format("2006-01")
+
+	s.cacheMu.RLock()
+	if c, ok := s.cache[ownerUserID]; ok && now.Before(c.expiresAt) && c.period == period {
+		acctCopy := *c.acct
+		planCopy := *c.acct.Plan
+		acctCopy.Plan = &planCopy
+		usageCopy := *c.usage
+		s.cacheMu.RUnlock()
+		return &cachedEnforcement{
+			expiresAt: c.expiresAt,
+			period:    c.period,
+			acct:      &acctCopy,
+			usage:     &usageCopy,
+		}, nil
+	}
+	s.cacheMu.RUnlock()
+
+	acct, err := s.repo.EnsureAccount(ctx, ownerUserID, s.isUserAdmin(ctx, ownerUserID))
+	if err != nil {
+		return nil, err
+	}
+	start, end := MonthBounds(now)
+	usage, err := s.repo.GetUsageSummary(ctx, ownerUserID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	pending := s.pendingDeltasForUser(ownerUserID, start, end)
+	usage.EgressBytes += pending.egress
+	usage.IngressBytes += pending.ingress
+	usage.ClassAOps += pending.classA
+	usage.ClassBOps += pending.classB
+
+	entry := &cachedEnforcement{
+		expiresAt: now.Add(defaultCacheTTL),
+		period:    period,
+		acct:      acct,
+		usage:     usage,
+		est:       CalculateCharges(acct.Plan, acct, usage),
+	}
+
+	s.cacheMu.Lock()
+	s.cache[ownerUserID] = entry
+	s.cacheMu.Unlock()
+
+	acctCopy := *acct
+	planCopy := *acct.Plan
+	acctCopy.Plan = &planCopy
+	usageCopy := *usage
+	return &cachedEnforcement{
+		expiresAt: entry.expiresAt,
+		period:    entry.period,
+		acct:      &acctCopy,
+		usage:     &usageCopy,
+	}, nil
+}
+
+// CheckAccess enforces suspended account rules and per-plan overage policies.
+// accessKind is "read", "write", or "exempt" (Delete* and ListBuckets remain allowed so users can free space).
+func (s *Service) CheckAccess(ctx context.Context, ownerUserID uuid.UUID, accessKind string, incomingBytes int64) error {
+	if ownerUserID == uuid.Nil || accessKind == "exempt" {
+		return nil
+	}
+	entry, err := s.loadEnforcement(ctx, ownerUserID)
+	if err != nil {
+		slog.Warn("billing enforcement lookup failed; allowing request", "user_id", ownerUserID, "error", err)
+		return nil
+	}
+	acct := entry.acct
+	plan := acct.Plan
+	usage := entry.usage
+
+	if acct.Status == model.BillingStatusSuspended {
+		return service.ErrPaymentRequired
+	}
+
+	var maxPct float64
+	updatePct := func(cur, inc int64) {
+		if inc > 0 {
+			pct := (float64(cur) / float64(inc)) * 100
+			if pct > maxPct {
+				maxPct = pct
+			}
+		}
+	}
+
+	var exceededMetric string
+	if accessKind == "write" {
+		if plan.IncludedStorageBytes > 0 && usage.CurrentStorageBytes+incomingBytes > plan.IncludedStorageBytes {
+			exceededMetric = "storage"
+		}
+		if plan.IncludedIngressBytes > 0 && usage.IngressBytes+incomingBytes > plan.IncludedIngressBytes {
+			exceededMetric = "ingress"
+		}
+		if plan.IncludedClassAOps > 0 && usage.ClassAOps >= plan.IncludedClassAOps {
+			exceededMetric = "class_a"
+		}
+		updatePct(usage.CurrentStorageBytes+incomingBytes, plan.IncludedStorageBytes)
+		updatePct(usage.IngressBytes+incomingBytes, plan.IncludedIngressBytes)
+		updatePct(usage.ClassAOps, plan.IncludedClassAOps)
+	} else {
+		if plan.IncludedEgressBytes > 0 && usage.EgressBytes >= plan.IncludedEgressBytes {
+			exceededMetric = "egress"
+		}
+		if plan.IncludedClassBOps > 0 && usage.ClassBOps >= plan.IncludedClassBOps {
+			exceededMetric = "class_b"
+		}
+		updatePct(usage.EgressBytes, plan.IncludedEgressBytes)
+		updatePct(usage.ClassBOps, plan.IncludedClassBOps)
+	}
+
+	period := entry.period
+	threshold := float64(acct.AlertThresholdPct)
+	if threshold <= 0 {
+		threshold = 80
+	}
+
+	if exceededMetric != "" {
+		if acct.LastExceededPeriod != period {
+			if err := s.repo.MarkPeriodAlertSent(ctx, ownerUserID, "exceeded", period); err == nil {
+				s.InvalidateCache(ownerUserID)
+			}
+			s.EmitWebhook(ctx, "billing.limit.exceeded", map[string]any{
+				"user_id": ownerUserID.String(),
+				"period":  period,
+				"metric":  exceededMetric,
+				"policy":  EffectivePolicy(plan, acct),
+				"plan":    plan.Slug,
+			})
+		}
+		policy := EffectivePolicy(plan, acct)
+		if policy == model.OverageBlock {
+			return service.ErrPlanLimitExceeded
+		}
+		if policy == model.OverageWarn && acct.Status == model.BillingStatusActive {
+			if err := s.repo.SetAccountStatus(ctx, ownerUserID, model.BillingStatusWarning); err == nil {
+				s.InvalidateCache(ownerUserID)
+			}
+		}
+		return nil
+	}
+
+	if maxPct >= threshold && acct.LastWarningPeriod != period {
+		if err := s.repo.MarkPeriodAlertSent(ctx, ownerUserID, "warning", period); err == nil {
+			s.InvalidateCache(ownerUserID)
+		}
+		s.EmitWebhook(ctx, "billing.limit.warning", map[string]any{
+			"user_id": ownerUserID.String(),
+			"period":  period,
+			"pct":     math.Round(maxPct*10) / 10,
+			"plan":    plan.Slug,
+		})
+	}
+
+	return nil
+}
+
+// ParsePeriodMonth parses "YYYY-MM" into inclusive start and end YYYY-MM-DD bounds.
+func ParsePeriodMonth(periodMonth string) (start, end, normalized string, err error) {
+	periodMonth = strings.TrimSpace(periodMonth)
+	var t time.Time
+	if periodMonth == "" {
+		t = time.Now().UTC()
+	} else {
+		t, err = time.Parse("2006-01", periodMonth)
+		if err != nil {
+			return "", "", "", fmt.Errorf("período inválido %q (use YYYY-MM)", periodMonth)
+		}
+	}
+	start, end = MonthBounds(t)
+	return start, end, t.Format("2006-01"), nil
+}
+
+// EstimateForUser flushes pending usage and returns the account, usage summary, and live cost estimate.
+func (s *Service) EstimateForUser(ctx context.Context, userID uuid.UUID, periodMonth string) (*model.BillingAccount, *model.UsageSummary, *model.BillingEstimate, error) {
+	_ = s.Flush(ctx)
+	start, end, _, err := ParsePeriodMonth(periodMonth)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	acct, err := s.repo.EnsureAccount(ctx, userID, s.isUserAdmin(ctx, userID))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	usage, err := s.repo.GetUsageSummary(ctx, userID, start, end)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	est := CalculateCharges(acct.Plan, acct, usage)
+	return acct, usage, est, nil
+}
+
+// RunSnapshot records a point-in-time storage sample across all buckets.
+func (s *Service) RunSnapshot(ctx context.Context, hours float64) (int, error) {
+	day := time.Now().UTC().Format("2006-01-02")
+	n, err := s.repo.RecordStorageSnapshot(ctx, day, hours)
+	if err == nil {
+		s.InvalidateAll()
+	}
+	return n, err
+}
+
+// GenerateInvoiceForUser creates a monthly invoice for the given user and period ("YYYY-MM").
+func (s *Service) GenerateInvoiceForUser(ctx context.Context, userID uuid.UUID, periodMonth string, actorID *uuid.UUID, actorName string) (*model.BillingInvoice, error) {
+	if err := s.Flush(ctx); err != nil {
+		return nil, err
+	}
+	start, end, norm, err := ParsePeriodMonth(periodMonth)
+	if err != nil {
+		return nil, err
+	}
+	acct, err := s.repo.EnsureAccount(ctx, userID, s.isUserAdmin(ctx, userID))
+	if err != nil {
+		return nil, err
+	}
+	usage, err := s.repo.GetUsageSummary(ctx, userID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	est := CalculateCharges(acct.Plan, acct, usage)
+
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"usage":    usage,
+		"estimate": est,
+	})
+
+	dueDays := s.cfg.BillingDueDays
+	if dueDays <= 0 {
+		dueDays = 10
+	}
+	planID := acct.Plan.ID
+	inv := &model.BillingInvoice{
+		ID:                   uuid.New(),
+		UserID:               userID,
+		PlanID:               &planID,
+		PlanName:             acct.Plan.Name,
+		PeriodStart:          start,
+		PeriodEnd:            end,
+		Currency:             est.Currency,
+		BaseCents:            est.BaseCents,
+		StorageOverageCents:  est.StorageOverageCents,
+		EgressOverageCents:   est.EgressOverageCents,
+		IngressOverageCents:  est.IngressOverageCents,
+		RequestsOverageCents: est.RequestsOverageCents,
+		UsageSummaryJSON:     json.RawMessage(payloadBytes),
+		DueAt:                time.Now().UTC().Add(time.Duration(dueDays) * 24 * time.Hour),
+	}
+
+	if err := s.repo.CreateInvoice(ctx, inv, true, actorID); err != nil {
+		return nil, err
+	}
+	full, err := s.repo.GetInvoice(ctx, inv.ID)
+	if err != nil {
+		full = inv
+	}
+	s.InvalidateCache(userID)
+	s.recordAudit(ctx, actorID, actorName, "billing.invoice.generated", map[string]any{
+		"invoice_id":     full.ID.String(),
+		"invoice_number": full.InvoiceNumber,
+		"user_id":        userID.String(),
+		"period":         norm,
+		"total_cents":    full.TotalCents,
+		"status":         full.Status,
+	})
+	s.EmitWebhook(ctx, "billing.invoice.created", map[string]any{
+		"invoice_id":     full.ID.String(),
+		"invoice_number": full.InvoiceNumber,
+		"user_id":        userID.String(),
+		"period":         norm,
+		"total_cents":    full.TotalCents,
+		"status":         full.Status,
+		"due_at":         full.DueAt.Format(time.RFC3339),
+	})
+	return full, nil
+}
+
+// GenerateInvoicesForMonth generates missing invoices for every account in the requested month ("YYYY-MM").
+func (s *Service) GenerateInvoicesForMonth(ctx context.Context, periodMonth string, actorID *uuid.UUID, actorName string) (created []model.BillingInvoice, skipped int, err error) {
+	if _, _, _, err := ParsePeriodMonth(periodMonth); err != nil {
+		return nil, 0, err
+	}
+	accounts, err := s.repo.ListAccounts(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	created = make([]model.BillingInvoice, 0)
+	for _, acct := range accounts {
+		inv, err := s.GenerateInvoiceForUser(ctx, acct.UserID, periodMonth, actorID, actorName)
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			skipped++
+			continue
+		}
+		if err != nil {
+			return created, skipped, err
+		}
+		created = append(created, *inv)
+	}
+	return created, skipped, nil
+}
+
+// MarkInvoicePaid settles an open or overdue invoice and reactivates the account if no overdue invoices remain.
+func (s *Service) MarkInvoicePaid(ctx context.Context, id uuid.UUID, method, ref, notes string, paidAt time.Time, actorID *uuid.UUID, actorName string) (*model.BillingInvoice, error) {
+	inv, err := s.repo.MarkInvoicePaid(ctx, id, method, ref, notes, paidAt)
+	if err != nil {
+		return nil, err
+	}
+	s.reconcileAccountAfterSettlement(ctx, inv.UserID)
+	s.InvalidateCache(inv.UserID)
+	s.recordAudit(ctx, actorID, actorName, "billing.invoice.paid", map[string]any{
+		"invoice_id":     inv.ID.String(),
+		"invoice_number": inv.InvoiceNumber,
+		"user_id":        inv.UserID.String(),
+		"payment_method": inv.PaymentMethod,
+		"payment_ref":    inv.PaymentRef,
+		"total_cents":    inv.TotalCents,
+	})
+	s.EmitWebhook(ctx, "billing.invoice.paid", map[string]any{
+		"invoice_id":     inv.ID.String(),
+		"invoice_number": inv.InvoiceNumber,
+		"user_id":        inv.UserID.String(),
+		"total_cents":    inv.TotalCents,
+		"payment_method": inv.PaymentMethod,
+		"paid_at":        inv.PaidAt,
+	})
+	return inv, nil
+}
+
+// VoidInvoice cancels an open or overdue invoice, refunds applied credits, and reconciles account status.
+func (s *Service) VoidInvoice(ctx context.Context, id uuid.UUID, notes string, actorID *uuid.UUID, actorName string) (*model.BillingInvoice, error) {
+	inv, err := s.repo.VoidInvoice(ctx, id, notes, actorID)
+	if err != nil {
+		return nil, err
+	}
+	s.reconcileAccountAfterSettlement(ctx, inv.UserID)
+	s.InvalidateCache(inv.UserID)
+	s.recordAudit(ctx, actorID, actorName, "billing.invoice.voided", map[string]any{
+		"invoice_id":     inv.ID.String(),
+		"invoice_number": inv.InvoiceNumber,
+		"user_id":        inv.UserID.String(),
+		"notes":          notes,
+	})
+	return inv, nil
+}
+
+func (s *Service) reconcileAccountAfterSettlement(ctx context.Context, userID uuid.UUID) {
+	overdue, err := s.repo.ListUsersWithOverdueInvoices(ctx)
+	if err != nil {
+		return
+	}
+	if _, stillOverdue := overdue[userID]; stillOverdue {
+		return
+	}
+	acct, err := s.repo.GetAccount(ctx, userID)
+	if err != nil {
+		return
+	}
+	if acct.Status == model.BillingStatusPastDue || acct.Status == model.BillingStatusSuspended {
+		_ = s.repo.SetAccountStatus(ctx, userID, model.BillingStatusActive)
+	}
+}
+
+// RunOverdueCheck marks expired open invoices as overdue, enforces grace periods/suspension, and closes previous month on day 1.
+func (s *Service) RunOverdueCheck(ctx context.Context, now time.Time) (markedOverdue int, suspended int, err error) {
+	overdueIDs, err := s.repo.MarkOverdueInvoices(ctx, now)
+	if err != nil {
+		return 0, 0, err
+	}
+	markedOverdue = len(overdueIDs)
+	for _, id := range overdueIDs {
+		if inv, err := s.repo.GetInvoice(ctx, id); err == nil {
+			s.EmitWebhook(ctx, "billing.invoice.overdue", map[string]any{
+				"invoice_id":     inv.ID.String(),
+				"invoice_number": inv.InvoiceNumber,
+				"user_id":        inv.UserID.String(),
+				"total_cents":    inv.TotalCents,
+				"due_at":         inv.DueAt.Format(time.RFC3339),
+			})
+		}
+	}
+
+	overdueByUser, err := s.repo.ListUsersWithOverdueInvoices(ctx)
+	if err != nil {
+		return markedOverdue, 0, err
+	}
+	for uid, earliestDue := range overdueByUser {
+		acct, err := s.repo.GetAccount(ctx, uid)
+		if err != nil || acct.Plan == nil {
+			continue
+		}
+		grace := time.Duration(acct.Plan.GracePeriodDays) * 24 * time.Hour
+		if acct.Plan.BlockOnOverdue && now.After(earliestDue.Add(grace)) {
+			if acct.Status != model.BillingStatusSuspended {
+				if err := s.repo.SetAccountStatus(ctx, uid, model.BillingStatusSuspended); err == nil {
+					suspended++
+					s.InvalidateCache(uid)
+					s.recordAudit(ctx, nil, "billing-worker", "billing.account.suspended", map[string]any{
+						"user_id":      uid.String(),
+						"earliest_due": earliestDue.Format(time.RFC3339),
+					})
+					s.EmitWebhook(ctx, "billing.account.suspended", map[string]any{
+						"user_id":      uid.String(),
+						"earliest_due": earliestDue.Format(time.RFC3339),
+					})
+				}
+			}
+		} else if acct.Status == model.BillingStatusActive || acct.Status == model.BillingStatusWarning {
+			if err := s.repo.SetAccountStatus(ctx, uid, model.BillingStatusPastDue); err == nil {
+				s.InvalidateCache(uid)
+			}
+		}
+	}
+
+	if now.UTC().Day() == 1 {
+		prevMonth := now.UTC().AddDate(0, -1, 0).Format("2006-01")
+		_, _, _ = s.GenerateInvoicesForMonth(ctx, prevMonth, nil, "billing-worker")
+	}
+
+	return markedOverdue, suspended, nil
+}
+
+func (s *Service) recordAudit(ctx context.Context, actorID *uuid.UUID, actorName, action string, details map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	if actorName == "" {
+		actorName = "system"
+	}
+	_ = s.audit.InsertAuditLog(ctx, &model.AuditLog{
+		ActorUserID:   actorID,
+		ActorUsername: actorName,
+		Source:        model.AuditSourceBilling,
+		Action:        action,
+		StatusCode:    200,
+		Details:       details,
+	})
+}
+
+type webhookTarget struct {
+	url    string
+	secret string
+	events []string
+}
+
+func webhookMatches(patterns []string, event string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		p = strings.TrimSpace(p)
+		if p == "*" || p == event {
+			return true
+		}
+		if strings.HasSuffix(p, "*") && strings.HasPrefix(event, strings.TrimSuffix(p, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
+// EmitWebhook delivers HMAC-SHA256 signed billing events asynchronously to configured webhooks.
+func (s *Service) EmitWebhook(ctx context.Context, eventType string, payload map[string]any) {
+	var targets []webhookTarget
+	if s.cfg != nil && s.cfg.BillingWebhookURL != "" {
+		targets = append(targets, webhookTarget{
+			url:    s.cfg.BillingWebhookURL,
+			secret: s.cfg.BillingWebhookSecret,
+			events: []string{"*"},
+		})
+	}
+	if hooks, err := s.repo.ListWebhooks(ctx, true); err == nil {
+		for _, h := range hooks {
+			if !webhookMatches(h.Events, eventType) {
+				continue
+			}
+			sec := ""
+			if h.SecretEnc != "" && s.cipher != nil {
+				if plain, err := s.cipher.Decrypt(h.SecretEnc); err == nil {
+					sec = plain
+				}
+			}
+			targets = append(targets, webhookTarget{
+				url:    h.URL,
+				secret: sec,
+				events: h.Events,
+			})
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	envelope := map[string]any{
+		"event":      eventType,
+		"timestamp":  time.Now().UTC().Format(time.RFC3339),
+		"data":       payload,
+		"event_id":   uuid.NewString(),
+	}
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return
+	}
+
+	for _, t := range targets {
+		target := t
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.deliverWithRetry(target, eventType, body)
+		}()
+	}
+}
+
+func (s *Service) deliverWithRetry(target webhookTarget, eventType string, body []byte) {
+	var sig string
+	if target.secret != "" {
+		mac := hmac.New(sha256.New, []byte(target.secret))
+		mac.Write(body)
+		sig = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+
+	backoffs := []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond}
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			select {
+			case <-s.stopCh:
+				return
+			case <-time.After(wait):
+			}
+		}
+		req, err := http.NewRequest(http.MethodPost, target.url, bytes.NewReader(body))
+		if err != nil {
+			slog.Warn("billing webhook invalid url", "url", target.url, "error", err)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Kloud-Event", eventType)
+		if sig != "" {
+			req.Header.Set("X-Kloud-Signature-256", sig)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return
+			}
+			slog.Warn("billing webhook non-2xx", "url", target.url, "event", eventType, "status", resp.StatusCode, "attempt", attempt+1)
+		} else {
+			slog.Warn("billing webhook delivery failed", "url", target.url, "event", eventType, "attempt", attempt+1, "error", err)
+		}
+	}
+}

@@ -30,6 +30,21 @@ const (
 	AuditSourceS3        = "s3"
 	AuditSourceConsole   = "console"
 	AuditSourceLifecycle = "lifecycle"
+	AuditSourceBilling   = "billing"
+
+	OverageCharge = "charge"
+	OverageWarn   = "warn"
+	OverageBlock  = "block"
+
+	BillingStatusActive    = "active"
+	BillingStatusWarning   = "warning"
+	BillingStatusPastDue   = "past_due"
+	BillingStatusSuspended = "suspended"
+
+	InvoiceStatusOpen    = "open"
+	InvoiceStatusPaid    = "paid"
+	InvoiceStatusOverdue = "overdue"
+	InvoiceStatusVoid    = "void"
 )
 
 // User represents a platform account that can log into the console and own S3 resources.
@@ -366,6 +381,198 @@ type SystemHealth struct {
 	LastLifecycle *LifecycleReport `json:"last_lifecycle,omitempty"`
 	LastGC        *GCReport        `json:"last_gc,omitempty"`
 	LastScrub     *ScrubReport     `json:"last_scrub,omitempty"`
+}
+
+// BillingPlan defines pricing, included allowances, overage rates, and enforcement rules.
+type BillingPlan struct {
+	ID                         uuid.UUID `json:"id"`
+	Slug                       string    `json:"slug"`
+	Name                       string    `json:"name"`
+	Description                string    `json:"description"`
+	Currency                   string    `json:"currency"`
+	MonthlyPriceCents          int64     `json:"monthly_price_cents"`
+	IncludedStorageBytes       int64     `json:"included_storage_bytes"`
+	IncludedEgressBytes        int64     `json:"included_egress_bytes"`
+	IncludedIngressBytes       int64     `json:"included_ingress_bytes"`
+	IncludedClassAOps          int64     `json:"included_class_a_ops"`
+	IncludedClassBOps          int64     `json:"included_class_b_ops"`
+	OverageStorageCentsPerGB   int64     `json:"overage_storage_cents_per_gb"`
+	OverageEgressCentsPerGB    int64     `json:"overage_egress_cents_per_gb"`
+	OverageIngressCentsPerGB   int64     `json:"overage_ingress_cents_per_gb"`
+	OverageClassACentsPer10k   int64     `json:"overage_class_a_cents_per_10k"`
+	OverageClassBCentsPer10k   int64     `json:"overage_class_b_cents_per_10k"`
+	OveragePolicy              string    `json:"overage_policy"`
+	BlockOnOverdue             bool      `json:"block_on_overdue"`
+	GracePeriodDays            int       `json:"grace_period_days"`
+	IsActive                   bool      `json:"is_active"`
+	IsDefault                  bool      `json:"is_default"`
+	CreatedAt                  time.Time `json:"created_at"`
+	UpdatedAt                  time.Time `json:"updated_at"`
+}
+
+// BillingAccount holds a user's billing plan assignment, status, credit balance, and profile.
+type BillingAccount struct {
+	UserID                 uuid.UUID    `json:"user_id"`
+	Username               string       `json:"username,omitempty"`
+	Email                  string       `json:"email,omitempty"`
+	PlanID                 uuid.UUID    `json:"plan_id"`
+	Plan                   *BillingPlan `json:"plan,omitempty"`
+	Status                 string       `json:"status"`
+	CreditBalanceCents     int64        `json:"credit_balance_cents"`
+	BillingEmail           string       `json:"billing_email"`
+	TaxID                  string       `json:"tax_id"`
+	CompanyName            string       `json:"company_name"`
+	AlertThresholdPct      int          `json:"alert_threshold_pct"`
+	CustomOveragePolicy    string       `json:"custom_overage_policy"`
+	EffectiveOveragePolicy string       `json:"effective_overage_policy,omitempty"`
+	LastWarningPeriod      string       `json:"last_warning_period,omitempty"`
+	LastExceededPeriod     string       `json:"last_exceeded_period,omitempty"`
+	UpdatedAt              time.Time    `json:"updated_at"`
+}
+
+// UsageDaily captures daily usage metrics for a user and bucket.
+type UsageDaily struct {
+	Day              string     `json:"day"`
+	UserID           uuid.UUID  `json:"user_id"`
+	BucketID         *uuid.UUID `json:"bucket_id,omitempty"`
+	BucketName       string     `json:"bucket_name"`
+	StorageByteHours int64      `json:"storage_byte_hours"`
+	StorageSamples   int        `json:"storage_samples"`
+	PeakStorageBytes int64      `json:"peak_storage_bytes"`
+	EgressBytes      int64      `json:"egress_bytes"`
+	IngressBytes     int64      `json:"ingress_bytes"`
+	ClassAOps        int64      `json:"class_a_ops"`
+	ClassBOps        int64      `json:"class_b_ops"`
+}
+
+// UsageBucketBreakdown aggregates period usage per bucket.
+type UsageBucketBreakdown struct {
+	BucketName       string `json:"bucket_name"`
+	StorageByteHours int64  `json:"storage_byte_hours"`
+	PeakStorageBytes int64  `json:"peak_storage_bytes"`
+	EgressBytes      int64  `json:"egress_bytes"`
+	IngressBytes     int64  `json:"ingress_bytes"`
+	ClassAOps        int64  `json:"class_a_ops"`
+	ClassBOps        int64  `json:"class_b_ops"`
+}
+
+// UsageSummary aggregates usage across a billing period for a user.
+type UsageSummary struct {
+	PeriodStart          string                 `json:"period_start"`
+	PeriodEnd            string                 `json:"period_end"`
+	CurrentStorageBytes  int64                  `json:"current_storage_bytes"`
+	StorageByteHours     int64                  `json:"storage_byte_hours"`
+	StorageGBMonths      float64                `json:"storage_gb_months"`
+	PeakStorageBytes     int64                  `json:"peak_storage_bytes"`
+	EgressBytes          int64                  `json:"egress_bytes"`
+	IngressBytes         int64                  `json:"ingress_bytes"`
+	ClassAOps            int64                  `json:"class_a_ops"`
+	ClassBOps            int64                  `json:"class_b_ops"`
+	Daily                []UsageDaily           `json:"daily"`
+	Buckets              []UsageBucketBreakdown `json:"buckets"`
+}
+
+// InvoiceLineItem describes one line in an invoice or live billing estimate.
+type InvoiceLineItem struct {
+	Code            string  `json:"code"`
+	Description     string  `json:"description"`
+	Quantity        float64 `json:"quantity"`
+	Unit            string  `json:"unit"`
+	UnitPriceCents  int64   `json:"unit_price_cents"`
+	AmountCents     int64   `json:"amount_cents"`
+}
+
+// BillingEstimate holds the live calculated charges and allowance utilization for a period.
+type BillingEstimate struct {
+	PeriodStart          string            `json:"period_start"`
+	PeriodEnd            string            `json:"period_end"`
+	Currency             string            `json:"currency"`
+	BaseCents            int64             `json:"base_cents"`
+	StorageOverageCents  int64             `json:"storage_overage_cents"`
+	EgressOverageCents   int64             `json:"egress_overage_cents"`
+	IngressOverageCents  int64             `json:"ingress_overage_cents"`
+	RequestsOverageCents int64             `json:"requests_overage_cents"`
+	SubtotalCents        int64             `json:"subtotal_cents"`
+	CreditsAppliedCents  int64             `json:"credits_applied_cents"`
+	TotalCents           int64             `json:"total_cents"`
+	EffectivePolicy      string            `json:"effective_policy"`
+	StorageGBMonths      float64           `json:"storage_gb_months"`
+	StoragePct           float64           `json:"storage_pct"`
+	EgressPct            float64           `json:"egress_pct"`
+	IngressPct           float64           `json:"ingress_pct"`
+	ClassAPct            float64           `json:"class_a_pct"`
+	ClassBPct            float64           `json:"class_b_pct"`
+	Items                []InvoiceLineItem `json:"items"`
+}
+
+// BillingInvoice represents a generated monthly invoice.
+type BillingInvoice struct {
+	ID                   uuid.UUID       `json:"id"`
+	InvoiceNumber        string          `json:"invoice_number"`
+	UserID               uuid.UUID       `json:"user_id"`
+	Username             string          `json:"username,omitempty"`
+	Email                string          `json:"email,omitempty"`
+	BillingEmail         string          `json:"billing_email,omitempty"`
+	CompanyName          string          `json:"company_name,omitempty"`
+	TaxID                string          `json:"tax_id,omitempty"`
+	PlanID               *uuid.UUID      `json:"plan_id,omitempty"`
+	PlanName             string          `json:"plan_name"`
+	PeriodStart          string          `json:"period_start"`
+	PeriodEnd            string          `json:"period_end"`
+	Currency             string          `json:"currency"`
+	BaseCents            int64           `json:"base_cents"`
+	StorageOverageCents  int64           `json:"storage_overage_cents"`
+	EgressOverageCents   int64           `json:"egress_overage_cents"`
+	IngressOverageCents  int64           `json:"ingress_overage_cents"`
+	RequestsOverageCents int64           `json:"requests_overage_cents"`
+	CreditsAppliedCents  int64           `json:"credits_applied_cents"`
+	SubtotalCents        int64           `json:"subtotal_cents"`
+	TotalCents           int64           `json:"total_cents"`
+	UsageSummaryJSON     json.RawMessage `json:"usage_summary_json,omitempty"`
+	Status               string          `json:"status"`
+	DueAt                time.Time       `json:"due_at"`
+	PaidAt               *time.Time      `json:"paid_at,omitempty"`
+	PaymentMethod        string          `json:"payment_method,omitempty"`
+	PaymentRef           string          `json:"payment_ref,omitempty"`
+	Notes                string          `json:"notes,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+}
+
+// BillingCreditEntry records a credit balance adjustment in the ledger.
+type BillingCreditEntry struct {
+	ID                uuid.UUID  `json:"id"`
+	UserID            uuid.UUID  `json:"user_id"`
+	AmountCents       int64      `json:"amount_cents"`
+	BalanceAfterCents int64      `json:"balance_after_cents"`
+	Reason            string     `json:"reason"`
+	InvoiceID         *uuid.UUID `json:"invoice_id,omitempty"`
+	CreatedBy         *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// BillingWebhook defines an HMAC-signed webhook endpoint for billing lifecycle events.
+type BillingWebhook struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	URL       string    `json:"url"`
+	SecretEnc string    `json:"-"`
+	HasSecret bool      `json:"has_secret"`
+	Events    []string  `json:"events"`
+	IsActive  bool      `json:"is_active"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// BillingOverviewAdmin summarizes platform-wide billing metrics for admins.
+type BillingOverviewAdmin struct {
+	Accounts       int64 `json:"accounts"`
+	ActiveAccounts int64 `json:"active_accounts"`
+	PastDueCount   int64 `json:"past_due_count"`
+	SuspendedCount int64 `json:"suspended_count"`
+	OpenInvoices   int64 `json:"open_invoices"`
+	OpenCents      int64 `json:"open_cents"`
+	OverdueCount   int64 `json:"overdue_count"`
+	OverdueCents   int64 `json:"overdue_cents"`
+	PaidMonthCents int64 `json:"paid_month_cents"`
 }
 
 // QuotedETag wraps a raw ETag in double quotes as required by HTTP and S3 XML responses.

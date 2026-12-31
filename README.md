@@ -28,8 +28,9 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 
 ## Painel Web (Console)
 
-- **Modo Escuro / Claro** (grafite + azul celeste) persistido em `localStorage`
+- **Modo Escuro / Claro** (**Obsidian Carbon `#111111` + Mineral Teal** por padrão, com tema claro equivalente) persistido em `localStorage`
 - **Atalhos de teclado** no explorador: `/` (busca), `u` (upload), `n` (nova pasta), `g` (alternar Lista/Grade), `Esc` (fechar modal/painel)
+- **Uso & Cobrança (BRL)** com 4 abas: **Visão Geral & Uso** (KPIs, medidores de franquia, gráfico diário egress/ingress, quebra por bucket, estimativa detalhada, exportação CSV e perfil fiscal), **Faturas & Créditos** (fatura HTML imprimível, exportação CSV e extrato/ledger de créditos), **Planos** (comparação e CRUD admin com política `charge`/`warn`/`block`) e **Contas & Webhooks** (admin: alteração de plano/status, créditos, geração/baixa/cancelamento de faturas, snapshot manual e webhooks HMAC-SHA256)
 - **Buckets** com badges de visibilidade, versionamento, **SSE-S3 AES256**, **zstd** e **Object Lock**
 - **Explorador** com breadcrumbs, **Visualização em Lista ou Grade** com **miniaturas JPEG reais** (`/objects/thumbnail`), **upload de pastas** (`webkitdirectory` e drag-and-drop recursivo), busca por chave, seleção múltipla (**Baixar ZIP** / **Excluir em lote**), **Mover / Renomear** e fila de uploads com auto-fechamento
 - **Painel lateral do objeto** com preview inline (imagem, **vídeo/áudio HTML5 com seek via Range 206**, texto/código, JSON, PDF), economia de **compressão `zstd`**, **Object Lock / Retenção / Legal Hold**, **editor de Metadados & Content-Type**, **editor de Tags**, **criação de Link Curto (`/s/<slug>`)**, **Presigned URLs** (`GET`/`PUT`) e histórico de versões com restauração
@@ -37,8 +38,15 @@ Servidor de armazenamento de objetos em nuvem compatível com a **API Amazon S3*
 - **Aba Compartilhamentos**: gerenciamento central de links curtos (`/s/<slug>`) com status de senha, downloads e revogação
 - **Chaves de Acesso S3**: criação de chaves **com escopo** (permissões, buckets permitidos, prefixo, expiração) e exibição de badges de escopo
 - **Segurança 2FA (TOTP)** no rodapé da barra lateral + suporte a **SSO / OIDC** na tela de login
-- **Monitoramento** (admin): capacidade do disco, `/metrics`, **Verificar Integridade (Scrub)**, **Lifecycle**, **Garbage Collector** e **Trilha de Auditoria** filtrável
+- **Monitoramento** (admin): capacidade do disco, `/metrics`, **Verificar Integridade (Scrub)**, **Lifecycle**, **Garbage Collector** e **Trilha de Auditoria** filtrável (incl. origem `billing`)
 - **Guia S3 / CLI** pronto para AWS CLI, Go, Python (`boto3`), Node.js e `rclone`
+
+## Sistema de Cobrança e Uso (BRL)
+
+- **Modelo híbrido**: planos mensais (`Gratuito`, `Pro` e `Enterprise` criados via seed idempotente) com franquias incluídas (armazenamento em GiB-mês, egress, ingress, requisições Classe A e Classe B) e cobrança opcional de excedentes em centavos BRL.
+- **Políticas configuráveis por plano ou conta**: `charge` (cobra excedente na fatura), `warn` (emite alerta `billing.limit.warning` / `billing.limit.exceeded` e marca conta como `warning`) ou `block` (retorna HTTP `402` nas operações bloqueadas, preservando `ListBuckets` e `Delete*` para liberar espaço).
+- **Inadimplência e carência**: faturas `open` vencidas viram `overdue`; após `grace_period_days` em planos com `block_on_overdue=true`, a conta é marcada `suspended` (`402 PaymentRequired`) e reativada automaticamente após baixa manual ou cancelamento.
+- **Webhooks de cobrança HMAC-SHA256**: eventos `billing.invoice.created`, `billing.invoice.paid`, `billing.invoice.overdue`, `billing.limit.warning`, `billing.limit.exceeded` e `billing.account.suspended` assinados em `X-Kloud-Signature-256`, configuráveis no console admin (criptografados com `KLOUD_ENCRYPTION_KEY`) ou via variáveis de ambiente.
 
 ## CLI Administrativo (`kloud admin`)
 
@@ -50,8 +58,10 @@ kloud admin create-key --user admin --name ci-readonly --buckets backups --prefi
 kloud admin rotate-key --old-key "$OLD_KEY" --new-key "$NEW_KEY"
 kloud admin gc
 kloud admin lifecycle
-kloud admin scrub          # retorna exit code 2 se detectar blob corrompido ou ausente
-kloud admin export-config  # exporta buckets e regras de replicação (sem segredos) em JSON
+kloud admin scrub                               # retorna exit code 2 se detectar blob corrompido ou ausente
+kloud admin billing-snapshot [--hours 1.0]      # registra amostra de armazenamento em usage_daily
+kloud admin billing-generate [--month YYYY-MM] [--user <id>]
+kloud admin export-config                       # exporta buckets e regras de replicação (sem segredos) em JSON
 ```
 
 ## Início Rápido com Docker Compose
@@ -92,7 +102,7 @@ docker compose up --build -d
 | `KLOUD_REGION` | `us-east-1` | Região padrão |
 | `KLOUD_DATABASE_URL` | `postgres://kloud:kloud@localhost:5432/kloud?sslmode=disable` | String de conexão PostgreSQL |
 | `KLOUD_DATA_DIR` | `./data` | Diretório local para armazenamento dos blobs |
-| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (chaves, DEKs, TOTP e replicação) |
+| `KLOUD_ENCRYPTION_KEY` | *(dev fallback)* | Chave mestre para AES-256-GCM (chaves, DEKs, TOTP, replicação e webhooks de cobrança) |
 | `KLOUD_DEFAULT_SSE` | `""` | Criptografia padrão de novos objetos (`""` ou `"AES256"`) |
 | `KLOUD_DEFAULT_COMPRESSION` | `""` | Compressão padrão de novos objetos (`""` ou `"zstd"`) |
 | `KLOUD_DEDUP_ENABLED` | `false` | Deduplicação segura por SHA-256 para objetos não criptografados |
@@ -116,6 +126,12 @@ docker compose up --build -d
 | `KLOUD_OIDC_CLIENT_SECRET` | `""` | Client Secret OIDC |
 | `KLOUD_OIDC_REDIRECT_URL` | `""` | Redirect URL explícito (opcional) |
 | `KLOUD_OIDC_PROVIDER_NAME` | `SSO` | Rótulo exibido no botão de login SSO |
+| `KLOUD_BILLING_CURRENCY` | `BRL` | Moeda padrão de cobrança |
+| `KLOUD_BILLING_DUE_DAYS` | `10` | Prazo de vencimento das faturas geradas (dias) |
+| `KLOUD_USAGE_SNAPSHOT_INTERVAL` | `1h` | Intervalo de amostragem de armazenamento (`storage_byte_hours`) |
+| `KLOUD_BILLING_CHECK_INTERVAL` | `1h` | Intervalo de verificação de inadimplência e fechamento mensal |
+| `KLOUD_BILLING_WEBHOOK_URL` | `""` | Endpoint global opcional para webhooks de cobrança |
+| `KLOUD_BILLING_WEBHOOK_SECRET` | `""` | Segredo HMAC-SHA256 do webhook global |
 | `KLOUD_COOKIE_SECURE` | `false` | Defina `true` quando servido atrás de HTTPS |
 | `KLOUD_CORS_ALLOWED_ORIGINS` | `*` | Origens CORS fallback na API S3 |
 | `KLOUD_MAX_UPLOAD_SIZE` | `5368709120` | Limite máximo de upload por objeto/parte (bytes) |

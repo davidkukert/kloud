@@ -20,6 +20,14 @@ export function formatBytes(bytes) {
   return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[i]}`;
 }
 
+export function formatBRL(cents) {
+  const n = Number(cents) || 0;
+  return new Intl.NumberFormat('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  }).format(n / 100);
+}
+
 export function formatDate(iso) {
   if (!iso) return '—';
   try {

@@ -207,6 +207,9 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		s.svc.Replicator.NotifyPut(bucket, res.Version.Key)
 	}
 
+	if sw, ok := w.(*statusResponseWriter); ok {
+		sw.ingressBytes = res.Version.Size
+	}
 	w.Header().Set("ETag", model.QuotedETag(res.Version.ETag))
 	if sseAlgo != "" {
 		w.Header().Set("x-amz-server-side-encryption", sseAlgo)

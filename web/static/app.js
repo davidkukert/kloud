@@ -2,6 +2,7 @@ import { apiRequest, uploadFileWithProgress } from './api.js';
 import {
   escapeHtml,
   formatBytes,
+  formatBRL,
   formatDate,
   baseName,
   isValidBucketName,
@@ -22,7 +23,9 @@ const state = {
   consolePublicURL: window.location.origin,
   region: 'us-east-1',
   websiteDomain: '',
-  view: 'buckets', // buckets | explorer | shares | keys | users | monitoring | guide
+  view: 'buckets', // buckets | explorer | billing | shares | keys | users | monitoring | guide
+  billingTab: 'overview', // overview | invoices | plans | admin
+  billingMonth: new Date().toISOString().slice(0, 7),
   viewMode: localStorage.getItem('kloud-view-mode') || 'list', // list | grid
   currentBucket: null,
   prefix: '',
@@ -412,6 +415,8 @@ function navigate(view, opts = {}) {
     if (opts.prefix !== undefined) state.prefix = opts.prefix;
     state.selectedKeys.clear();
     renderExplorerView();
+  } else if (view === 'billing') {
+    renderBillingView();
   } else if (view === 'shares') {
     renderSharesView();
   } else if (view === 'keys') {
@@ -3024,6 +3029,7 @@ async function renderMonitoringView() {
               <option value="s3" ${state.auditFilter.source === 's3' ? 'selected' : ''}>S3 API</option>
               <option value="console" ${state.auditFilter.source === 'console' ? 'selected' : ''}>Console</option>
               <option value="lifecycle" ${state.auditFilter.source === 'lifecycle' ? 'selected' : ''}>Lifecycle</option>
+              <option value="billing" ${state.auditFilter.source === 'billing' ? 'selected' : ''}>Cobrança</option>
             </select>
             <input id="audit-bucket" type="text" class="search-input" style="min-width:140px;" placeholder="Bucket" value="${escapeHtml(state.auditFilter.bucket)}" />
             <input id="audit-action" type="text" class="search-input" style="min-width:140px;" placeholder="Ação" value="${escapeHtml(state.auditFilter.action)}" />
@@ -3159,6 +3165,884 @@ force_path_style = true`,
       const idx = Number(btn.dataset.copySnippet);
       await copyText(snippets[idx].code);
       showToast(`${snippets[idx].title} copiado`);
+    });
+  });
+}
+
+/* ==================== BILLING & USAGE ==================== */
+
+function billingStatusLabel(st) {
+  const map = {
+    active: 'Ativa',
+    warning: 'Alerta',
+    past_due: 'Em atraso',
+    suspended: 'Suspensa',
+    paid: 'Paga',
+    open: 'Em aberto',
+    overdue: 'Vencida',
+    void: 'Cancelada',
+  };
+  return map[st] || st || '—';
+}
+
+function overagePolicyLabel(p) {
+  if (p === 'charge') return 'Cobrar excedente';
+  if (p === 'warn') return 'Apenas alertar';
+  if (p === 'block') return 'Bloquear no limite';
+  return 'Padrão do plano';
+}
+
+function renderStatusPill(status) {
+  const safe = escapeHtml(status || 'active');
+  return `<span class="status-pill status-pill-${safe}">${escapeHtml(billingStatusLabel(status))}</span>`;
+}
+
+function renderProgressMeter(label, usedText, limitText, pct, threshold = 80) {
+  const val = Math.max(0, Number(pct) || 0);
+  const clamped = Math.min(100, val);
+  let cls = '';
+  if (val >= 100) cls = 'danger';
+  else if (val >= threshold) cls = 'warn';
+  return `
+    <div class="progress-meter">
+      <div class="progress-meter-head">
+        <span>${escapeHtml(label)}</span>
+        <strong>${escapeHtml(usedText)} / ${escapeHtml(limitText)} (${val.toFixed(val >= 10 ? 0 : 1)}%)</strong>
+      </div>
+      <div class="progress-meter-bar">
+        <div class="progress-meter-fill ${cls}" style="width:${clamped}%;"></div>
+      </div>
+    </div>
+  `;
+}
+
+async function renderBillingView() {
+  const isAdmin = state.user?.role === 'admin';
+  if (state.billingTab === 'admin' && !isAdmin) {
+    state.billingTab = 'overview';
+  }
+  setTopbar(
+    'Uso & Cobrança',
+    `<button id="btn-billing-refresh" type="button" class="btn btn-secondary btn-sm">Atualizar</button>`
+  );
+  el('btn-billing-refresh').addEventListener('click', () => renderBillingView());
+
+  const main = el('main-content');
+  const tabsHtml = `
+    <div class="billing-tabs">
+      <button id="btab-overview" type="button" class="tab-btn ${state.billingTab === 'overview' ? 'active' : ''}" data-btab="overview">Visão Geral &amp; Uso</button>
+      <button id="btab-invoices" type="button" class="tab-btn ${state.billingTab === 'invoices' ? 'active' : ''}" data-btab="invoices">Faturas &amp; Créditos</button>
+      <button id="btab-plans" type="button" class="tab-btn ${state.billingTab === 'plans' ? 'active' : ''}" data-btab="plans">Planos</button>
+      ${isAdmin ? `<button id="btab-admin" type="button" class="tab-btn ${state.billingTab === 'admin' ? 'active' : ''}" data-btab="admin">Contas &amp; Webhooks</button>` : ''}
+    </div>
+    <div id="billing-tab-content"><div class="empty-state"><p>Carregando dados de cobrança...</p></div></div>
+  `;
+  main.innerHTML = tabsHtml;
+
+  main.querySelectorAll('[data-btab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.billingTab = btn.dataset.btab;
+      renderBillingView();
+    });
+  });
+
+  const target = el('billing-tab-content');
+  try {
+    if (state.billingTab === 'overview') {
+      await renderBillingOverviewTab(target);
+    } else if (state.billingTab === 'invoices') {
+      await renderBillingInvoicesTab(target);
+    } else if (state.billingTab === 'plans') {
+      await renderBillingPlansTab(target, isAdmin);
+    } else if (state.billingTab === 'admin' && isAdmin) {
+      await renderBillingAdminTab(target);
+    }
+  } catch (err) {
+    target.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message || 'Erro ao carregar cobrança')}</div>`;
+  }
+}
+
+async function renderBillingOverviewTab(container) {
+  const monthParam = state.billingMonth ? `?month=${encodeURIComponent(state.billingMonth)}` : '';
+  const data = await apiRequest(`/api/v1/billing/summary${monthParam}`);
+  const acct = data.account || {};
+  const plan = data.plan || acct.plan || {};
+  const usage = data.usage || {};
+  const est = data.estimate || {};
+  const daily = usage.daily || [];
+  const buckets = usage.buckets || [];
+  const items = est.items || [];
+  const threshold = Number(acct.alert_threshold_pct) || 80;
+
+  const maxTraffic = daily.reduce((acc, d) => Math.max(acc, Number(d.egress_bytes) || 0, Number(d.ingress_bytes) || 0), 0) || 1;
+  const chartHtml = daily.length === 0
+    ? `<div class="empty-state" style="padding:24px;"><p>Sem tráfego registrado neste período ainda.</p></div>`
+    : `<div class="usage-chart">${daily.map((d) => {
+        const eg = Number(d.egress_bytes) || 0;
+        const ig = Number(d.ingress_bytes) || 0;
+        const egPct = Math.max(eg > 0 ? 6 : 1, Math.round((eg / maxTraffic) * 100));
+        const igPct = Math.max(ig > 0 ? 6 : 1, Math.round((ig / maxTraffic) * 100));
+        const label = (d.day || '').slice(8, 10) + '/' + (d.day || '').slice(5, 7);
+        const title = `${d.day} · Egress: ${formatBytes(eg)} · Ingress: ${formatBytes(ig)} · A: ${d.class_a_ops} · B: ${d.class_b_ops}`;
+        return `<div class="usage-bar-col" title="${escapeHtml(title)}">
+          <div class="usage-bar-track">
+            <div class="usage-bar" style="height:${egPct}%;"></div>
+            <div class="usage-bar ingress" style="height:${igPct}%;"></div>
+          </div>
+          <span class="usage-bar-label">${escapeHtml(label)}</span>
+        </div>`;
+      }).join('')}</div>`;
+
+  const limitOrInf = (v, fn) => (Number(v) > 0 ? fn(v) : 'Ilimitado');
+  const fmtOps = (v) => Number(v || 0).toLocaleString('pt-BR');
+
+  container.innerHTML = `
+    <div class="billing-header-bar">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span class="billing-section-title">Período:</span>
+        <input id="billing-month-input" type="month" class="input" style="width:170px;" value="${escapeHtml(state.billingMonth)}" />
+        ${renderStatusPill(acct.status)}
+        <span class="badge badge-accent">${escapeHtml(plan.name || '—')} · ${escapeHtml(overagePolicyLabel(est.effective_policy || plan.overage_policy))}</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/usage.csv${monthParam}">Exportar uso CSV</a>
+      </div>
+    </div>
+
+    <div class="stats-strip" style="margin-bottom:16px;">
+      <div class="stat-tile">
+        <span class="stat-label">Armazenamento atual</span>
+        <strong class="stat-value">${escapeHtml(formatBytes(usage.current_storage_bytes || 0))}</strong>
+        <span class="stat-sub">${(Number(usage.storage_gb_months) || 0).toFixed(3)} GiB-mês · Pico ${escapeHtml(formatBytes(usage.peak_storage_bytes || 0))}</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Saída (Egress) / Entrada</span>
+        <strong class="stat-value">${escapeHtml(formatBytes(usage.egress_bytes || 0))}</strong>
+        <span class="stat-sub">Ingress: ${escapeHtml(formatBytes(usage.ingress_bytes || 0))}</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Requisições Classe A / B</span>
+        <strong class="stat-value">${escapeHtml(fmtOps(usage.class_a_ops))}</strong>
+        <span class="stat-sub">Classe B (leitura): ${escapeHtml(fmtOps(usage.class_b_ops))}</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Estimativa do mês</span>
+        <strong class="stat-value">${escapeHtml(formatBRL(est.total_cents || 0))}</strong>
+        <span class="stat-sub">Créditos: ${escapeHtml(formatBRL(acct.credit_balance_cents || 0))}</span>
+      </div>
+    </div>
+
+    <div class="billing-two-col">
+      <section class="panel billing-panel-pad">
+        <div class="billing-header-bar">
+          <span class="billing-section-title">Consumo vs. Franquia do Plano</span>
+        </div>
+        <div class="form-stack">
+          ${renderProgressMeter('Armazenamento', `${(Number(est.storage_gb_months) || 0).toFixed(2)} GiB-mês`, limitOrInf(plan.included_storage_bytes, formatBytes), est.storage_pct, threshold)}
+          ${renderProgressMeter('Saída (Egress)', formatBytes(usage.egress_bytes || 0), limitOrInf(plan.included_egress_bytes, formatBytes), est.egress_pct, threshold)}
+          ${Number(plan.included_ingress_bytes) > 0 ? renderProgressMeter('Entrada (Ingress)', formatBytes(usage.ingress_bytes || 0), formatBytes(plan.included_ingress_bytes), est.ingress_pct, threshold) : ''}
+          ${renderProgressMeter('Requisições Classe A', fmtOps(usage.class_a_ops), limitOrInf(plan.included_class_a_ops, fmtOps), est.class_a_pct, threshold)}
+          ${renderProgressMeter('Requisições Classe B', fmtOps(usage.class_b_ops), limitOrInf(plan.included_class_b_ops, fmtOps), est.class_b_pct, threshold)}
+        </div>
+      </section>
+
+      <section class="panel billing-panel-pad">
+        <div class="billing-header-bar">
+          <span class="billing-section-title">Tráfego Diário</span>
+          <div class="billing-legend">
+            <span><i class="billing-legend-dot"></i>Egress</span>
+            <span><i class="billing-legend-dot ingress"></i>Ingress</span>
+          </div>
+        </div>
+        ${chartHtml}
+      </section>
+    </div>
+
+    <div class="billing-two-col">
+      <section class="panel">
+        <div class="panel-toolbar">
+          <strong class="billing-section-title">Estimativa Detalhada (${escapeHtml(usage.period_start || '')} a ${escapeHtml(usage.period_end || '')})</strong>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Item</th><th style="text-align:right;">Qtd</th><th style="text-align:right;">Total</th></tr>
+            </thead>
+            <tbody>
+              ${items.map((it) => `<tr>
+                <td>${escapeHtml(it.description)}</td>
+                <td style="text-align:right;font-family:var(--font-mono);font-size:12px;">${Number.isInteger(it.quantity) ? it.quantity : Number(it.quantity).toFixed(2)} ${escapeHtml(it.unit)}</td>
+                <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(it.amount_cents))}</td>
+              </tr>`).join('')}
+              <tr>
+                <td><strong>Total estimado</strong></td>
+                <td></td>
+                <td style="text-align:right;font-family:var(--font-mono);"><strong>${escapeHtml(formatBRL(est.total_cents || 0))}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-toolbar">
+          <strong class="billing-section-title">Consumo por Bucket</strong>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Bucket</th><th style="text-align:right;">Egress</th><th style="text-align:right;">Ingress</th><th style="text-align:right;">A / B</th></tr>
+            </thead>
+            <tbody>
+              ${buckets.length === 0
+                ? `<tr><td colspan="4" class="mono-subtle" style="text-align:center;padding:18px;">Nenhum bucket com uso no período.</td></tr>`
+                : buckets.map((b) => `<tr>
+                  <td><code>${escapeHtml(b.bucket_name)}</code></td>
+                  <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBytes(b.egress_bytes))}</td>
+                  <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBytes(b.ingress_bytes))}</td>
+                  <td style="text-align:right;font-family:var(--font-mono);">${fmtOps(b.class_a_ops)} / ${fmtOps(b.class_b_ops)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel billing-panel-pad">
+      <div class="billing-header-bar">
+        <span class="billing-section-title">Dados de Faturamento &amp; Alerta</span>
+      </div>
+      <form id="billing-profile-form" class="form-stack">
+        <div class="billing-form-grid">
+          <label class="field">
+            <span class="field-label">E-mail de cobrança</span>
+            <input id="bp-email" type="email" class="input" value="${escapeHtml(acct.billing_email || '')}" placeholder="financeiro@empresa.com" />
+          </label>
+          <label class="field">
+            <span class="field-label">Razão social / Nome</span>
+            <input id="bp-company" type="text" class="input" value="${escapeHtml(acct.company_name || '')}" placeholder="Minha Empresa Ltda" />
+          </label>
+          <label class="field">
+            <span class="field-label">CPF / CNPJ</span>
+            <input id="bp-tax" type="text" class="input" value="${escapeHtml(acct.tax_id || '')}" placeholder="00.000.000/0001-00" />
+          </label>
+          <label class="field">
+            <span class="field-label">Alerta de consumo (%)</span>
+            <input id="bp-threshold" type="number" min="10" max="100" class="input" value="${threshold}" />
+          </label>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button id="btn-save-billing-profile" type="submit" class="btn btn-primary btn-sm">Salvar dados de cobrança</button>
+        </div>
+      </form>
+    </section>
+  `;
+
+  el('billing-month-input').addEventListener('change', (e) => {
+    state.billingMonth = e.target.value;
+    renderBillingView();
+  });
+
+  el('billing-profile-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/v1/billing/profile', {
+        method: 'PATCH',
+        body: {
+          billing_email: el('bp-email').value.trim(),
+          company_name: el('bp-company').value.trim(),
+          tax_id: el('bp-tax').value.trim(),
+          alert_threshold_pct: Number(el('bp-threshold').value) || 80,
+        },
+      });
+      showToast('Dados de cobrança salvos');
+      renderBillingView();
+    } catch (err) {
+      showToast(err.message || 'Falha ao salvar dados', 'error');
+    }
+  });
+}
+
+async function renderBillingInvoicesTab(container) {
+  const [invRes, credRes] = await Promise.all([
+    apiRequest('/api/v1/billing/invoices'),
+    apiRequest('/api/v1/billing/credits'),
+  ]);
+  const invoices = invRes.invoices || [];
+  const credits = credRes.credits || [];
+
+  container.innerHTML = `
+    <section class="panel" style="margin-bottom:16px;">
+      <div class="panel-toolbar">
+        <strong class="billing-section-title">Minhas Faturas</strong>
+        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/invoices.csv">Exportar CSV</a>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Número</th>
+              <th>Período</th>
+              <th>Plano</th>
+              <th>Status</th>
+              <th style="text-align:right;">Total</th>
+              <th>Vencimento</th>
+              <th style="text-align:right;">Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${invoices.length === 0
+              ? `<tr><td colspan="7" class="mono-subtle" style="text-align:center;padding:20px;">Nenhuma fatura gerada até o momento.</td></tr>`
+              : invoices.map((inv) => `<tr>
+                <td><code>${escapeHtml(inv.invoice_number)}</code></td>
+                <td>${escapeHtml(inv.period_start)} a ${escapeHtml(inv.period_end)}</td>
+                <td>${escapeHtml(inv.plan_name)}</td>
+                <td>${renderStatusPill(inv.status)}</td>
+                <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(inv.total_cents))}</td>
+                <td>${escapeHtml(formatDate(inv.due_at))}</td>
+                <td style="text-align:right;">
+                  <a class="btn btn-secondary btn-sm" style="text-decoration:none;" target="_blank" rel="noopener" href="/api/v1/billing/invoices/${encodeURIComponent(inv.id)}/html">Ver HTML</a>
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-toolbar">
+        <strong class="billing-section-title">Extrato de Créditos (Ledger)</strong>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Data</th>
+              <th>Descrição</th>
+              <th style="text-align:right;">Valor</th>
+              <th style="text-align:right;">Saldo após</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${credits.length === 0
+              ? `<tr><td colspan="4" class="mono-subtle" style="text-align:center;padding:20px;">Nenhuma movimentação de créditos.</td></tr>`
+              : credits.map((c) => `<tr>
+                <td>${escapeHtml(formatDate(c.created_at))}</td>
+                <td>${escapeHtml(c.reason)}</td>
+                <td style="text-align:right;font-family:var(--font-mono);color:${c.amount_cents >= 0 ? 'var(--success)' : 'var(--danger)'};">${c.amount_cents >= 0 ? '+' : ''}${escapeHtml(formatBRL(c.amount_cents))}</td>
+                <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(c.balance_after_cents))}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+async function renderBillingPlansTab(container, isAdmin) {
+  const [summary, plansRes] = await Promise.all([
+    apiRequest('/api/v1/billing/summary'),
+    apiRequest(isAdmin ? '/api/v1/admin/billing/plans' : '/api/v1/billing/plans'),
+  ]);
+  const currentPlanID = summary.plan?.id || summary.account?.plan_id || '';
+  const plans = plansRes.plans || [];
+  const limitText = (v, fmt) => (Number(v) > 0 ? fmt(v) : 'Ilimitado');
+  const fmtOps = (v) => Number(v || 0).toLocaleString('pt-BR');
+
+  container.innerHTML = `
+    <div class="billing-header-bar">
+      <span class="billing-section-title">Planos Disponíveis (BRL)</span>
+      ${isAdmin ? `<button id="btn-new-plan" type="button" class="btn btn-primary btn-sm">Novo plano</button>` : ''}
+    </div>
+    <div class="plan-grid">
+      ${plans.map((p) => `
+        <article class="plan-card ${p.id === currentPlanID ? 'current' : ''}">
+          <div class="plan-card-head">
+            <div>
+              <div class="plan-card-name">${escapeHtml(p.name)}</div>
+              <div class="plan-card-desc">${escapeHtml(p.description || '')}</div>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+              ${p.id === currentPlanID ? `<span class="status-pill status-pill-active">Atual</span>` : ''}
+              ${p.is_default ? `<span class="badge badge-neutral">Padrão</span>` : ''}
+              ${!p.is_active ? `<span class="status-pill status-pill-void">Inativo</span>` : ''}
+            </div>
+          </div>
+          <div class="plan-card-price">${escapeHtml(formatBRL(p.monthly_price_cents))}<span>/mês</span></div>
+          <ul class="plan-card-specs">
+            <li><span>Armazenamento incluso</span><strong>${escapeHtml(limitText(p.included_storage_bytes, formatBytes))}</strong></li>
+            <li><span>Egress incluso</span><strong>${escapeHtml(limitText(p.included_egress_bytes, formatBytes))}</strong></li>
+            <li><span>Classe A inclusas</span><strong>${escapeHtml(limitText(p.included_class_a_ops, fmtOps))}</strong></li>
+            <li><span>Classe B inclusas</span><strong>${escapeHtml(limitText(p.included_class_b_ops, fmtOps))}</strong></li>
+            <li><span>Exced. storage / GiB</span><strong>${escapeHtml(formatBRL(p.overage_storage_cents_per_gb))}</strong></li>
+            <li><span>Exced. egress / GiB</span><strong>${escapeHtml(formatBRL(p.overage_egress_cents_per_gb))}</strong></li>
+            <li><span>Política de excedente</span><strong>${escapeHtml(overagePolicyLabel(p.overage_policy))}</strong></li>
+            <li><span>Carência inadimplência</span><strong>${p.grace_period_days}d (${p.block_on_overdue ? 'bloqueia' : 'não bloqueia'})</strong></li>
+          </ul>
+          ${isAdmin ? `<div class="plan-card-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-plan="${escapeHtml(p.id)}">Editar</button>
+            <button type="button" class="btn btn-danger btn-sm" data-delete-plan="${escapeHtml(p.id)}">Excluir</button>
+          </div>` : ''}
+        </article>
+      `).join('')}
+    </div>
+  `;
+
+  if (!isAdmin) return;
+  el('btn-new-plan').addEventListener('click', () => openPlanModal(null));
+  container.querySelectorAll('[data-edit-plan]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = plans.find((x) => x.id === btn.dataset.editPlan);
+      if (p) openPlanModal(p);
+    });
+  });
+  container.querySelectorAll('[data-delete-plan]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.deletePlan;
+      if (!confirm('Deseja excluir este plano?')) return;
+      try {
+        await apiRequest(`/api/v1/admin/billing/plans/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast('Plano excluído');
+        renderBillingView();
+      } catch (err) {
+        showToast(err.message || 'Falha ao excluir plano', 'error');
+      }
+    });
+  });
+}
+
+function openPlanModal(plan) {
+  const isEdit = !!plan;
+  const gbOf = (bytes) => Math.round((Number(bytes) || 0) / GB);
+  openModal(isEdit ? `Editar Plano — ${plan.name}` : 'Novo Plano de Cobrança', `
+    <div id="plan-err" class="inline-alert inline-alert-danger hidden"></div>
+    <form id="plan-form" class="form-stack">
+      <div class="billing-form-grid">
+        <label class="field"><span class="field-label">Slug</span><input id="pl-slug" class="input" required value="${escapeHtml(plan?.slug || '')}" placeholder="starter" /></label>
+        <label class="field"><span class="field-label">Nome</span><input id="pl-name" class="input" required value="${escapeHtml(plan?.name || '')}" placeholder="Starter" /></label>
+        <label class="field"><span class="field-label">Mensalidade (centavos BRL)</span><input id="pl-price" type="number" min="0" class="input" value="${plan?.monthly_price_cents ?? 1990}" /></label>
+        <label class="field"><span class="field-label">Política de excedente</span>
+          <select id="pl-policy" class="select">
+            <option value="charge" ${(!plan || plan.overage_policy === 'charge') ? 'selected' : ''}>Cobrar excedente (charge)</option>
+            <option value="warn" ${plan?.overage_policy === 'warn' ? 'selected' : ''}>Apenas alertar (warn)</option>
+            <option value="block" ${plan?.overage_policy === 'block' ? 'selected' : ''}>Bloquear no limite (block)</option>
+          </select>
+        </label>
+        <label class="field"><span class="field-label">Storage incluso (GiB)</span><input id="pl-stor-gb" type="number" min="0" class="input" value="${gbOf(plan?.included_storage_bytes ?? 50 * GB)}" /></label>
+        <label class="field"><span class="field-label">Egress incluso (GiB)</span><input id="pl-egr-gb" type="number" min="0" class="input" value="${gbOf(plan?.included_egress_bytes ?? 200 * GB)}" /></label>
+        <label class="field"><span class="field-label">Classe A inclusas</span><input id="pl-ca" type="number" min="0" class="input" value="${plan?.included_class_a_ops ?? 250000}" /></label>
+        <label class="field"><span class="field-label">Classe B inclusas</span><input id="pl-cb" type="number" min="0" class="input" value="${plan?.included_class_b_ops ?? 2500000}" /></label>
+        <label class="field"><span class="field-label">Exced. storage (cent./GiB)</span><input id="pl-ov-stor" type="number" min="0" class="input" value="${plan?.overage_storage_cents_per_gb ?? 20}" /></label>
+        <label class="field"><span class="field-label">Exced. egress (cent./GiB)</span><input id="pl-ov-egr" type="number" min="0" class="input" value="${plan?.overage_egress_cents_per_gb ?? 50}" /></label>
+        <label class="field"><span class="field-label">Exced. Classe A (cent./10k)</span><input id="pl-ov-ca" type="number" min="0" class="input" value="${plan?.overage_class_a_cents_per_10k ?? 25}" /></label>
+        <label class="field"><span class="field-label">Exced. Classe B (cent./10k)</span><input id="pl-ov-cb" type="number" min="0" class="input" value="${plan?.overage_class_b_cents_per_10k ?? 5}" /></label>
+        <label class="field"><span class="field-label">Carência inadimpl. (dias)</span><input id="pl-grace" type="number" min="0" class="input" value="${plan?.grace_period_days ?? 5}" /></label>
+      </div>
+      <label class="field"><span class="field-label">Descrição</span><input id="pl-desc" class="input" value="${escapeHtml(plan?.description || '')}" placeholder="Resumo do plano" /></label>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;">
+        <label class="checkbox-inline"><input id="pl-block-overdue" type="checkbox" ${plan ? (plan.block_on_overdue ? 'checked' : '') : 'checked'} /> Bloquear por inadimplência</label>
+        <label class="checkbox-inline"><input id="pl-active" type="checkbox" ${plan ? (plan.is_active ? 'checked' : '') : 'checked'} /> Ativo</label>
+        <label class="checkbox-inline"><input id="pl-default" type="checkbox" ${plan?.is_default ? 'checked' : ''} /> Plano padrão</label>
+      </div>
+      <div class="modal-actions">
+        <button id="pl-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+        <button type="submit" class="btn btn-primary">${isEdit ? 'Salvar alterações' : 'Criar plano'}</button>
+      </div>
+    </form>
+  `, true);
+
+  el('pl-cancel').addEventListener('click', closeModal);
+  el('plan-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errBox = el('plan-err');
+    errBox.classList.add('hidden');
+    const body = {
+      slug: el('pl-slug').value.trim(),
+      name: el('pl-name').value.trim(),
+      description: el('pl-desc').value.trim(),
+      currency: 'BRL',
+      monthly_price_cents: Number(el('pl-price').value) || 0,
+      included_storage_bytes: (Number(el('pl-stor-gb').value) || 0) * GB,
+      included_egress_bytes: (Number(el('pl-egr-gb').value) || 0) * GB,
+      included_ingress_bytes: 0,
+      included_class_a_ops: Number(el('pl-ca').value) || 0,
+      included_class_b_ops: Number(el('pl-cb').value) || 0,
+      overage_storage_cents_per_gb: Number(el('pl-ov-stor').value) || 0,
+      overage_egress_cents_per_gb: Number(el('pl-ov-egr').value) || 0,
+      overage_ingress_cents_per_gb: 0,
+      overage_class_a_cents_per_10k: Number(el('pl-ov-ca').value) || 0,
+      overage_class_b_cents_per_10k: Number(el('pl-ov-cb').value) || 0,
+      overage_policy: el('pl-policy').value,
+      grace_period_days: Number(el('pl-grace').value) || 0,
+      block_on_overdue: el('pl-block-overdue').checked,
+      is_active: el('pl-active').checked,
+      is_default: el('pl-default').checked,
+    };
+    try {
+      if (isEdit) {
+        await apiRequest(`/api/v1/admin/billing/plans/${encodeURIComponent(plan.id)}`, { method: 'PATCH', body });
+        showToast('Plano atualizado');
+      } else {
+        await apiRequest('/api/v1/admin/billing/plans', { method: 'POST', body });
+        showToast('Plano criado');
+      }
+      closeModal();
+      renderBillingView();
+    } catch (err) {
+      errBox.textContent = err.message || 'Falha ao salvar plano';
+      errBox.classList.remove('hidden');
+    }
+  });
+}
+
+async function renderBillingAdminTab(container) {
+  const [ov, acctsRes, plansRes, invRes, whRes] = await Promise.all([
+    apiRequest('/api/v1/admin/billing/overview'),
+    apiRequest('/api/v1/admin/billing/accounts'),
+    apiRequest('/api/v1/admin/billing/plans'),
+    apiRequest('/api/v1/admin/billing/invoices'),
+    apiRequest('/api/v1/admin/billing/webhooks'),
+  ]);
+  const accounts = acctsRes.accounts || [];
+  const plans = plansRes.plans || [];
+  const invoices = invRes.invoices || [];
+  const webhooks = whRes.webhooks || [];
+
+  container.innerHTML = `
+    <div class="invoice-summary-grid">
+      <div class="stat-tile">
+        <span class="stat-label">Contas cadastradas</span>
+        <strong class="stat-value">${ov.accounts || 0}</strong>
+        <span class="stat-sub">${ov.active_accounts || 0} ativas · ${ov.suspended_count || 0} suspensas</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Faturas em aberto</span>
+        <strong class="stat-value">${escapeHtml(formatBRL(ov.open_cents || 0))}</strong>
+        <span class="stat-sub">${ov.open_invoices || 0} fatura(s)</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Faturas vencidas</span>
+        <strong class="stat-value">${escapeHtml(formatBRL(ov.overdue_cents || 0))}</strong>
+        <span class="stat-sub">${ov.overdue_count || 0} fatura(s)</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">Recebido no mês</span>
+        <strong class="stat-value">${escapeHtml(formatBRL(ov.paid_month_cents || 0))}</strong>
+        <span class="stat-sub">Em atraso: ${ov.past_due_count || 0} conta(s)</span>
+      </div>
+    </div>
+
+    <div class="billing-header-bar">
+      <span class="billing-section-title">Operações Financeiras</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button id="btn-adm-snapshot" type="button" class="btn btn-secondary btn-sm">Registrar snapshot</button>
+        <button id="btn-adm-overdue" type="button" class="btn btn-secondary btn-sm">Verificar vencidas</button>
+        <input id="adm-gen-month" type="month" class="input" style="width:155px;" value="${escapeHtml(state.billingMonth)}" />
+        <button id="btn-adm-generate" type="button" class="btn btn-primary btn-sm">Gerar faturas</button>
+      </div>
+    </div>
+
+    <section class="panel" style="margin-bottom:16px;">
+      <div class="panel-toolbar"><strong class="billing-section-title">Contas</strong></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Usuário</th><th>Plano</th><th>Status</th><th>Política</th><th style="text-align:right;">Créditos</th><th style="text-align:right;">Ações</th></tr>
+          </thead>
+          <tbody>
+            ${accounts.map((a) => `<tr>
+              <td><strong>${escapeHtml(a.username)}</strong><div class="mono-subtle">${escapeHtml(a.email)}</div></td>
+              <td>${escapeHtml(a.plan?.name || '—')}</td>
+              <td>${renderStatusPill(a.status)}</td>
+              <td>${escapeHtml(overagePolicyLabel(a.custom_overage_policy || ''))}</td>
+              <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(a.credit_balance_cents || 0))}</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button type="button" class="btn btn-secondary btn-sm" data-edit-acct="${escapeHtml(a.user_id)}">Editar</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-credit-acct="${escapeHtml(a.user_id)}">Crédito</button>
+              </td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" style="margin-bottom:16px;">
+      <div class="panel-toolbar">
+        <strong class="billing-section-title">Todas as Faturas</strong>
+        <a class="btn btn-secondary btn-sm" style="text-decoration:none;" href="/api/v1/billing/invoices.csv?all=1">Exportar CSV</a>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Número</th><th>Usuário</th><th>Período</th><th>Status</th><th style="text-align:right;">Total</th><th style="text-align:right;">Ações</th></tr>
+          </thead>
+          <tbody>
+            ${invoices.length === 0
+              ? `<tr><td colspan="6" class="mono-subtle" style="text-align:center;padding:18px;">Nenhuma fatura gerada.</td></tr>`
+              : invoices.map((inv) => `<tr>
+                <td><code>${escapeHtml(inv.invoice_number)}</code></td>
+                <td>${escapeHtml(inv.username)}</td>
+                <td>${escapeHtml(inv.period_start.slice(0, 7))}</td>
+                <td>${renderStatusPill(inv.status)}</td>
+                <td style="text-align:right;font-family:var(--font-mono);">${escapeHtml(formatBRL(inv.total_cents))}</td>
+                <td style="text-align:right;white-space:nowrap;">
+                  <a class="btn btn-secondary btn-sm" style="text-decoration:none;" target="_blank" rel="noopener" href="/api/v1/billing/invoices/${encodeURIComponent(inv.id)}/html">HTML</a>
+                  ${(inv.status === 'open' || inv.status === 'overdue') ? `
+                    <button type="button" class="btn btn-primary btn-sm" data-pay-inv="${escapeHtml(inv.id)}">Baixar</button>
+                    <button type="button" class="btn btn-danger btn-sm" data-void-inv="${escapeHtml(inv.id)}">Cancelar</button>
+                  ` : ''}
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-toolbar">
+        <strong class="billing-section-title">Webhooks de Cobrança (HMAC-SHA256)</strong>
+        <button id="btn-new-bwh" type="button" class="btn btn-primary btn-sm">Novo webhook</button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Nome</th><th>URL</th><th>Eventos</th><th>Segredo</th><th>Status</th><th style="text-align:right;">Ações</th></tr>
+          </thead>
+          <tbody>
+            ${webhooks.length === 0
+              ? `<tr><td colspan="6" class="mono-subtle" style="text-align:center;padding:18px;">Nenhum webhook configurado.</td></tr>`
+              : webhooks.map((wh) => `<tr>
+                <td><strong>${escapeHtml(wh.name)}</strong></td>
+                <td><code>${escapeHtml(wh.url)}</code></td>
+                <td class="mono-subtle">${escapeHtml((wh.events || []).join(', '))}</td>
+                <td>${wh.has_secret ? `<span class="badge badge-accent">HMAC</span>` : '—'}</td>
+                <td>${wh.is_active ? `<span class="status-pill status-pill-active">Ativo</span>` : `<span class="status-pill status-pill-void">Inativo</span>`}</td>
+                <td style="text-align:right;">
+                  <button type="button" class="btn btn-danger btn-sm" data-del-bwh="${escapeHtml(wh.id)}">Excluir</button>
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+
+  el('btn-adm-snapshot').addEventListener('click', async () => {
+    try {
+      const r = await apiRequest('/api/v1/admin/billing/snapshot', { method: 'POST' });
+      showToast(`Snapshot registrado (${r.buckets_sampled} bucket(s))`);
+    } catch (err) {
+      showToast(err.message || 'Falha no snapshot', 'error');
+    }
+  });
+  el('btn-adm-overdue').addEventListener('click', async () => {
+    try {
+      const r = await apiRequest('/api/v1/admin/billing/check-overdue', { method: 'POST' });
+      showToast(`Verificação concluída: ${r.marked_overdue} vencida(s), ${r.suspended} suspensa(s)`);
+      renderBillingView();
+    } catch (err) {
+      showToast(err.message || 'Falha na verificação', 'error');
+    }
+  });
+  el('btn-adm-generate').addEventListener('click', async () => {
+    const month = el('adm-gen-month').value;
+    try {
+      const r = await apiRequest('/api/v1/admin/billing/invoices/generate', { method: 'POST', body: { month } });
+      showToast(`Faturas geradas: ${(r.created || []).length} nova(s), ${r.skipped || 0} ignorada(s)`);
+      renderBillingView();
+    } catch (err) {
+      showToast(err.message || 'Falha ao gerar faturas', 'error');
+    }
+  });
+  container.querySelectorAll('[data-edit-acct]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const acct = accounts.find((a) => a.user_id === btn.dataset.editAcct);
+      if (!acct) return;
+      openModal(`Editar Conta — ${acct.username}`, `
+        <form id="acct-form" class="form-stack">
+          <label class="field"><span class="field-label">Plano</span>
+            <select id="ac-plan" class="select">${plans.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === acct.plan_id ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(formatBRL(p.monthly_price_cents))})</option>`).join('')}</select>
+          </label>
+          <label class="field"><span class="field-label">Status</span>
+            <select id="ac-status" class="select">
+              <option value="active" ${acct.status === 'active' ? 'selected' : ''}>Ativa</option>
+              <option value="warning" ${acct.status === 'warning' ? 'selected' : ''}>Alerta</option>
+              <option value="past_due" ${acct.status === 'past_due' ? 'selected' : ''}>Em atraso</option>
+              <option value="suspended" ${acct.status === 'suspended' ? 'selected' : ''}>Suspensa (402)</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">Override política de excedente</span>
+            <select id="ac-policy" class="select">
+              <option value="" ${!acct.custom_overage_policy ? 'selected' : ''}>Usar padrão do plano</option>
+              <option value="charge" ${acct.custom_overage_policy === 'charge' ? 'selected' : ''}>Cobrar excedente</option>
+              <option value="warn" ${acct.custom_overage_policy === 'warn' ? 'selected' : ''}>Apenas alertar</option>
+              <option value="block" ${acct.custom_overage_policy === 'block' ? 'selected' : ''}>Bloquear no limite</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">Alerta (%)</span><input id="ac-thr" type="number" min="10" max="100" class="input" value="${acct.alert_threshold_pct || 80}" /></label>
+          <div class="modal-actions">
+            <button id="ac-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Salvar</button>
+          </div>
+        </form>
+      `);
+      el('ac-cancel').addEventListener('click', closeModal);
+      el('acct-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acct.user_id)}`, {
+            method: 'PATCH',
+            body: {
+              plan_id: el('ac-plan').value,
+              status: el('ac-status').value,
+              custom_overage_policy: el('ac-policy').value,
+              alert_threshold_pct: Number(el('ac-thr').value) || 80,
+            },
+          });
+          showToast('Conta atualizada');
+          closeModal();
+          renderBillingView();
+        } catch (err) {
+          showToast(err.message || 'Falha ao atualizar conta', 'error');
+        }
+      });
+    });
+  });
+  container.querySelectorAll('[data-credit-acct]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const acct = accounts.find((a) => a.user_id === btn.dataset.creditAcct);
+      if (!acct) return;
+      openModal(`Ajustar Créditos — ${acct.username}`, `
+        <form id="credit-form" class="form-stack">
+          <div class="inline-alert inline-alert-info">Saldo atual: <strong>${escapeHtml(formatBRL(acct.credit_balance_cents || 0))}</strong></div>
+          <label class="field"><span class="field-label">Valor em centavos (positivo = crédito, negativo = débito)</span><input id="cr-cents" type="number" class="input" required placeholder="2500" /></label>
+          <label class="field"><span class="field-label">Motivo</span><input id="cr-reason" class="input" required placeholder="Bônus promocional" /></label>
+          <div class="modal-actions">
+            <button id="cr-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Registrar ajuste</button>
+          </div>
+        </form>
+      `);
+      el('cr-cancel').addEventListener('click', closeModal);
+      el('credit-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await apiRequest(`/api/v1/admin/billing/accounts/${encodeURIComponent(acct.user_id)}/credits`, {
+            method: 'POST',
+            body: { amount_cents: Number(el('cr-cents').value), reason: el('cr-reason').value.trim() },
+          });
+          showToast('Créditos atualizados');
+          closeModal();
+          renderBillingView();
+        } catch (err) {
+          showToast(err.message || 'Falha ao ajustar créditos', 'error');
+        }
+      });
+    });
+  });
+  container.querySelectorAll('[data-pay-inv]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inv = invoices.find((x) => x.id === btn.dataset.payInv);
+      if (!inv) return;
+      openModal(`Registrar Pagamento — ${inv.invoice_number}`, `
+        <form id="pay-form" class="form-stack">
+          <div class="inline-alert inline-alert-info">Total: <strong>${escapeHtml(formatBRL(inv.total_cents))}</strong></div>
+          <label class="field"><span class="field-label">Método</span>
+            <select id="pay-method" class="select">
+              <option value="pix">PIX</option>
+              <option value="boleto">Boleto</option>
+              <option value="card">Cartão</option>
+              <option value="transfer">Transferência</option>
+              <option value="manual">Manual</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-label">Referência / ID transação</span><input id="pay-ref" class="input" placeholder="E2E-123456" /></label>
+          <label class="field"><span class="field-label">Observações</span><input id="pay-notes" class="input" placeholder="Confirmado no financeiro" /></label>
+          <div class="modal-actions">
+            <button id="pay-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Confirmar baixa</button>
+          </div>
+        </form>
+      `);
+      el('pay-cancel').addEventListener('click', closeModal);
+      el('pay-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await apiRequest(`/api/v1/admin/billing/invoices/${encodeURIComponent(inv.id)}/pay`, {
+            method: 'POST',
+            body: {
+              payment_method: el('pay-method').value,
+              payment_ref: el('pay-ref').value.trim(),
+              notes: el('pay-notes').value.trim(),
+            },
+          });
+          showToast('Pagamento registrado');
+          closeModal();
+          renderBillingView();
+        } catch (err) {
+          showToast(err.message || 'Falha ao baixar fatura', 'error');
+        }
+      });
+    });
+  });
+  container.querySelectorAll('[data-void-inv]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Cancelar esta fatura? Créditos aplicados serão estornados.')) return;
+      try {
+        await apiRequest(`/api/v1/admin/billing/invoices/${encodeURIComponent(btn.dataset.voidInv)}/void`, { method: 'POST', body: { notes: 'Cancelada pelo administrador' } });
+        showToast('Fatura cancelada');
+        renderBillingView();
+      } catch (err) {
+        showToast(err.message || 'Falha ao cancelar fatura', 'error');
+      }
+    });
+  });
+  el('btn-new-bwh').addEventListener('click', () => {
+    openModal('Novo Webhook de Cobrança', `
+      <form id="bwh-form" class="form-stack">
+        <label class="field"><span class="field-label">Nome</span><input id="bwh-name" class="input" required placeholder="Gateway Billing" /></label>
+        <label class="field"><span class="field-label">URL (http/https)</span><input id="bwh-url" type="url" class="input" required placeholder="https://api.exemplo.com/hooks/kloud" /></label>
+        <label class="field"><span class="field-label">Segredo HMAC-SHA256</span><input id="bwh-secret" class="input" placeholder="opcional" /></label>
+        <label class="field"><span class="field-label">Eventos (separados por vírgula)</span><input id="bwh-events" class="input" value="*" /></label>
+        <div class="modal-actions">
+          <button id="bwh-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Criar webhook</button>
+        </div>
+      </form>
+    `);
+    el('bwh-cancel').addEventListener('click', closeModal);
+    el('bwh-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const evs = el('bwh-events').value.split(',').map((s) => s.trim()).filter(Boolean);
+      try {
+        await apiRequest('/api/v1/admin/billing/webhooks', {
+          method: 'POST',
+          body: {
+            name: el('bwh-name').value.trim(),
+            url: el('bwh-url').value.trim(),
+            secret: el('bwh-secret').value.trim(),
+            events: evs.length ? evs : ['*'],
+            is_active: true,
+          },
+        });
+        showToast('Webhook criado');
+        closeModal();
+        renderBillingView();
+      } catch (err) {
+        showToast(err.message || 'Falha ao criar webhook', 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-del-bwh]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Excluir este webhook?')) return;
+      try {
+        await apiRequest(`/api/v1/admin/billing/webhooks/${encodeURIComponent(btn.dataset.delBwh)}`, { method: 'DELETE' });
+        showToast('Webhook excluído');
+        renderBillingView();
+      } catch (err) {
+        showToast(err.message || 'Falha ao excluir webhook', 'error');
+      }
     });
   });
 }

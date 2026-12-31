@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/davidkukert/kloud/internal/ratelimit"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
+	"github.com/google/uuid"
 )
 
 // Server serves the S3-compatible HTTP API without http.ServeMux normalization.
@@ -40,8 +42,9 @@ type authCaller struct {
 
 type statusResponseWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status       int
+	bytes        int64
+	ingressBytes int64
 }
 
 func (w *statusResponseWriter) WriteHeader(code int) {
@@ -106,10 +109,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip := s.realIP(r)
 
 	var actor *model.User
+	var targetBucket *model.Bucket
 	var bytesUp int64
 	defer func() {
 		if op == "PutObject" || op == "UploadPart" || op == "PostObject" {
-			if r.ContentLength > 0 {
+			if sw.ingressBytes > 0 {
+				bytesUp = sw.ingressBytes
+			} else if r.ContentLength > 0 && sw.status < 400 {
 				bytesUp = r.ContentLength
 			}
 		}
@@ -119,6 +125,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.svc.Metrics != nil && op != "Health" {
 			s.svc.Metrics.ObserveS3Request(op, sw.status, time.Since(start), bytesUp, bytesDown)
+		}
+		if s.svc.Billing != nil && op != "Health" && op != "OptionsPreflight" &&
+			sw.status != http.StatusPaymentRequired && sw.status != http.StatusUnauthorized &&
+			sw.status != http.StatusForbidden && sw.status != http.StatusServiceUnavailable {
+			var ownerID, bucketID uuid.UUID
+			bName := bucket
+			if targetBucket != nil {
+				ownerID = targetBucket.OwnerID
+				bucketID = targetBucket.ID
+				bName = targetBucket.Name
+			} else if actor != nil {
+				ownerID = actor.ID
+			}
+			if ownerID != uuid.Nil {
+				_, classA, classB := classifyBillingOp(op)
+				ing := int64(0)
+				if sw.status < 400 {
+					ing = bytesUp
+				}
+				s.svc.Billing.RecordUsage(ownerID, bucketID, bName, bytesDown, ing, classA, classB)
+			}
 		}
 		if shouldAuditS3Op(op, sw.status) {
 			entry := &model.AuditLog{
@@ -140,7 +167,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Load bucket CORS configuration if targeting a bucket.
-	var targetBucket *model.Bucket
 	if bucket != "" {
 		if b, err := s.svc.Buckets.GetBucketByName(r.Context(), bucket); err == nil {
 			targetBucket = b
@@ -215,6 +241,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				defer cancel()
 				s.svc.Users.TouchAccessKeyLastUsed(ctx, keyID)
 			}()
+		}
+	}
+
+	if s.svc.Billing != nil {
+		var ownerID uuid.UUID
+		if targetBucket != nil {
+			ownerID = targetBucket.OwnerID
+		} else if actor != nil {
+			ownerID = actor.ID
+		}
+		if ownerID != uuid.Nil {
+			accessKind, _, _ := classifyBillingOp(op)
+			incoming := int64(0)
+			if accessKind == "write" {
+				if rawDecoded := strings.TrimSpace(r.Header.Get("X-Amz-Decoded-Content-Length")); rawDecoded != "" {
+					if v, perr := strconv.ParseInt(rawDecoded, 10, 64); perr == nil && v > 0 {
+						incoming = v
+					}
+				} else if r.ContentLength > 0 {
+					incoming = r.ContentLength
+				}
+			}
+			if err := s.svc.Billing.CheckAccess(r.Context(), ownerID, accessKind, incoming); err != nil {
+				if errors.Is(err, service.ErrPaymentRequired) {
+					writeS3Error(sw, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", r.URL.Path)
+					return
+				}
+				if errors.Is(err, service.ErrPlanLimitExceeded) {
+					writeS3Error(sw, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", r.URL.Path)
+					return
+				}
+			}
 		}
 	}
 
@@ -534,6 +592,29 @@ func shouldAuditS3Op(op string, status int) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func classifyBillingOp(op string) (accessKind string, classA int64, classB int64) {
+	switch op {
+	case "Health", "OptionsPreflight":
+		return "exempt", 0, 0
+	case "ListBuckets":
+		return "exempt", 1, 0
+	case "DeleteObject", "DeleteObjects", "DeleteBucket", "AbortMultipartUpload",
+		"DeleteObjectTagging", "DeleteBucketPolicy", "DeleteBucketCORS",
+		"DeleteBucketLifecycle", "DeleteBucketEncryption", "DeleteBucketWebsite":
+		return "exempt", 0, 0
+	case "ListObjects", "ListObjectsV2", "ListObjectVersions", "ListMultipartUploads", "ListParts":
+		return "read", 1, 0
+	case "PutObject", "PostObject", "CopyObject", "UploadPart", "UploadPartCopy",
+		"CreateMultipartUpload", "CompleteMultipartUpload", "CreateBucket",
+		"PutBucketVersioning", "PutBucketAcl", "PutBucketPolicy", "PutBucketCORS",
+		"PutBucketLifecycle", "PutBucketEncryption", "PutBucketObjectLock", "PutBucketWebsite",
+		"PutObjectTagging", "PutObjectRetention", "PutObjectLegalHold":
+		return "write", 1, 0
+	default:
+		return "read", 0, 1
 	}
 }
 

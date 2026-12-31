@@ -283,6 +283,23 @@ func (s *Server) handleListVersions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) checkConsoleBilling(w http.ResponseWriter, r *http.Request, ownerID uuid.UUID, accessKind string, incomingBytes int64) bool {
+	if s.svc.Billing == nil || ownerID == uuid.Nil {
+		return true
+	}
+	if err := s.svc.Billing.CheckAccess(r.Context(), ownerID, accessKind, incomingBytes); err != nil {
+		if errors.Is(err, service.ErrPaymentRequired) {
+			writeJSONError(w, http.StatusPaymentRequired, "conta suspensa por fatura vencida")
+			return false
+		}
+		if errors.Is(err, service.ErrPlanLimitExceeded) {
+			writeJSONError(w, http.StatusPaymentRequired, "limite do plano atingido")
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	name := r.PathValue("name")
@@ -306,6 +323,10 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+
+	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", header.Size) {
+		return
+	}
 
 	key := strings.TrimPrefix(r.FormValue("key"), "/")
 	if key == "" {
@@ -333,6 +354,9 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao gravar objeto: "+err.Error())
 		return
+	}
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, obj.Size, 1, 0)
 	}
 	s.recordConsoleAudit(r, "PutObject", b.Name, key, http.StatusCreated)
 	writeJSON(w, http.StatusCreated, obj)
@@ -383,6 +407,9 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 	}
 	if !service.CanReadBucket(user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
+		return
+	}
+	if !s.checkConsoleBilling(w, r, b.OwnerID, "read", 0) {
 		return
 	}
 	key := r.URL.Query().Get("key")
@@ -437,13 +464,19 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, obj.Size))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = io.CopyN(w, rc, length)
+		n, _ := io.CopyN(w, rc, length)
+		if s.svc.Billing != nil {
+			s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+		}
 		return
 	}
 
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, rc)
+	n, _ := io.Copy(w, rc)
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, n, 0, 0, 1)
+	}
 }
 
 func parseConsoleByteRange(header string, size int64) (start, end int64, ok bool) {
@@ -824,6 +857,9 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.OwnerID, "read", 0) {
+		return
+	}
 	var req struct {
 		Keys []string `json:"keys"`
 	}
@@ -839,6 +875,8 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 
+	var totalBytes int64
+	var filesCount int64
 	for _, key := range req.Keys {
 		obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, key)
 		if err != nil || obj.IsDeleteMarker {
@@ -850,9 +888,14 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		}
 		entry, err := zw.Create(strings.TrimPrefix(obj.Key, "/"))
 		if err == nil {
-			_, _ = io.Copy(entry, rc)
+			n, _ := io.Copy(entry, rc)
+			totalBytes += n
+			filesCount++
 		}
 		_ = rc.Close()
+	}
+	if s.svc.Billing != nil && filesCount > 0 {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, totalBytes, 0, 0, filesCount)
 	}
 }
 
@@ -1101,10 +1144,20 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "parâmetro key obrigatório")
 		return
 	}
+	incoming := r.ContentLength
+	if incoming < 0 {
+		incoming = 0
+	}
+	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", incoming) {
+		return
+	}
 	part, err := s.svc.UploadPart(r.Context(), b, key, uploadID, partNum, r.Body)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao enviar parte")
 		return
+	}
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, part.Size, 1, 0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"part_number": part.PartNumber,
@@ -1124,6 +1177,9 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 	}
 	if !service.CanWriteBucket(user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão")
+		return
+	}
+	if !s.checkConsoleBilling(w, r, b.OwnerID, "write", 0) {
 		return
 	}
 	var req struct {
@@ -1149,6 +1205,9 @@ func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request)
 		}
 		writeJSONError(w, http.StatusBadRequest, "falha ao finalizar upload: "+err.Error())
 		return
+	}
+	if s.svc.Billing != nil {
+		s.svc.Billing.RecordUsage(b.OwnerID, b.ID, b.Name, 0, 0, 1, 0)
 	}
 	s.recordConsoleAudit(r, "CompleteMultipartUpload", b.Name, ver.Key, http.StatusOK)
 	writeJSON(w, http.StatusOK, ver)

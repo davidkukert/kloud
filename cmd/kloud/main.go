@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/console"
 	"github.com/davidkukert/kloud/internal/crypto"
@@ -64,21 +65,32 @@ func main() {
 	}
 
 	bucketRepo := repo.NewBucketRepo(pool)
+	userRepo := repo.NewUserRepo(pool)
+	auditRepo := repo.NewAuditRepo(pool)
+	billingRepo := repo.NewBillingRepo(pool)
+
 	svc := service.NewStorageService(
 		cfg,
 		cipher,
 		store,
-		repo.NewUserRepo(pool),
+		userRepo,
 		bucketRepo,
 		repo.NewObjectRepo(pool),
 		repo.NewMultipartRepo(pool),
 	)
-	svc.Audit = repo.NewAuditRepo(pool)
+	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
 	svc.Replication = repo.NewReplicationRepo(pool)
 	svc.Events = events.NewDispatcher(256, 4)
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
+	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	if err := billingSvc.Seed(ctx); err != nil {
+		slog.Error("falha ao inicializar planos de cobrança", "err", err)
+		os.Exit(1)
+	}
+	defer billingSvc.Close()
+	svc.Billing = billingSvc
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
 		dk, _ := store.DiskUsage()
@@ -89,7 +101,8 @@ func main() {
 
 	// CLI administrative mode (does not start background tickers or HTTP servers).
 	if len(os.Args) >= 2 && os.Args[1] == "admin" {
-		code := runAdminCLI(ctx, cfg, pool, svc, lcWorker, os.Args[2:])
+		code := runAdminCLI(ctx, cfg, pool, svc, lcWorker, billingSvc, os.Args[2:])
+		billingSvc.Close()
 		pool.Close()
 		os.Exit(code)
 	}
@@ -100,9 +113,11 @@ func main() {
 	}
 
 	lcWorker.Start(ctx)
+	billingSvc.Start(ctx)
 
 	consoleHandler := console.NewServer(svc, pool, lcWorker)
 	consoleHandler.SetReplicator(repWorker)
+	consoleHandler.SetBilling(billingSvc)
 
 	s3Server := &http.Server{
 		Addr:              cfg.S3Addr,
