@@ -262,22 +262,24 @@ func TestWorker_TestConnectionDryRunCopyAndCancel(t *testing.T) {
 		t.Fatalf("expected object saved as hello.txt without leading slash, got: %v", err)
 	}
 
-	// Cancel sets finished_at when context is canceled.
-	cancelJob := &model.BucketMigration{
-		ID: uuid.New(), OrgID: admin.ID, DestBucketID: dstBucket.ID, DestBucketName: dstBucket.Name,
-		CreatedBy: &uid, ProviderPreset: "minio", SourceEndpoint: s3Srv.URL, SourceRegion: "us-east-1",
-		SourceBucket: srcBucket.Name, SourcePrefix: "docs/", DestPrefix: "cancel-dst/",
-		SourceAccessKey: key.AccessKeyID, SourceSecretEnc: encSecret, UsePathStyle: true,
-		OverwriteExisting: true, Status: "pending",
-	}
-	if err := migRepo.CreateJob(ctx, cancelJob); err != nil {
-		t.Fatalf("CreateJob cancel: %v", err)
-	}
-	worker.StartJob(cancelJob.ID)
-	worker.CancelJob(cancelJob.ID)
-	doneCancel := waitJob(cancelJob.ID)
-	if doneCancel.FinishedAt == nil {
-		t.Fatalf("expected FinishedAt populated on terminal migration status=%s", doneCancel.Status)
+	// Rapid cancel cycles must always reach a terminal status with finished_at set (never stuck in pending/running).
+	for i := 0; i < 5; i++ {
+		cancelJob := &model.BucketMigration{
+			ID: uuid.New(), OrgID: admin.ID, DestBucketID: dstBucket.ID, DestBucketName: dstBucket.Name,
+			CreatedBy: &uid, ProviderPreset: "minio", SourceEndpoint: s3Srv.URL, SourceRegion: "us-east-1",
+			SourceBucket: srcBucket.Name, SourcePrefix: "docs/", DestPrefix: "cancel-dst/",
+			SourceAccessKey: key.AccessKeyID, SourceSecretEnc: encSecret, UsePathStyle: true,
+			OverwriteExisting: true, Status: "pending",
+		}
+		if err := migRepo.CreateJob(ctx, cancelJob); err != nil {
+			t.Fatalf("CreateJob cancel %d: %v", i, err)
+		}
+		worker.StartJob(cancelJob.ID)
+		worker.CancelJob(cancelJob.ID)
+		doneCancel := waitJob(cancelJob.ID)
+		if doneCancel.FinishedAt == nil {
+			t.Fatalf("iteration %d: expected FinishedAt populated on terminal migration status=%s", i, doneCancel.Status)
+		}
 	}
 
 	// CancelJob returns false when no job is running.

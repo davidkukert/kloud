@@ -194,6 +194,11 @@ func (w *Worker) StartJob(jobID uuid.UUID) {
 			_ = w.repos.UpdateJobStatus(context.Background(), jobID, "canceled", "cancelada pelo usuário", nil, &end)
 			return
 		}
+		if ctx.Err() != nil {
+			end := time.Now().UTC()
+			_ = w.repos.UpdateJobStatus(context.Background(), jobID, "canceled", "cancelada pelo usuário", nil, &end)
+			return
+		}
 		w.runJob(ctx, jobID)
 	}()
 }
@@ -221,13 +226,11 @@ func (w *Worker) Close() {
 }
 
 func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
-	job, err := w.repos.GetJob(ctx, jobID)
+	job, err := w.repos.GetJob(context.Background(), jobID)
 	if err != nil {
 		slog.Warn("migration job not found", "job_id", jobID, "err", err)
 		return
 	}
-	now := time.Now().UTC()
-	_ = w.repos.UpdateJobStatus(ctx, jobID, "running", "", &now, nil)
 
 	finish := func(status, lastErr string) {
 		end := time.Now().UTC()
@@ -251,8 +254,20 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		finish("canceled", "cancelada pelo usuário")
+		return
+	}
+
+	now := time.Now().UTC()
+	_ = w.repos.UpdateJobStatus(context.Background(), jobID, "running", "", &now, nil)
+
 	destBucket, err := w.svc.Buckets.GetBucketByID(ctx, job.DestBucketID)
 	if err != nil {
+		if ctx.Err() != nil {
+			finish("canceled", "cancelada pelo usuário")
+			return
+		}
 		finish("failed", "bucket de destino não encontrado: "+err.Error())
 		return
 	}
@@ -264,6 +279,10 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 	allowPrivate := w.svc != nil && w.svc.Cfg != nil && w.svc.Cfg.AllowPrivateTargets
 	client, err := buildS3Client(ctx, job.SourceEndpoint, job.SourceRegion, job.SourceAccessKey, secret, job.UsePathStyle, allowPrivate)
 	if err != nil {
+		if ctx.Err() != nil {
+			finish("canceled", "cancelada pelo usuário")
+			return
+		}
 		finish("failed", "falha ao criar cliente S3: "+err.Error())
 		return
 	}
@@ -300,6 +319,11 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 		}
 		out, err := client.ListObjectsV2(ctx, inp)
 		if err != nil {
+			if ctx.Err() != nil {
+				flushProgress("", true)
+				finish("canceled", "cancelada pelo usuário")
+				return
+			}
 			finish("failed", "falha ao listar origem: "+err.Error())
 			return
 		}
