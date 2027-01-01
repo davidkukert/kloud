@@ -49,6 +49,7 @@ type Worker struct {
 
 	mu      sync.Mutex
 	cancels map[uuid.UUID]context.CancelFunc
+	sem     chan struct{}
 	wg      sync.WaitGroup
 }
 
@@ -57,6 +58,7 @@ func NewWorker(svc *service.StorageService, repos *repo.MigrationRepo) *Worker {
 		svc:     svc,
 		repos:   repos,
 		cancels: make(map[uuid.UUID]context.CancelFunc),
+		sem:     make(chan struct{}, 4),
 	}
 }
 
@@ -184,6 +186,14 @@ func (w *Worker) StartJob(jobID uuid.UUID) {
 			delete(w.cancels, jobID)
 			w.mu.Unlock()
 		}()
+		select {
+		case w.sem <- struct{}{}:
+			defer func() { <-w.sem }()
+		case <-ctx.Done():
+			end := time.Now().UTC()
+			_ = w.repos.UpdateJobStatus(context.Background(), jobID, "canceled", "cancelada pelo usuário", nil, &end)
+			return
+		}
 		w.runJob(ctx, jobID)
 	}()
 }
@@ -311,7 +321,8 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 			if srcPrefix != "" {
 				rel = strings.TrimPrefix(srcKey, srcPrefix)
 			}
-			destKey := dstPrefix + rel
+			rel = strings.TrimPrefix(rel, "/")
+			destKey := strings.TrimPrefix(dstPrefix+rel, "/")
 			if destKey == "" {
 				skippedObjs++
 				flushProgress(srcKey, false)
@@ -385,6 +396,14 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 				lastObjErr = fmt.Sprintf("%s: %v", destKey, putErr)
 				flushProgress(destKey, false)
 				continue
+			}
+			if w.svc.Billing != nil && ver.Size > srcSize {
+				if err := w.svc.Billing.CheckAccess(ctx, destBucket.BillingOrgID(), "write", ver.Size-srcSize); err != nil {
+					_, _ = w.svc.DeleteObject(ctx, destBucket, destKey, ver.VersionID)
+					flushProgress(destKey, true)
+					finish("failed", "bloqueado por cobrança/limite do plano: "+err.Error())
+					return
+				}
 			}
 
 			copiedObjs++

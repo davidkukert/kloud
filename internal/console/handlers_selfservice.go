@@ -121,6 +121,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "a senha deve ter pelo menos 8 caracteres")
 		return
 	}
+	if len(req.Password) > 72 {
+		writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
+		return
+	}
 
 	s.regLimiter.RecordFailure(limitKey, now)
 
@@ -313,6 +317,10 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "a nova senha deve ter pelo menos 8 caracteres")
 		return
 	}
+	if len(req.NewPassword) > 72 {
+		writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
+		return
+	}
 	tok, err := s.svc.Users.ConsumeAuthToken(r.Context(), "password_reset", crypto.HashToken(strings.TrimSpace(req.Token)))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "link de redefinição inválido ou expirado")
@@ -347,6 +355,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.NewPassword) < 8 {
 		writeJSONError(w, http.StatusBadRequest, "a nova senha deve ter pelo menos 8 caracteres")
+		return
+	}
+	if len(req.NewPassword) > 72 {
+		writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
 		return
 	}
 	now := time.Now()

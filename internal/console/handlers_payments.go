@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/payments"
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
@@ -114,7 +115,8 @@ func (s *Server) handleSimulatePaymentConfirm(w http.ResponseWriter, r *http.Req
 		case errors.Is(err, repo.ErrNotFound):
 			writeJSONError(w, http.StatusNotFound, "transação não encontrada")
 		default:
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			slog.Error("falha ao simular confirmação de pagamento", "tx_id", txID, "org_id", orgID, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao confirmar pagamento")
 		}
 		return
 	}
@@ -140,7 +142,8 @@ func (s *Server) handlePaymentWebhook(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, repo.ErrNotFound):
 			writeJSONError(w, http.StatusNotFound, "transação não localizada")
 		default:
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			slog.Error("falha ao processar webhook de pagamento", "provider", provider, "err", err)
+			writeJSONError(w, http.StatusBadRequest, "falha ao processar webhook de pagamento")
 		}
 		return
 	}
@@ -170,7 +173,15 @@ func (s *Server) handleBillingChangePlan(w http.ResponseWriter, r *http.Request)
 	}
 	acct, err := s.billing.ChangePlan(r.Context(), orgID, planID, &user.ID, user.Username)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		switch {
+		case errors.Is(err, billing.ErrPlanChangeBlocked):
+			writeJSONError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "plano não encontrado")
+		default:
+			slog.Error("falha ao alterar plano", "org_id", orgID, "plan_id", planID, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao alterar plano")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, acct)

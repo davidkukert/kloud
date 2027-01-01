@@ -38,6 +38,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "informe usuário, e-mail e senha (mínimo 6 caracteres)")
 		return
 	}
+	if len(req.Password) > 72 {
+		writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
+		return
+	}
 	role := req.Role
 	if role == "" {
 		role = model.RoleUser
@@ -110,6 +114,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Password != nil && *req.Password != "" {
 		if len(*req.Password) < 6 {
 			writeJSONError(w, http.StatusBadRequest, "a senha deve ter ao menos 6 caracteres")
+			return
+		}
+		if len(*req.Password) > 72 {
+			writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
 			return
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)

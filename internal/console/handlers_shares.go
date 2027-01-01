@@ -48,12 +48,12 @@ func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "serviço de compartilhamento indisponível")
 		return
 	}
-	user := currentUser(r)
-	var filter *uuid.UUID
-	if user.Role != model.RoleAdmin {
-		filter = &user.ID
+	orgID, role, err := s.resolveActiveOrg(r)
+	if err != nil || !model.OrgRoleCanReadBuckets(role) {
+		writeJSONError(w, http.StatusForbidden, "acesso negado a esta organização")
+		return
 	}
-	items, err := s.svc.Shares.ListShares(r.Context(), filter)
+	items, err := s.svc.Shares.ListSharesByOrg(r.Context(), orgID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao listar compartilhamentos")
 		return
@@ -129,8 +129,16 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 
 	pwdHash := ""
 	if req.Password != "" {
+		if len(req.Password) > 72 {
+			writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
+			return
+		}
 		h, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {
+			if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+				writeJSONError(w, http.StatusBadRequest, "a senha deve ter no máximo 72 bytes")
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, "falha ao proteger senha")
 			return
 		}
@@ -193,11 +201,28 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id inválido")
 		return
 	}
-	var ownerFilter *uuid.UUID
-	if user.Role != model.RoleAdmin {
-		ownerFilter = &user.ID
+	share, err := s.svc.Shares.GetShareByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "link não encontrado")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar link")
+		return
 	}
-	if err := s.svc.Shares.DeleteShare(r.Context(), id, ownerFilter); err != nil {
+	b, err := s.svc.Buckets.GetBucketByID(r.Context(), share.BucketID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+		return
+	}
+	allowed := user.Role == model.RoleAdmin ||
+		s.svc.CanManageBucketCtx(r.Context(), user, b) ||
+		(share.CreatedBy == user.ID && s.svc.CanWriteBucketCtx(r.Context(), user, b))
+	if !allowed {
+		writeJSONError(w, http.StatusForbidden, "sem permissão para revogar este link")
+		return
+	}
+	if err := s.svc.Shares.DeleteShare(r.Context(), id, nil); err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "link não encontrado")
 			return

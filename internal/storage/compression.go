@@ -54,6 +54,12 @@ func newZstdReadSeekCloser(underlying io.ReadSeekCloser, plaintextSize int64) (*
 }
 
 func (z *zstdReadSeekCloser) Read(p []byte) (int, error) {
+	if z.pos >= z.plaintextSize {
+		return 0, io.EOF
+	}
+	if z.dec == nil {
+		return 0, errors.New("zstd decoder unavailable")
+	}
 	n, err := z.dec.Read(p)
 	z.pos += int64(n)
 	return n, err
@@ -77,16 +83,29 @@ func (z *zstdReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
 	if target == z.pos {
 		return z.pos, nil
 	}
+	if target >= z.plaintextSize {
+		z.pos = target
+		return z.pos, nil
+	}
 	if target < z.pos {
+		if z.dec != nil {
+			z.dec.Close()
+			z.dec = nil
+		}
 		if _, err := z.underlying.Seek(0, io.SeekStart); err != nil {
 			return 0, err
 		}
-		if err := z.dec.Reset(z.underlying); err != nil {
+		dec, err := zstd.NewReader(z.underlying)
+		if err != nil {
 			return 0, err
 		}
+		z.dec = dec
 		z.pos = 0
 	}
 	if target > z.pos {
+		if z.dec == nil {
+			return 0, errors.New("zstd decoder unavailable")
+		}
 		if _, err := io.CopyN(io.Discard, z.dec, target-z.pos); err != nil && err != io.EOF {
 			return 0, err
 		}
@@ -96,6 +115,9 @@ func (z *zstdReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (z *zstdReadSeekCloser) Close() error {
-	z.dec.Close()
+	if z.dec != nil {
+		z.dec.Close()
+		z.dec = nil
+	}
 	return z.underlying.Close()
 }

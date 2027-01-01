@@ -28,6 +28,8 @@ var specialBlockedPrefixes = mustParsePrefixes([]string{
 	"100::/64",
 	"2001:db8::/32",
 	"fec0::/10",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
 })
 
 func mustParsePrefixes(raw []string) []netip.Prefix {
@@ -39,12 +41,12 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 }
 
 // IsPrivateOrSpecialAddr reports whether addr targets loopback, private, link-local,
-// metadata, CGNAT, multicast, unspecified, or reserved IP space.
+// metadata, CGNAT, NAT64, multicast, unspecified, or reserved IP space.
 func IsPrivateOrSpecialAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified() {

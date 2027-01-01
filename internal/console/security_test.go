@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
 	"github.com/davidkukert/kloud/internal/payments"
+	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
@@ -1066,5 +1068,230 @@ func TestConsoleSecurity_OIDCLogoutQueryAndInactiveUserNotLinked(t *testing.T) {
 	_ = logoutResp.Body.Close()
 	if loData.LogoutURL == "" || strings.Count(loData.LogoutURL, "?") != 1 || !strings.Contains(loData.LogoutURL, "tenant=acme") || !strings.Contains(loData.LogoutURL, "client_id=kloud-client") {
 		t.Fatalf("unexpected OIDC logout URL: %q", loData.LogoutURL)
+	}
+}
+
+func TestConsoleSecurity_Round3Regressions(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	ctx := context.Background()
+	adminCli := loginClient(t, env.consoleSrv.URL, "admin", "kloudadmin123")
+
+	// Register 4 users via DB to avoid IP registration limiter.
+	mkUser := func(name, email, pw string) (*model.User, *http.Client) {
+		t.Helper()
+		reg := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"`+name+`","email":"`+email+`","password":"`+pw+`"}`)
+		_ = reg.Body.Close()
+		if reg.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s status=%d", name, reg.StatusCode)
+		}
+		u, err := env.svc.Users.GetUserByUsernameOrEmail(ctx, name)
+		if err != nil {
+			t.Fatalf("get user %s: %v", name, err)
+		}
+		return u, loginClient(t, env.consoleSrv.URL, name, pw)
+	}
+
+	uOwner, ownerCli := mkUser("r3owner", "r3owner@test.local", "password123")
+	uOwner2, owner2Cli := mkUser("r3owner2", "r3owner2@test.local", "password123")
+	uDev, devCli := mkUser("r3dev", "r3dev@test.local", "password123")
+	uOut, outCli := mkUser("r3out", "r3out@test.local", "password123")
+
+	// 1. Password > 72 bytes returns 400 on register, admin create/update, and change-password.
+	longPW := strings.Repeat("a", 73)
+	rLongReg := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"longpwu","email":"longpw@test.local","password":"`+longPW+`"}`)
+	_ = rLongReg.Body.Close()
+	if rLongReg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("register >72B password expected 400, got %d", rLongReg.StatusCode)
+	}
+	rLongAdm := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/users", "", `{"username":"longpwa","email":"longpwa@test.local","password":"`+longPW+`"}`)
+	_ = rLongAdm.Body.Close()
+	if rLongAdm.StatusCode != http.StatusBadRequest {
+		t.Fatalf("admin create user >72B password expected 400, got %d", rLongAdm.StatusCode)
+	}
+	rLongUpd := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/users/"+uOut.ID.String(), "", `{"password":"`+longPW+`"}`)
+	_ = rLongUpd.Body.Close()
+	if rLongUpd.StatusCode != http.StatusBadRequest {
+		t.Fatalf("admin update user >72B password expected 400, got %d", rLongUpd.StatusCode)
+	}
+	rLongCh := consoleReq(t, outCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/change-password", "", `{"current_password":"password123","new_password":"`+longPW+`"}`)
+	_ = rLongCh.Body.Close()
+	if rLongCh.StatusCode != http.StatusBadRequest {
+		t.Fatalf("change-password >72B expected 400, got %d", rLongCh.StatusCode)
+	}
+
+	// 2. Non-member gets 403 on public bucket metadata & versions endpoints in Console.
+	pubBkt, err := env.svc.CreateBucketInOrg(ctx, "r3-pub-bkt", uOwner.ID, uOwner.ID, "us-east-1", true, false, "", 0)
+	if err != nil {
+		t.Fatalf("create pubBkt: %v", err)
+	}
+	_, _, _ = env.svc.PutObject(ctx, pubBkt, "hello.txt", strings.NewReader("hi"), "text/plain", nil)
+	for _, path := range []string{
+		"/api/v1/buckets/r3-pub-bkt",
+		"/api/v1/buckets/r3-pub-bkt/objects",
+		"/api/v1/buckets/r3-pub-bkt/versions",
+		"/api/v1/buckets/r3-pub-bkt/objects/download?key=hello.txt",
+		"/api/v1/buckets/r3-pub-bkt/objects/tags?key=hello.txt",
+	} {
+		rr := consoleReq(t, outCli, env.consoleSrv.URL, http.MethodGet, path, "", "")
+		_ = rr.Body.Close()
+		if rr.StatusCode != http.StatusForbidden {
+			t.Fatalf("non-member GET %s expected 403, got %d", path, rr.StatusCode)
+		}
+	}
+
+	// 3. Unverified custom domain squatter is evicted when the real owner verifies the domain.
+	outBkt, err := env.svc.CreateBucketInOrg(ctx, "r3-out-bkt", uOut.ID, uOut.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create outBkt: %v", err)
+	}
+	squat := &model.BucketDomain{
+		ID: uuid.New(), BucketID: outBkt.ID, Domain: "claim.r3.test",
+		VerificationToken: "squat-tok", VerifyRecordName: "_kloud-verify.claim.r3.test",
+		IsVerified: false, Mode: model.DomainModeWebsite,
+	}
+	if err := env.svc.Domains.CreateDomain(ctx, squat); err != nil {
+		t.Fatalf("create squatter domain: %v", err)
+	}
+	realDom := &model.BucketDomain{
+		ID: uuid.New(), BucketID: pubBkt.ID, Domain: "claim.r3.test",
+		VerificationToken: "real-tok", VerifyRecordName: "_kloud-verify.claim.r3.test",
+		IsVerified: false, Mode: model.DomainModeWebsite,
+	}
+	if err := env.svc.Domains.CreateDomain(ctx, realDom); err != nil {
+		t.Fatalf("expected real owner to create unverified claim despite squatter: %v", err)
+	}
+	if _, err := env.svc.Domains.SetDomainVerification(ctx, realDom.ID, true, "verified", time.Now().UTC()); err != nil {
+		t.Fatalf("SetDomainVerification: %v", err)
+	}
+	var squatCount int
+	_ = env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM bucket_domains WHERE id = $1`, squat.ID).Scan(&squatCount)
+	if squatCount != 0 {
+		t.Fatalf("expected unverified squatter domain evicted on verification, found %d", squatCount)
+	}
+
+	// 4. Personal org rejects member/invite edits with 400.
+	rPersInv := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+uOwner.ID.String()+"/invites", "", `{"email":"x@test.local","role":"viewer"}`)
+	_ = rPersInv.Body.Close()
+	if rPersInv.StatusCode != http.StatusBadRequest {
+		t.Fatalf("personal org invite expected 400, got %d", rPersInv.StatusCode)
+	}
+	rPersMem := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+uOwner.ID.String()+"/members", "", `{"identifier":"r3dev","role":"viewer"}`)
+	_ = rPersMem.Body.Close()
+	if rPersMem.StatusCode != http.StatusBadRequest {
+		t.Fatalf("personal org add member expected 400, got %d", rPersMem.StatusCode)
+	}
+
+	// 5. Team org: concurrent owner removals cannot leave 0 owners.
+	orgResp := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"R3Team","slug":"r3-team"}`)
+	var team model.Organization
+	_ = json.NewDecoder(orgResp.Body).Decode(&team)
+	_ = orgResp.Body.Close()
+	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner2.ID, model.OrgRoleOwner)
+	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uDev.ID, model.OrgRoleDeveloper)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs <- env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner.ID)
+	}()
+	go func() {
+		defer wg.Done()
+		errs <- env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner2.ID)
+	}()
+	wg.Wait()
+	close(errs)
+	var successCount, lastOwnerCount int
+	for e := range errs {
+		if e == nil {
+			successCount++
+		} else if e == repo.ErrLastOrgOwner {
+			lastOwnerCount++
+		} else {
+			t.Fatalf("unexpected concurrent RemoveMember error: %v", e)
+		}
+	}
+	if successCount != 1 || lastOwnerCount != 1 {
+		t.Fatalf("expected exactly 1 removal success and 1 ErrLastOwner, got ok=%d lastOwner=%d", successCount, lastOwnerCount)
+	}
+	// Restore both owners for subsequent checks (either goroutine may have succeeded).
+	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner.ID, model.OrgRoleOwner)
+	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner2.ID, model.OrgRoleOwner)
+
+	// 6. Team share RBAC: owner lists/deletes dev's share, ex-member blocked.
+	teamBkt, err := env.svc.CreateBucketInOrg(ctx, "r3-team-bkt", uDev.ID, team.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create teamBkt: %v", err)
+	}
+	_, _, _ = env.svc.PutObject(ctx, teamBkt, "shared.txt", strings.NewReader("shared"), "text/plain", nil)
+	shResp := consoleReq(t, devCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets/r3-team-bkt/shares", team.ID.String(), `{"key":"shared.txt"}`)
+	var shData struct {
+		Share model.ShareLink `json:"share"`
+	}
+	_ = json.NewDecoder(shResp.Body).Decode(&shData)
+	_ = shResp.Body.Close()
+	if shResp.StatusCode != http.StatusCreated {
+		t.Fatalf("dev create share status=%d", shResp.StatusCode)
+	}
+	listOwner := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodGet, "/api/v1/shares", team.ID.String(), "")
+	listRaw, _ := io.ReadAll(listOwner.Body)
+	_ = listOwner.Body.Close()
+	if !strings.Contains(string(listRaw), shData.Share.ID.String()) {
+		t.Fatalf("expected team owner to see dev's share in org list, got %s", string(listRaw))
+	}
+	listOut := consoleReq(t, outCli, env.consoleSrv.URL, http.MethodGet, "/api/v1/shares", "", "")
+	outRaw, _ := io.ReadAll(listOut.Body)
+	_ = listOut.Body.Close()
+	if strings.Contains(string(outRaw), shData.Share.ID.String()) {
+		t.Fatalf("outsider must not see team share: %s", string(outRaw))
+	}
+	delByOwner := consoleReq(t, owner2Cli, env.consoleSrv.URL, http.MethodDelete, "/api/v1/shares/"+shData.Share.ID.String(), team.ID.String(), "")
+	_ = delByOwner.Body.Close()
+	if delByOwner.StatusCode != http.StatusOK {
+		t.Fatalf("team owner deleting dev's share expected 200, got %d", delByOwner.StatusCode)
+	}
+
+	// 7. Team bucket presign picks team-org key (not personal-org key).
+	persKey, _, _ := env.svc.CreateScopedAccessKeyInOrg(ctx, uDev.ID, uDev.ID, "pers-k", nil, "", model.KeyPermReadWrite, nil)
+	teamKey, _, _ := env.svc.CreateScopedAccessKeyInOrg(ctx, uDev.ID, team.ID, "team-k", nil, "", model.KeyPermReadWrite, nil)
+	if gotID, _, err := env.svc.GetPresignCredentialForBucket(ctx, uDev, teamBkt, http.MethodGet, "shared.txt", ""); err != nil || gotID != teamKey.AccessKeyID {
+		t.Fatalf("expected auto-selected team key %q, got %q err=%v", teamKey.AccessKeyID, gotID, err)
+	}
+	if _, _, err := env.svc.GetPresignCredentialForBucket(ctx, uDev, teamBkt, http.MethodGet, "shared.txt", persKey.AccessKeyID); err != service.ErrForbidden {
+		t.Fatalf("expected ErrForbidden when presigning team bucket with personal key, got %v", err)
+	}
+
+	// 8. Team bucket quota ignores creator's personal quota_bytes.
+	smallQuota := int64(10)
+	if _, err := env.svc.Users.UpdateUser(ctx, uDev.ID, nil, nil, nil, &smallQuota); err != nil {
+		t.Fatalf("set uDev personal quota: %v", err)
+	}
+	if err := env.svc.CheckQuota(ctx, teamBkt, 1024, 0); err != nil {
+		t.Fatalf("expected team bucket CheckQuota to ignore creator personal quota, got %v", err)
+	}
+
+	// 9. Negative bucket quota and invalid billing_email return 400; partial billing account PATCH preserves custom_overage_policy.
+	negBkt := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/buckets", team.ID.String(), `{"name":"r3-neg-bkt","quota_bytes":-1}`)
+	_ = negBkt.Body.Close()
+	if negBkt.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative bucket quota expected 400, got %d", negBkt.StatusCode)
+	}
+	badBillEmail := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/billing/profile", team.ID.String(), `{"billing_email":"not-an-email"}`)
+	_ = badBillEmail.Body.Close()
+	if badBillEmail.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid billing_email expected 400, got %d", badBillEmail.StatusCode)
+	}
+	setPol := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/admin/billing/accounts/"+team.ID.String(), "", `{"custom_overage_policy":"block"}`)
+	_ = setPol.Body.Close()
+	if setPol.StatusCode != http.StatusOK {
+		t.Fatalf("set custom_overage_policy status=%d", setPol.StatusCode)
+	}
+	partial := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/admin/billing/accounts/"+team.ID.String(), "", `{"alert_threshold_pct":90}`)
+	var acct model.BillingAccount
+	_ = json.NewDecoder(partial.Body).Decode(&acct)
+	_ = partial.Body.Close()
+	if partial.StatusCode != http.StatusOK || acct.CustomOveragePolicy != "block" || acct.AlertThresholdPct != 90 {
+		t.Fatalf("partial PATCH must preserve custom_overage_policy=block, got status=%d policy=%q thr=%d", partial.StatusCode, acct.CustomOveragePolicy, acct.AlertThresholdPct)
 	}
 }

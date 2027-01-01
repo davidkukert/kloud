@@ -292,7 +292,7 @@ func (r *BucketRepo) GetUserTotalStoredBytes(ctx context.Context, ownerID uuid.U
 		SELECT COALESCE(SUM(o.size), 0)
 		FROM objects o
 		JOIN buckets b ON b.id = o.bucket_id
-		WHERE b.owner_id = $1 AND o.is_delete_marker = false
+		WHERE COALESCE(b.org_id, b.owner_id) = $1 AND o.is_delete_marker = false
 	`, ownerID).Scan(&total)
 	return total, err
 }

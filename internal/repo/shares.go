@@ -52,6 +52,50 @@ func (r *ShareRepo) GetShareBySlug(ctx context.Context, slug string) (*model.Sha
 	return s, err
 }
 
+func (r *ShareRepo) GetShareByID(ctx context.Context, id uuid.UUID) (*model.ShareLink, error) {
+	s := &model.ShareLink{}
+	err := r.pool.QueryRow(ctx, `
+		SELECT sl.id, sl.slug, sl.bucket_id, b.name, sl.object_key, sl.version_id, sl.created_by,
+		       sl.password_hash, sl.max_downloads, sl.download_count, sl.expires_at, sl.created_at
+		FROM share_links sl
+		JOIN buckets b ON b.id = sl.bucket_id
+		WHERE sl.id = $1
+	`, id).Scan(&s.ID, &s.Slug, &s.BucketID, &s.BucketName, &s.ObjectKey, &s.VersionID, &s.CreatedBy,
+		&s.PasswordHash, &s.MaxDownloads, &s.DownloadCount, &s.ExpiresAt, &s.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	s.HasPassword = s.PasswordHash != ""
+	return s, err
+}
+
+func (r *ShareRepo) ListSharesByOrg(ctx context.Context, orgID uuid.UUID) ([]model.ShareLink, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT sl.id, sl.slug, sl.bucket_id, b.name, sl.object_key, sl.version_id, sl.created_by,
+		       sl.password_hash, sl.max_downloads, sl.download_count, sl.expires_at, sl.created_at
+		FROM share_links sl
+		JOIN buckets b ON b.id = sl.bucket_id
+		WHERE COALESCE(b.org_id, b.owner_id) = $1
+		ORDER BY sl.created_at DESC
+	`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]model.ShareLink, 0)
+	for rows.Next() {
+		var s model.ShareLink
+		if err := rows.Scan(&s.ID, &s.Slug, &s.BucketID, &s.BucketName, &s.ObjectKey, &s.VersionID, &s.CreatedBy,
+			&s.PasswordHash, &s.MaxDownloads, &s.DownloadCount, &s.ExpiresAt, &s.CreatedAt); err != nil {
+			return nil, err
+		}
+		s.HasPassword = s.PasswordHash != ""
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 func (r *ShareRepo) ListShares(ctx context.Context, userID *uuid.UUID) ([]model.ShareLink, error) {
 	base := `
 		SELECT sl.id, sl.slug, sl.bucket_id, b.name, sl.object_key, sl.version_id, sl.created_by,

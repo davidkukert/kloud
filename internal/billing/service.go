@@ -28,6 +28,9 @@ import (
 // ErrPlanChangeBlocked is returned when self-service plan change is disallowed due to status, unpaid invoices, or usage over target hard limits.
 var ErrPlanChangeBlocked = errors.New("alteração de plano bloqueada")
 
+// ErrInvalidPeriod is returned when a requested billing month does not match YYYY-MM.
+var ErrInvalidPeriod = errors.New("período inválido")
+
 const (
 	defaultFlushInterval = 5 * time.Second
 	defaultCacheTTL      = 5 * time.Second
@@ -568,7 +571,7 @@ func ParsePeriodMonth(periodMonth string) (start, end, normalized string, err er
 	} else {
 		t, err = time.Parse("2006-01", periodMonth)
 		if err != nil {
-			return "", "", "", fmt.Errorf("período inválido %q (use YYYY-MM)", periodMonth)
+			return "", "", "", fmt.Errorf("%w: %q (use YYYY-MM)", ErrInvalidPeriod, periodMonth)
 		}
 	}
 	start, end = MonthBounds(t)
@@ -797,6 +800,26 @@ func (s *Service) VoidInvoice(ctx context.Context, id uuid.UUID, notes string, a
 		"invoice_number": inv.InvoiceNumber,
 		"org_id":         orgID.String(),
 		"user_id":        inv.UserID.String(),
+		"notes":          notes,
+	})
+	return inv, nil
+}
+
+// ReopenRefundedInvoice reopens a previously paid invoice after a gateway refund and invalidates billing cache.
+func (s *Service) ReopenRefundedInvoice(ctx context.Context, id uuid.UUID, notes string) (*model.BillingInvoice, error) {
+	inv, err := s.repo.ReopenRefundedInvoice(ctx, id, notes)
+	if err != nil {
+		return nil, err
+	}
+	orgID := inv.OrgID
+	if orgID == uuid.Nil {
+		orgID = inv.UserID
+	}
+	s.InvalidateCache(orgID)
+	s.recordAudit(ctx, nil, "payment-webhook", "billing.invoice.refunded", map[string]any{
+		"invoice_id":     inv.ID.String(),
+		"invoice_number": inv.InvoiceNumber,
+		"org_id":         orgID.String(),
 		"notes":          notes,
 	})
 	return inv, nil

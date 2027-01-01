@@ -240,6 +240,14 @@ func (w *Worker) RunGCOnce(ctx context.Context, gracePeriod time.Duration) (*mod
 	} else {
 		report.Errors++
 	}
+	if _, err := w.svc.Users.DeleteExpiredAuthTokens(ctx); err != nil {
+		report.Errors++
+	}
+	if w.svc.Orgs != nil {
+		if _, err := w.svc.Orgs.DeleteExpiredInvites(ctx); err != nil {
+			report.Errors++
+		}
+	}
 
 	if w.svc.Audit != nil && w.svc.Cfg.AuditRetentionDays > 0 {
 		auditCutoff := now.Add(-time.Duration(w.svc.Cfg.AuditRetentionDays) * 24 * time.Hour)

@@ -61,3 +61,13 @@ func TestSMTPSenderSTARTTLSFailsClosed(t *testing.T) {
 		t.Fatal("SMTPSender sent AUTH or MAIL FROM despite missing STARTTLS")
 	}
 }
+
+func TestBuildMIMEMessageNoDoubleCR(t *testing.T) {
+	raw := string(buildMIMEMessage("Kloud <no-reply@kloud.local>", "dest@example.com", "Assunto", "linha1\r\nlinha2\nlinha3", "<p>ola\r\nmundo</p>"))
+	if strings.Contains(raw, "\r\r\n") {
+		t.Fatalf("MIME message contains double CR (\\r\\r\\n): %q", raw)
+	}
+	if !strings.Contains(raw, "linha1\r\nlinha2\r\nlinha3") {
+		t.Fatalf("expected normalized CRLF line endings in text body: %q", raw)
+	}
+}

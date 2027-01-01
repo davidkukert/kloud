@@ -602,7 +602,11 @@ func (s *Server) handleCreateBucketReplication(w http.ResponseWriter, r *http.Re
 			writeJSONError(w, http.StatusBadRequest, "bucket de destino local não encontrado")
 			return
 		}
-		if !s.svc.CanWriteBucketCtx(r.Context(), user, dstBucket) || (dstBucket.BillingOrgID() != b.BillingOrgID() && user.Role != model.RoleAdmin) {
+		if dstBucket.BillingOrgID() != b.BillingOrgID() {
+			writeJSONError(w, http.StatusBadRequest, "replicação local exige que origem e destino pertençam à mesma organização")
+			return
+		}
+		if !s.svc.CanWriteBucketCtx(r.Context(), user, dstBucket) {
 			writeJSONError(w, http.StatusForbidden, "sem permissão para replicar para este bucket de destino")
 			return
 		}

@@ -187,11 +187,8 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		return nil, repo.ErrNotFound
 	}
 
-	// Idempotent handling: refunded is terminal; paid only accepts transition to refunded.
+	// Idempotent handling: refunded is terminal; paid retries invoice settlement to heal transient failures.
 	if tx.Status == "refunded" {
-		return tx, nil
-	}
-	if tx.Status == "paid" && ev.Status != "refunded" {
 		return tx, nil
 	}
 
@@ -206,41 +203,34 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		if ev.Currency != "" && tx.Currency != "" && !strings.EqualFold(ev.Currency, tx.Currency) {
 			return nil, ErrAmountMismatch
 		}
-	}
 
-	var paidAtPtr *time.Time
-	if ev.Status == "paid" {
 		t := ev.PaidAt
 		if t.IsZero() {
 			t = time.Now().UTC()
 		}
-		paidAtPtr = &t
-	} else if ev.Status == "refunded" && tx.PaidAt != nil {
-		t := *tx.PaidAt
-		paidAtPtr = &t
-	}
-	updated, err := s.paymentsRepo.UpdateTransactionStatus(ctx, tx.ID, ev.Status, paidAtPtr, ev.EventID, ev.Raw)
-	if err != nil {
-		return nil, err
-	}
-
-	if ev.Status == "paid" {
-		method := updated.Method
+		method := tx.Method
 		if ev.Method != "" {
 			method = ev.Method
 		}
 		_, markErr := s.billingSvc.MarkInvoicePaid(
 			ctx,
-			updated.InvoiceID,
+			tx.InvoiceID,
 			method,
-			updated.Provider+":"+updated.ProviderChargeID,
-			"Baixa automática via "+updated.Provider,
-			*paidAtPtr,
+			tx.Provider+":"+tx.ProviderChargeID,
+			"Baixa automática via "+tx.Provider,
+			t,
 			nil,
-			"payment-webhook:"+updated.Provider,
+			"payment-webhook:"+tx.Provider,
 		)
 		if markErr != nil && !errors.Is(markErr, repo.ErrInvalidTransition) {
-			return updated, markErr
+			return nil, markErr
+		}
+		if tx.Status == "paid" {
+			return tx, nil
+		}
+		updated, err := s.paymentsRepo.UpdateTransactionStatus(ctx, tx.ID, ev.Status, &t, ev.EventID, ev.Raw)
+		if err != nil {
+			return nil, err
 		}
 		s.recordAudit(ctx, "payment.webhook.settled", map[string]any{
 			"tx_id":      updated.ID.String(),
@@ -250,7 +240,28 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 			"method":     method,
 			"charge_id":  updated.ProviderChargeID,
 		})
-	} else if ev.Status == "refunded" {
+		return updated, nil
+	}
+
+	if tx.Status == "paid" && ev.Status != "refunded" {
+		return tx, nil
+	}
+
+	var paidAtPtr *time.Time
+	if ev.Status == "refunded" {
+		if _, err := s.billingSvc.ReopenRefundedInvoice(ctx, tx.InvoiceID, "Estorno/reembolso via "+tx.Provider); err != nil && !errors.Is(err, repo.ErrInvalidTransition) {
+			return nil, err
+		}
+		if tx.PaidAt != nil {
+			t := *tx.PaidAt
+			paidAtPtr = &t
+		}
+	}
+	updated, err := s.paymentsRepo.UpdateTransactionStatus(ctx, tx.ID, ev.Status, paidAtPtr, ev.EventID, ev.Raw)
+	if err != nil {
+		return nil, err
+	}
+	if ev.Status == "refunded" {
 		s.recordAudit(ctx, "payment.webhook.refunded", map[string]any{
 			"tx_id":      updated.ID.String(),
 			"invoice_id": updated.InvoiceID.String(),

@@ -106,6 +106,22 @@ func TestAWSChunkedReaderTrailerSignatureVerification(t *testing.T) {
 	if _, err := io.ReadAll(crMiss); !errors.Is(err, ErrChunkSignatureMismatch) {
 		t.Fatalf("expected ErrChunkSignatureMismatch on missing trailer sig, got: %v", err)
 	}
+
+	// Truncated stream hitting EOF right after the first chunk (missing terminating 0-byte chunk) fails.
+	truncCfg := cfg
+	truncCfg.VerifyTrailerSignature = false
+	truncStream := "b;chunk-signature=" + c1Sig + "\r\n" + string(payload) + "\r\n"
+	crTrunc := NewAWSChunkedReaderWithVerify(strings.NewReader(truncStream), truncCfg)
+	if _, err := io.ReadAll(crTrunc); !errors.Is(err, ErrChunkSignatureMismatch) {
+		t.Fatalf("expected ErrChunkSignatureMismatch on premature EOF at chunk boundary, got: %v", err)
+	}
+
+	// Truncated stream hitting EOF right at the end of chunk payload without CRLF fails.
+	truncNoCRLF := "b;chunk-signature=" + c1Sig + "\r\n" + string(payload)
+	crTruncNoCRLF := NewAWSChunkedReaderWithVerify(strings.NewReader(truncNoCRLF), truncCfg)
+	if _, err := io.ReadAll(crTruncNoCRLF); !errors.Is(err, ErrChunkSignatureMismatch) {
+		t.Fatalf("expected ErrChunkSignatureMismatch on premature EOF without CRLF, got: %v", err)
+	}
 }
 
 func TestVerifyPostPolicyHardening(t *testing.T) {

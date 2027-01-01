@@ -124,6 +124,33 @@ func TestLocalStoreMultipartAssemble(t *testing.T) {
 	}
 }
 
+func TestLocalStorePutPartUniqueStorageKeys(t *testing.T) {
+	store, err := NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	p1, err := store.PutPart("up-unique", 1, bytes.NewReader([]byte("first")), 0)
+	if err != nil {
+		t.Fatalf("PutPart 1: %v", err)
+	}
+	p2, err := store.PutPart("up-unique", 1, bytes.NewReader([]byte("second")), 0)
+	if err != nil {
+		t.Fatalf("PutPart 1 retry: %v", err)
+	}
+	if p1.StorageKey == p2.StorageKey {
+		t.Fatalf("expected unique storage keys on part overwrite, both were %q", p1.StorageKey)
+	}
+	f, err := store.Open(p1.StorageKey)
+	if err != nil {
+		t.Fatalf("expected prior part blob to stay intact: %v", err)
+	}
+	got, _ := io.ReadAll(f)
+	_ = f.Close()
+	if string(got) != "first" {
+		t.Fatalf("prior part content mutated: got %q", got)
+	}
+}
+
 type failingReader struct {
 	sent bool
 	err  error

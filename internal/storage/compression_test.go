@@ -61,6 +61,23 @@ func TestZstdAndCombinedSSE(t *testing.T) {
 	if !bytes.Equal(slice, payload[1234:1234+512]) {
 		t.Fatalf("range read mismatch after seek on zstd+sse stream")
 	}
+
+	// SeekEnd should return plaintextSize without decompressing, and subsequent Read returns EOF.
+	pos, err := rc.Seek(0, io.SeekEnd)
+	if err != nil || pos != res.Size {
+		t.Fatalf("SeekEnd: got pos=%d err=%v want=%d", pos, err, res.Size)
+	}
+	n, err := rc.Read(make([]byte, 16))
+	if n != 0 || err != io.EOF {
+		t.Fatalf("Read at SeekEnd: got n=%d err=%v want 0, io.EOF", n, err)
+	}
+	if _, err := rc.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("SeekStart after SeekEnd: %v", err)
+	}
+	again, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(again, payload) {
+		t.Fatalf("ReadAll after SeekStart mismatch: err=%v len=%d", err, len(again))
+	}
 }
 
 func TestGenerateThumbnailJPEG(t *testing.T) {

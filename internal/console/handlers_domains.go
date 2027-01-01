@@ -170,6 +170,10 @@ func (s *Server) handleVerifyBucketDomain(w http.ResponseWriter, r *http.Request
 	}
 	updated, err := s.svc.VerifyBucketDomain(r.Context(), id, req.Force)
 	if err != nil {
+		if errors.Is(err, repo.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, "este domínio já foi verificado por outro bucket")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao verificar domínio")
 		return
 	}

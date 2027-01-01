@@ -144,21 +144,9 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
-	reused := false
-	if s.svc.Cfg.DedupEnabled && sseAlgo == "" {
-		if existingKey, existingStored, _, ok := s.svc.Objects.FindReusableBlob(r.Context(), wr.SHA256Hex, comp); ok && existingKey != wr.StorageKey {
-			_ = s.svc.Store.Delete(wr.StorageKey)
-			wr.StorageKey = existingKey
-			wr.StoredSize = existingStored
-			reused = true
-		}
-	}
-
 	if s.svc.Billing != nil && wr.Size > 0 {
 		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.BillingOrgID(), "write", wr.Size); err != nil {
-			if !reused {
-				_ = s.svc.Store.Delete(wr.StorageKey)
-			}
+			_ = s.svc.Store.Delete(wr.StorageKey)
 			if errors.Is(err, service.ErrPaymentRequired) {
 				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+bucketName+"/"+key)
 				return
@@ -172,9 +160,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 
 	replacing := s.svc.ReplacingSize(r.Context(), bucket, key)
 	if err := s.svc.CheckQuota(r.Context(), bucket, wr.Size, replacing); err != nil {
-		if !reused {
-			_ = s.svc.Store.Delete(wr.StorageKey)
-		}
+		_ = s.svc.Store.Delete(wr.StorageKey)
 		if errors.Is(err, service.ErrQuotaExceeded) {
 			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+bucketName+"/"+key)
 			return
@@ -202,11 +188,10 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		RetainUntil:      retainUntil,
 		LegalHold:        legalHold,
 		Tags:             tags,
+		DedupEnabled:     s.svc.Cfg.DedupEnabled,
 	})
 	if err != nil {
-		if !reused {
-			_ = s.svc.Store.Delete(wr.StorageKey)
-		}
+		_ = s.svc.Store.Delete(wr.StorageKey)
 		if errors.Is(err, repo.ErrObjectLocked) || errors.Is(err, service.ErrObjectLocked) {
 			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is protected by Object Lock retention or legal hold.", "/"+bucketName+"/"+key)
 			return
@@ -214,7 +199,12 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
-	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != wr.StorageKey {
+	if res.RedundantStorageKey != "" && res.RedundantStorageKey != res.Version.StorageKey {
+		_ = s.svc.Store.Delete(res.RedundantStorageKey)
+		wr.StorageKey = res.Version.StorageKey
+		wr.StoredSize = res.Version.StoredSize
+	}
+	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != res.Version.StorageKey {
 		_ = s.svc.Store.Delete(res.ObsoleteStorageKey)
 	}
 
@@ -454,7 +444,11 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
-	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, "s3:GetObject", srcKey, "")
+	srcAction := "s3:GetObject"
+	if srcVersionID != "" {
+		srcAction = "s3:GetObjectVersion"
+	}
+	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, srcAction, srcKey, "")
 	if err != nil {
 		return
 	}

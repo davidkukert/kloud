@@ -288,3 +288,100 @@ func TestBillingChangePlanBlockedGuards(t *testing.T) {
 		t.Fatalf("expected ErrPlanChangeBlocked on downgrade exceeding target OverageBlock storage limit, got %v", err)
 	}
 }
+
+func TestBillingRound3Regressions(t *testing.T) {
+	svc, userRepo, bucketRepo, cleanup := setupBillingTest(t)
+	defer cleanup()
+	ctx := context.Background()
+	orgRepo := repo.NewOrgRepo(userRepo.Pool())
+
+	founder := &model.User{ID: uuid.New(), Username: "founder1", Email: "founder1@example.com", PasswordHash: "x", Role: model.RoleUser, IsActive: true}
+	successor := &model.User{ID: uuid.New(), Username: "succ1", Email: "succ1@example.com", PasswordHash: "x", Role: model.RoleUser, IsActive: true}
+	if err := userRepo.CreateUser(ctx, founder); err != nil {
+		t.Fatalf("create founder: %v", err)
+	}
+	if err := userRepo.CreateUser(ctx, successor); err != nil {
+		t.Fatalf("create successor: %v", err)
+	}
+	if _, err := orgRepo.EnsurePersonalOrg(ctx, founder); err != nil {
+		t.Fatalf("personal org founder: %v", err)
+	}
+	if _, err := orgRepo.EnsurePersonalOrg(ctx, successor); err != nil {
+		t.Fatalf("personal org successor: %v", err)
+	}
+
+	team := &model.Organization{ID: uuid.New(), Name: "TeamR3", Slug: "team-r3", IsPersonal: false, OwnerUserID: founder.ID}
+	if err := orgRepo.CreateOrg(ctx, team); err != nil {
+		t.Fatalf("create team: %v", err)
+	}
+	if err := orgRepo.UpsertMember(ctx, team.ID, successor.ID, model.OrgRoleOwner); err != nil {
+		t.Fatalf("add successor owner: %v", err)
+	}
+	teamBkt := &model.Bucket{ID: uuid.New(), Name: "team-r3-bkt", OwnerID: founder.ID, OrgID: team.ID, Region: "us-east-1", VersioningStatus: model.VersioningUnversioned}
+	if err := bucketRepo.CreateBucket(ctx, teamBkt); err != nil {
+		t.Fatalf("create team bucket: %v", err)
+	}
+	if _, err := userRepo.Pool().Exec(ctx, `INSERT INTO objects (id, bucket_id, object_key, version_id, is_latest, is_delete_marker, size, stored_size, etag, content_type, storage_key) VALUES ($1, $2, 'live.bin', 'v1', true, false, 1073741824, 1073741824, 'e1', 'application/octet-stream', 'k1')`, uuid.New(), teamBkt.ID); err != nil {
+		t.Fatalf("insert live object: %v", err)
+	}
+
+	// 1. Flush skips deleted orgs without blocking surviving orgs.
+	deletedOrgID := uuid.New()
+	svc.RecordUsage(deletedOrgID, uuid.New(), "gone-bkt", 100, 200, 1, 1)
+	svc.RecordUsage(team.ID, teamBkt.ID, teamBkt.Name, 512, 1024, 2, 3)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush failed with deleted org in batch: %v", err)
+	}
+	curMonth := time.Now().UTC().Format("2006-01")
+	_, curUsage, _, err := svc.EstimateForUser(ctx, team.ID, curMonth)
+	if err != nil {
+		t.Fatalf("EstimateForUser current month: %v", err)
+	}
+	if curUsage.EgressBytes != 512 || curUsage.IngressBytes != 1024 {
+		t.Fatalf("expected surviving org usage flushed, got egress=%d ingress=%d", curUsage.EgressBytes, curUsage.IngressBytes)
+	}
+
+	// 2. Empty past month bills 0 GiB-months even when live storage > 0.
+	pastMonth := time.Now().UTC().AddDate(0, -2, 0).Format("2006-01")
+	_, pastUsage, pastEst, err := svc.EstimateForUser(ctx, team.ID, pastMonth)
+	if err != nil {
+		t.Fatalf("EstimateForUser past month: %v", err)
+	}
+	if pastUsage.StorageGBMonths != 0 || pastUsage.PeakStorageBytes != 0 || pastEst.StorageGBMonths != 0 {
+		t.Fatalf("expected empty past month storage=0 GiB-months, got usage_gb=%f peak=%d est_gb=%f", pastUsage.StorageGBMonths, pastUsage.PeakStorageBytes, pastEst.StorageGBMonths)
+	}
+
+	// 3. Deleting former founder after ownership transfer preserves team org billing account & invoice.
+	inv, err := svc.GenerateInvoiceForUser(ctx, team.ID, curMonth, &founder.ID, founder.Username)
+	if err != nil {
+		t.Fatalf("GenerateInvoiceForUser team: %v", err)
+	}
+	if err := orgRepo.RemoveMember(ctx, team.ID, founder.ID); err != nil {
+		t.Fatalf("remove founder from team: %v", err)
+	}
+	if _, err := userRepo.Pool().Exec(ctx, `UPDATE organizations SET owner_user_id = $2 WHERE id = $1`, team.ID, successor.ID); err != nil {
+		t.Fatalf("transfer org owner_user_id: %v", err)
+	}
+	if _, err := userRepo.Pool().Exec(ctx, `UPDATE buckets SET owner_id = $2 WHERE id = $1`, teamBkt.ID, successor.ID); err != nil {
+		t.Fatalf("transfer bucket owner_id: %v", err)
+	}
+	if _, err := userRepo.Pool().Exec(ctx, `DELETE FROM organizations WHERE id = $1`, founder.ID); err != nil {
+		t.Fatalf("delete founder personal org: %v", err)
+	}
+	if err := userRepo.DeleteUser(ctx, founder.ID); err != nil {
+		t.Fatalf("delete former founder: %v", err)
+	}
+	if _, err := svc.Repo().GetAccount(ctx, team.ID); err != nil {
+		t.Fatalf("expected team billing account preserved after founder deletion, got: %v", err)
+	}
+	if _, err := svc.Repo().GetInvoice(ctx, inv.ID); err != nil {
+		t.Fatalf("expected team billing invoice preserved after founder deletion, got: %v", err)
+	}
+	var acctUID, invUID *uuid.UUID
+	if err := userRepo.Pool().QueryRow(ctx, `SELECT user_id FROM billing_accounts WHERE org_id = $1`, team.ID).Scan(&acctUID); err != nil || acctUID != nil {
+		t.Fatalf("expected billing_accounts.user_id NULL after founder deletion, got %v err=%v", acctUID, err)
+	}
+	if err := userRepo.Pool().QueryRow(ctx, `SELECT user_id FROM billing_invoices WHERE id = $1`, inv.ID).Scan(&invUID); err != nil || invUID != nil {
+		t.Fatalf("expected billing_invoices.user_id NULL after founder deletion, got %v err=%v", invUID, err)
+	}
+}

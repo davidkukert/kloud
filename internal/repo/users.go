@@ -77,11 +77,11 @@ func (r *UserRepo) GetUserByID(ctx context.Context, id uuid.UUID) (*model.User, 
 		       u.created_at, u.updated_at
 		FROM users u
 		LEFT JOIN (
-			SELECT b.owner_id, COALESCE(SUM(o.size), 0) AS used_bytes
+			SELECT COALESCE(b.org_id, b.owner_id) AS org_id, COALESCE(SUM(o.size), 0) AS used_bytes
 			FROM buckets b
 			LEFT JOIN objects o ON o.bucket_id = b.id AND o.is_delete_marker = false
-			GROUP BY b.owner_id
-		) agg ON agg.owner_id = u.id
+			GROUP BY COALESCE(b.org_id, b.owner_id)
+		) agg ON agg.org_id = u.id
 		WHERE u.id = $1
 	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.EmailVerified, &u.EmailVerifiedAt, &u.PasswordHash, &u.Role, &u.IsActive, &u.QuotaBytes, &u.UsedBytes, &u.TOTPSecretEnc, &u.TOTPEnabled, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -130,15 +130,18 @@ func (r *UserRepo) LinkUserOIDCSubject(ctx context.Context, userID uuid.UUID, su
 	return tag.RowsAffected() == 1, nil
 }
 
-func (r *UserRepo) SyncOIDCUserProfile(ctx context.Context, userID uuid.UUID, email, displayName, role string) (*model.User, error) {
+func (r *UserRepo) SyncOIDCUserProfile(ctx context.Context, userID uuid.UUID, email string, emailVerified bool, displayName, role string) (*model.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	displayName = strings.TrimSpace(displayName)
 	if email != "" {
 		_, err := r.pool.Exec(ctx, `
 			UPDATE users
-			SET email = $2, email_verified = true, email_verified_at = COALESCE(email_verified_at, NOW()), updated_at = NOW()
+			SET email = $2,
+			    email_verified = $3,
+			    email_verified_at = CASE WHEN $3 THEN NOW() ELSE NULL END,
+			    updated_at = NOW()
 			WHERE id = $1 AND lower(email) <> $2
-		`, userID, email)
+		`, userID, email, emailVerified)
 		if isUniqueViolation(err) {
 			slog.Warn("oidc email sync skipped due to conflict", "user_id", userID, "email", email)
 		} else if err != nil {
@@ -149,23 +152,23 @@ func (r *UserRepo) SyncOIDCUserProfile(ctx context.Context, userID uuid.UUID, em
 		if _, err := r.pool.Exec(ctx, `
 			UPDATE users
 			SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
-			    email_verified = true,
-			    email_verified_at = COALESCE(email_verified_at, NOW()),
+			    email_verified = CASE WHEN $4 THEN true ELSE email_verified END,
+			    email_verified_at = CASE WHEN $4 THEN COALESCE(email_verified_at, NOW()) ELSE email_verified_at END,
 			    role = $3,
 			    updated_at = NOW()
 			WHERE id = $1
-		`, userID, displayName, role); err != nil {
+		`, userID, displayName, role, emailVerified); err != nil {
 			return nil, err
 		}
 	} else {
 		if _, err := r.pool.Exec(ctx, `
 			UPDATE users
 			SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
-			    email_verified = true,
-			    email_verified_at = COALESCE(email_verified_at, NOW()),
+			    email_verified = CASE WHEN $3 THEN true ELSE email_verified END,
+			    email_verified_at = CASE WHEN $3 THEN COALESCE(email_verified_at, NOW()) ELSE email_verified_at END,
 			    updated_at = NOW()
 			WHERE id = $1
-		`, userID, displayName); err != nil {
+		`, userID, displayName, emailVerified); err != nil {
 			return nil, err
 		}
 	}
@@ -179,11 +182,11 @@ func (r *UserRepo) ListUsers(ctx context.Context) ([]model.User, error) {
 		       u.created_at, u.updated_at
 		FROM users u
 		LEFT JOIN (
-			SELECT b.owner_id, COALESCE(SUM(o.size), 0) AS used_bytes
+			SELECT COALESCE(b.org_id, b.owner_id) AS org_id, COALESCE(SUM(o.size), 0) AS used_bytes
 			FROM buckets b
 			LEFT JOIN objects o ON o.bucket_id = b.id AND o.is_delete_marker = false
-			GROUP BY b.owner_id
-		) agg ON agg.owner_id = u.id
+			GROUP BY COALESCE(b.org_id, b.owner_id)
+		) agg ON agg.org_id = u.id
 		ORDER BY u.created_at ASC
 	`)
 	if err != nil {
@@ -580,6 +583,14 @@ func (r *UserRepo) DeleteUserSessions(ctx context.Context, userID uuid.UUID) err
 
 func (r *UserRepo) DeleteExpiredSessions(ctx context.Context) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= NOW()`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (r *UserRepo) DeleteExpiredAuthTokens(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM auth_tokens WHERE expires_at < NOW() OR used_at < NOW() - INTERVAL '7 days'`)
 	if err != nil {
 		return 0, err
 	}

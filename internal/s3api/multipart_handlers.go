@@ -115,7 +115,11 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-copy-source header.", "/"+dstBucketName+"/"+dstKey)
 		return
 	}
-	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, "s3:GetObject", srcKey, "")
+	srcAction := "s3:GetObject"
+	if srcVersionID != "" {
+		srcAction = "s3:GetObjectVersion"
+	}
+	srcBucket, err := s.loadBucketForActionKey(w, r, user, ak, srcBucketName, srcAction, srcKey, "")
 	if err != nil {
 		return
 	}
@@ -229,6 +233,8 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 			writeS3Error(w, r, http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found or did not match ETag.", "/"+bucketName+"/"+key)
 		case errors.Is(err, service.ErrQuotaExceeded):
 			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded for bucket or account.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrObjectLocked), errors.Is(err, repo.ErrObjectLocked):
+			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is protected by Object Lock retention or legal hold.", "/"+bucketName+"/"+key)
 		default:
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}

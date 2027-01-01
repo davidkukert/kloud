@@ -1896,9 +1896,13 @@ async function openBucketSettingsModal(activeTab = 'general') {
     });
     const delBtn = el('btn-delete-policy');
     if (delBtn) delBtn.addEventListener('click', async () => {
-      await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/policy`, { method: 'DELETE' });
-      showToast('Política removida');
-      openBucketSettingsModal('policy');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/policy`, { method: 'DELETE' });
+        showToast('Política removida');
+        openBucketSettingsModal('policy');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     });
     el('btn-save-policy').addEventListener('click', async () => {
       const errBox = el('policy-err');
@@ -1951,9 +1955,13 @@ async function openBucketSettingsModal(activeTab = 'general') {
     `;
     const delBtn = el('btn-delete-cors');
     if (delBtn) delBtn.addEventListener('click', async () => {
-      await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/cors`, { method: 'DELETE' });
-      showToast('CORS removido');
-      openBucketSettingsModal('cors');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/cors`, { method: 'DELETE' });
+        showToast('CORS removido');
+        openBucketSettingsModal('cors');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     });
     el('btn-save-cors').addEventListener('click', async () => {
       const errBox = el('cors-err');
@@ -2135,9 +2143,13 @@ async function openBucketSettingsModal(activeTab = 'general') {
     `;
     const disBtn = el('btn-disable-ws');
     if (disBtn) disBtn.addEventListener('click', async () => {
-      await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/website`, { method: 'DELETE' });
-      showToast('Hospedagem estática desativada');
-      openBucketSettingsModal('website');
+      try {
+        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/website`, { method: 'DELETE' });
+        showToast('Hospedagem estática desativada');
+        openBucketSettingsModal('website');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     });
     el('ws-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -2449,9 +2461,13 @@ async function openBucketSettingsModal(activeTab = 'general') {
     });
     content.querySelectorAll('[data-del-rep]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication/${btn.dataset.delRep}`, { method: 'DELETE' });
-        showToast('Regra removida');
-        openBucketSettingsModal('replication');
+        try {
+          await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/replication/${btn.dataset.delRep}`, { method: 'DELETE' });
+          showToast('Regra removida');
+          openBucketSettingsModal('replication');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
       });
     });
     el('rep-form').addEventListener('submit', async (e) => {
@@ -2536,6 +2552,8 @@ async function enqueueUploads(files) {
   });
   renderUploadTray();
 
+  let okCount = 0;
+  let errCount = 0;
   for (const t of tasks) {
     try {
       await uploadFileWithProgress(bucketName, t.key, t.file, (pct) => {
@@ -2544,14 +2562,20 @@ async function enqueueUploads(files) {
       });
       t.item.progress = 100;
       t.item.status = 'done';
+      okCount++;
     } catch (err) {
       t.item.status = 'error';
       t.item.error = err.message;
+      errCount++;
       showToast(`Erro ao enviar ${t.item.name}: ${err.message}`, 'error');
     }
     renderUploadTray();
   }
-  showToast(tasks.length === 1 ? 'Upload concluído' : `${tasks.length} uploads processados`);
+  if (okCount > 0 && errCount === 0) {
+    showToast(okCount === 1 ? 'Upload concluído' : `${okCount} uploads concluídos`);
+  } else if (okCount > 0 && errCount > 0) {
+    showToast(`${okCount} upload(s) concluído(s), ${errCount} falharam`, 'error');
+  }
   maybeScheduleUploadAutoClose();
   if (state.view === 'explorer' && state.currentBucket?.name === bucketName) {
     renderExplorerView();
@@ -2645,9 +2669,11 @@ async function renderDrawerDetails() {
     previewHtml = `<div class="preview-box"><pre id="text-preview-slot">Carregando prévia...</pre></div>`;
   }
 
+  const encodedKey = obj.key.split('/').map(encodeURIComponent).join('/');
+  const pubUrl = `${state.s3PublicURL}/${encodeURIComponent(bucketName)}/${encodedKey}`;
   const publicUrlHtml = state.currentBucket.is_public
     ? `<div class="inline-alert inline-alert-info" style="word-break:break-all;">
-        <strong>URL pública:</strong> <a href="${escapeHtml(state.s3PublicURL + '/' + bucketName + '/' + obj.key)}" target="_blank" rel="noopener">${escapeHtml(state.s3PublicURL + '/' + bucketName + '/' + obj.key)}</a>
+        <strong>URL pública:</strong> <a href="${escapeHtml(pubUrl)}" target="_blank" rel="noopener">${escapeHtml(pubUrl)}</a>
       </div>`
     : '';
 
@@ -3463,10 +3489,14 @@ async function renderUsersView() {
         el('user-quota-form').addEventListener('submit', async (e) => {
           e.preventDefault();
           const gb = Number(el('edit-user-quota-gb').value) || 0;
-          await apiRequest(`/api/v1/users/${uid}`, { method: 'PATCH', body: { quota_bytes: Math.round(gb * GB) } });
-          closeModal();
-          showToast('Cota atualizada');
-          renderUsersView();
+          try {
+            await apiRequest(`/api/v1/users/${uid}`, { method: 'PATCH', body: { quota_bytes: Math.round(gb * GB) } });
+            closeModal();
+            showToast('Cota atualizada');
+            renderUsersView();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
         });
       });
     });
@@ -4359,12 +4389,12 @@ function openPlanModal(plan) {
       monthly_price_cents: Number(el('pl-price').value) || 0,
       included_storage_bytes: (Number(el('pl-stor-gb').value) || 0) * GB,
       included_egress_bytes: (Number(el('pl-egr-gb').value) || 0) * GB,
-      included_ingress_bytes: 0,
+      included_ingress_bytes: plan?.included_ingress_bytes ?? 0,
       included_class_a_ops: Number(el('pl-ca').value) || 0,
       included_class_b_ops: Number(el('pl-cb').value) || 0,
       overage_storage_cents_per_gb: Number(el('pl-ov-stor').value) || 0,
       overage_egress_cents_per_gb: Number(el('pl-ov-egr').value) || 0,
-      overage_ingress_cents_per_gb: 0,
+      overage_ingress_cents_per_gb: plan?.overage_ingress_cents_per_gb ?? 0,
       overage_class_a_cents_per_10k: Number(el('pl-ov-ca').value) || 0,
       overage_class_b_cents_per_10k: Number(el('pl-ov-cb').value) || 0,
       overage_policy: el('pl-policy').value,
