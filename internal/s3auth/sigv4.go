@@ -157,6 +157,9 @@ func verifyHeaderAuth(r *http.Request, header string, lookup SecretLookupFunc) (
 	}
 
 	signedHeaders := strings.Split(signedHeadersRaw, ";")
+	if !containsSignedHeader(signedHeaders, "host") {
+		return nil, ErrMalformedAuth
+	}
 	canonHeaders, normalizedSigned, err := buildCanonicalHeaders(r, signedHeaders)
 	if err != nil {
 		return nil, err
@@ -243,6 +246,9 @@ func verifyQueryAuth(r *http.Request, q url.Values, lookup SecretLookupFunc) (*A
 	}
 
 	signedHeaders := strings.Split(signedHeadersRaw, ";")
+	if !containsSignedHeader(signedHeaders, "host") {
+		return nil, ErrMalformedAuth
+	}
 	canonHeaders, normalizedSigned, err := buildCanonicalHeaders(r, signedHeaders)
 	if err != nil {
 		return nil, err
@@ -277,6 +283,15 @@ func verifyQueryAuth(r *http.Request, q url.Values, lookup SecretLookupFunc) (*A
 		PayloadHash: payloadHash,
 		Caller:      caller,
 	}, nil
+}
+
+func containsSignedHeader(headers []string, target string) bool {
+	for _, h := range headers {
+		if strings.EqualFold(strings.TrimSpace(h), target) {
+			return true
+		}
+	}
+	return false
 }
 
 // PresignOptions configures generation of an S3 SigV4 presigned URL.

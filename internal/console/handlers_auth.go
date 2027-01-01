@@ -72,7 +72,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
+	ipKey := "ip:" + s.realIP(r)
 	limitKey := s.realIP(r) + ":" + strings.ToLower(identifier)
+	if allowed, retryAfter := s.ipLoginLimiter.Allow(ipKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de login a partir deste IP; aguarde alguns minutos")
+		return
+	}
 	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de login; aguarde alguns minutos")
@@ -82,6 +88,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := s.svc.AuthenticateUser(r.Context(), identifier, req.Password)
 	if err != nil {
 		s.loginLimiter.RecordFailure(limitKey, now)
+		s.ipLoginLimiter.RecordFailure(ipKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "credenciais inválidas ou conta desativada")
 		return
 	}
@@ -107,6 +114,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		secret, decErr := s.svc.Cipher.Decrypt(user.TOTPSecretEnc)
 		if decErr != nil || !s.verifyAndConsumeTOTP(user.ID, secret, code, now) {
 			s.loginLimiter.RecordFailure(limitKey, now)
+			s.ipLoginLimiter.RecordFailure(ipKey, now)
 			writeJSONError(w, http.StatusUnauthorized, "código 2FA inválido")
 			return
 		}
@@ -183,6 +191,13 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
+	now := time.Now()
+	limitKey := "2fa:" + user.ID.String()
+	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de verificação 2FA; aguarde alguns minutos")
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -196,10 +211,12 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret, err := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc)
-	if err != nil || !crypto.ValidateTOTP(secret, req.Code, time.Now()) {
+	if err != nil || !s.verifyAndConsumeTOTP(user.ID, secret, req.Code, now) {
+		s.loginLimiter.RecordFailure(limitKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "código inválido; verifique o horário do dispositivo")
 		return
 	}
+	s.loginLimiter.Reset(limitKey)
 	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, fresh.TOTPSecretEnc, true); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao ativar 2FA")
 		return
@@ -214,6 +231,13 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
+	now := time.Now()
+	limitKey := "2fa:" + user.ID.String()
+	if allowed, retryAfter := s.loginLimiter.Allow(limitKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de verificação 2FA; aguarde alguns minutos")
+		return
+	}
 	var req struct {
 		Password string `json:"password"`
 		Code     string `json:"code"`
@@ -229,7 +253,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	}
 	verified := false
 	if req.Code != "" && fresh.TOTPSecretEnc != "" {
-		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && s.verifyAndConsumeTOTP(user.ID, secret, req.Code, time.Now()) {
+		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && s.verifyAndConsumeTOTP(user.ID, secret, req.Code, now) {
 			verified = true
 		}
 	}
@@ -239,9 +263,11 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !verified {
+		s.loginLimiter.RecordFailure(limitKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "informe a senha atual ou um código 2FA válido")
 		return
 	}
+	s.loginLimiter.Reset(limitKey)
 	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, "", false); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao desativar 2FA")
 		return

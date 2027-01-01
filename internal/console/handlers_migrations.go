@@ -185,8 +185,8 @@ func (s *Server) handleGetMigration(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureMigratorReady(w) {
 		return
 	}
-	orgID, _, err := s.resolveActiveOrg(r)
-	if err != nil {
+	orgID, role, err := s.resolveActiveOrg(r)
+	if err != nil || !model.OrgRoleCanReadBuckets(role) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}

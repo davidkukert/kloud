@@ -99,6 +99,12 @@ func (s *Server) handlePutBucketObjectLock(w http.ResponseWriter, r *http.Reques
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
+	if enabled && bucket.VersioningStatus != model.VersioningEnabled {
+		if err := s.svc.Buckets.UpdateBucketVersioning(r.Context(), bucket.ID, model.VersioningEnabled); err != nil {
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 }
 

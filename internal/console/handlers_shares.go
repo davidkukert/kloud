@@ -85,6 +85,9 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
+	if !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", 0) {
+		return
+	}
 	var req struct {
 		Key          string `json:"key"`
 		VersionID    string `json:"version_id"`

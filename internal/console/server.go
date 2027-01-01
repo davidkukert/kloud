@@ -45,6 +45,8 @@ type Server struct {
 	payments       *payments.Service
 	migrator       *migrator.Worker
 	loginLimiter   *ratelimit.SlidingWindowLimiter
+	ipLoginLimiter *ratelimit.SlidingWindowLimiter
+	regLimiter     *ratelimit.SlidingWindowLimiter
 	trustedProxies []netip.Prefix
 	mux            *http.ServeMux
 	static         fs.FS
@@ -61,11 +63,21 @@ func NewServer(svc *service.StorageService, pool *pgxpool.Pool, lcWorkers ...*li
 	if len(lcWorkers) > 0 {
 		lw = lcWorkers[0]
 	}
+	ipMax := svc.Cfg.LoginMaxAttempts * 4
+	if ipMax < 20 {
+		ipMax = 20
+	}
+	regMax := svc.Cfg.LoginMaxAttempts
+	if regMax < 5 {
+		regMax = 5
+	}
 	s := &Server{
 		svc:            svc,
 		pool:           pool,
 		lifecycle:      lw,
 		loginLimiter:   ratelimit.NewSlidingWindowLimiter(svc.Cfg.LoginMaxAttempts, svc.Cfg.LoginWindow),
+		ipLoginLimiter: ratelimit.NewSlidingWindowLimiter(ipMax, svc.Cfg.LoginWindow),
+		regLimiter:     ratelimit.NewSlidingWindowLimiter(regMax, svc.Cfg.LoginWindow),
 		trustedProxies: netutil.ParseCIDRs(svc.Cfg.TrustedProxies),
 		mux:            http.NewServeMux(),
 		static:         web.StaticFS(),
@@ -135,10 +147,9 @@ func (s *Server) checkCSRF(r *http.Request) bool {
 			return false
 		}
 	} else if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-		if u, err := url.Parse(ref); err == nil && u.Scheme != "" && u.Host != "" {
-			if !s.isAllowedConsoleOrigin(r, u.Scheme+"://"+u.Host) {
-				return false
-			}
+		u, err := url.Parse(ref)
+		if err != nil || u.Scheme == "" || u.Host == "" || !s.isAllowedConsoleOrigin(r, u.Scheme+"://"+u.Host) {
+			return false
 		}
 	}
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))

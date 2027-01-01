@@ -233,3 +233,64 @@ func TestAWSChunkedSignatureVerification(t *testing.T) {
 		t.Fatalf("expected ErrChunkSignatureMismatch for bad end chunk sig, got %v", err)
 	}
 }
+
+func TestVerifyRequestRequiresHostSignedHeader(t *testing.T) {
+	fixed := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	origNow := NowFunc
+	NowFunc = func() time.Time { return fixed }
+	defer func() { NowFunc = origNow }()
+
+	const ak = "KLDHOSTTEST123456789"
+	const sk = "secretHostTestKey12345678901234567890"
+	lookup := func(id string) (string, any, error) {
+		if id == ak {
+			return sk, "user-1", nil
+		}
+		return "", nil, ErrInvalidAccessID
+	}
+
+	dateStr := fixed.UTC().Format(DateFormat)
+	amzDate := fixed.UTC().Format(TimeFormat)
+	scope := fmt.Sprintf("%s/us-east-1/s3/aws4_request", dateStr)
+
+	// Header auth omitting host from SignedHeaders must fail with ErrMalformedAuth.
+	req := httptest.NewRequest(http.MethodGet, "http://bucket-a.s3.test/file.txt", nil)
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", EmptyPayloadHash)
+	signed := []string{"x-amz-content-sha256", "x-amz-date"}
+	canonHeaders, normSigned, _ := buildCanonicalHeaders(req, signed)
+	canonReq := strings.Join([]string{
+		req.Method,
+		canonicalURI(req.URL),
+		CanonicalQueryString(req.URL.RawQuery, false),
+		canonHeaders,
+		normSigned,
+		EmptyPayloadHash,
+	}, "\n")
+	sts := strings.Join([]string{Algorithm, amzDate, scope, sha256Hex([]byte(canonReq))}, "\n")
+	sig := computeSignature(sk, dateStr, "us-east-1", ServiceS3, sts)
+	req.Header.Set("Authorization", fmt.Sprintf("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s", Algorithm, ak, scope, normSigned, sig))
+	if _, err := VerifyRequest(req, lookup, "us-east-1"); err != ErrMalformedAuth {
+		t.Fatalf("header auth without host in SignedHeaders: expected ErrMalformedAuth, got %v", err)
+	}
+
+	// Query presigned auth omitting host from X-Amz-SignedHeaders must fail with ErrMalformedAuth.
+	qReq := httptest.NewRequest(http.MethodGet, "http://bucket-a.s3.test/file.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential="+ak+"%2F"+strings.ReplaceAll(scope, "/", "%2F")+"&X-Amz-Date="+amzDate+"&X-Amz-Expires=300&X-Amz-SignedHeaders=x-amz-date", nil)
+	qCanonH, qNormS, _ := buildCanonicalHeaders(qReq, []string{"x-amz-date"})
+	qCanonReq := strings.Join([]string{
+		qReq.Method,
+		canonicalURI(qReq.URL),
+		CanonicalQueryString(qReq.URL.RawQuery, true),
+		qCanonH,
+		qNormS,
+		UnsignedPayload,
+	}, "\n")
+	qSTS := strings.Join([]string{Algorithm, amzDate, scope, sha256Hex([]byte(qCanonReq))}, "\n")
+	qSig := computeSignature(sk, dateStr, "us-east-1", ServiceS3, qSTS)
+	q := qReq.URL.Query()
+	q.Set("X-Amz-Signature", qSig)
+	qReq.URL.RawQuery = q.Encode()
+	if _, err := VerifyRequest(qReq, lookup, "us-east-1"); err != ErrMalformedAuth {
+		t.Fatalf("query auth without host in SignedHeaders: expected ErrMalformedAuth, got %v", err)
+	}
+}

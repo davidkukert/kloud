@@ -13,6 +13,7 @@ import (
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
+	"github.com/davidkukert/kloud/internal/storage"
 )
 
 func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
@@ -63,11 +64,21 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 	}
 
 	body := makeChunkReader(r, authRes)
-	part, err := s.svc.UploadPart(r.Context(), bucket, key, uploadID, partNum, body)
+	part, err := s.svc.UploadPartWithChecksum(r.Context(), bucket, key, uploadID, partNum, body, r.Header.Get("Content-MD5"), r.Header.Get("X-Amz-Content-Sha256"))
 	if err != nil {
 		switch {
 		case errors.Is(err, s3auth.ErrChunkSignatureMismatch):
 			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrBadDigest):
+			writeS3Error(w, r, http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrSHA256Mismatch):
+			writeS3Error(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", "/"+bucketName+"/"+key)
+		case errors.Is(err, storage.ErrMaxUploadSizeExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrPaymentRequired):
+			writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrPlanLimitExceeded):
+			writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+bucketName+"/"+key)
 		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+bucketName+"/"+key)
 		case errors.Is(err, service.ErrQuotaExceeded):
@@ -128,6 +139,7 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 	defer rc.Close()
 
 	var reader io.Reader = rc
+	copySize := srcObj.Size
 	if rangeHeader := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-Range")); rangeHeader != "" {
 		start, end, ok := parseByteRange(rangeHeader, srcObj.Size)
 		if !ok {
@@ -138,16 +150,39 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
 			return
 		}
-		reader = io.LimitReader(rc, end-start+1)
+		copySize = end - start + 1
+		reader = io.LimitReader(rc, copySize)
+	}
+
+	if s.svc.Billing != nil && copySize > 0 {
+		if err := s.svc.Billing.CheckAccess(r.Context(), dstBucket.BillingOrgID(), "write", copySize); err != nil {
+			if errors.Is(err, service.ErrPaymentRequired) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+dstBucketName+"/"+dstKey)
+				return
+			}
+			if errors.Is(err, service.ErrPlanLimitExceeded) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+dstBucketName+"/"+dstKey)
+				return
+			}
+		}
 	}
 
 	part, err := s.svc.UploadPart(r.Context(), dstBucket, dstKey, uploadID, partNum, reader)
 	if err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
+		switch {
+		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+dstBucketName+"/"+dstKey)
-			return
+		case errors.Is(err, service.ErrQuotaExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "QuotaExceeded", "Storage quota exceeded.", "/"+dstBucketName+"/"+dstKey)
+		case errors.Is(err, storage.ErrMaxUploadSizeExceeded):
+			writeS3Error(w, r, http.StatusBadRequest, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", "/"+dstBucketName+"/"+dstKey)
+		case errors.Is(err, service.ErrPaymentRequired):
+			writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+dstBucketName+"/"+dstKey)
+		case errors.Is(err, service.ErrPlanLimitExceeded):
+			writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+dstBucketName+"/"+dstKey)
+		default:
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
 		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+dstBucketName+"/"+dstKey)
 		return
 	}
 

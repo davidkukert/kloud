@@ -17,6 +17,7 @@ import (
 	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/davidkukert/kloud/internal/s3auth"
 	"github.com/davidkukert/kloud/internal/service"
+	"github.com/davidkukert/kloud/internal/storage"
 )
 
 func extractUserMetadata(h http.Header) map[string]string {
@@ -117,6 +118,10 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
 			return
 		}
+		if errors.Is(err, storage.ErrMaxUploadSizeExceeded) {
+			writeS3Error(w, r, http.StatusBadRequest, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size.", "/"+bucketName+"/"+key)
+			return
+		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
@@ -146,6 +151,22 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 			wr.StorageKey = existingKey
 			wr.StoredSize = existingStored
 			reused = true
+		}
+	}
+
+	if s.svc.Billing != nil && wr.Size > 0 {
+		if err := s.svc.Billing.CheckAccess(r.Context(), bucket.BillingOrgID(), "write", wr.Size); err != nil {
+			if !reused {
+				_ = s.svc.Store.Delete(wr.StorageKey)
+			}
+			if errors.Is(err, service.ErrPaymentRequired) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+bucketName+"/"+key)
+				return
+			}
+			if errors.Is(err, service.ErrPlanLimitExceeded) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+bucketName+"/"+key)
+				return
+			}
 		}
 	}
 
@@ -185,6 +206,10 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 	if err != nil {
 		if !reused {
 			_ = s.svc.Store.Delete(wr.StorageKey)
+		}
+		if errors.Is(err, repo.ErrObjectLocked) || errors.Is(err, service.ErrObjectLocked) {
+			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is protected by Object Lock retention or legal hold.", "/"+bucketName+"/"+key)
+			return
 		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
@@ -386,11 +411,15 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 }
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
-	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:DeleteObject", key, "")
+	versionID := r.URL.Query().Get("versionId")
+	action := "s3:DeleteObject"
+	if versionID != "" {
+		action = "s3:DeleteObjectVersion"
+	}
+	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, action, key, "")
 	if err != nil {
 		return
 	}
-	versionID := r.URL.Query().Get("versionId")
 	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
 	res, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, key, versionID, bypass)
 	if err != nil {
@@ -439,6 +468,19 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 	if err != nil || srcObj.IsDeleteMarker {
 		writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
 		return
+	}
+
+	if s.svc.Billing != nil && srcObj.Size > 0 {
+		if err := s.svc.Billing.CheckAccess(r.Context(), dstBucket.BillingOrgID(), "write", srcObj.Size); err != nil {
+			if errors.Is(err, service.ErrPaymentRequired) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "PaymentRequired", "Account suspended due to overdue invoice.", "/"+dstBucketName+"/"+dstKey)
+				return
+			}
+			if errors.Is(err, service.ErrPlanLimitExceeded) {
+				writeS3Error(w, r, http.StatusPaymentRequired, "QuotaExceeded", "Plan usage limit exceeded.", "/"+dstBucketName+"/"+dstKey)
+				return
+			}
+		}
 	}
 
 	contentType := srcObj.ContentType

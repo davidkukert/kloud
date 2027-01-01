@@ -387,6 +387,29 @@ func (s *Server) handleAdminBillingCreatePlan(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusCreated, p)
 }
 
+type planUpdatePayload struct {
+	Slug                     *string `json:"slug"`
+	Name                     *string `json:"name"`
+	Description              *string `json:"description"`
+	Currency                 *string `json:"currency"`
+	MonthlyPriceCents        *int64  `json:"monthly_price_cents"`
+	IncludedStorageBytes     *int64  `json:"included_storage_bytes"`
+	IncludedEgressBytes      *int64  `json:"included_egress_bytes"`
+	IncludedIngressBytes     *int64  `json:"included_ingress_bytes"`
+	IncludedClassAOps        *int64  `json:"included_class_a_ops"`
+	IncludedClassBOps        *int64  `json:"included_class_b_ops"`
+	OverageStorageCentsPerGB *int64  `json:"overage_storage_cents_per_gb"`
+	OverageEgressCentsPerGB  *int64  `json:"overage_egress_cents_per_gb"`
+	OverageIngressCentsPerGB *int64  `json:"overage_ingress_cents_per_gb"`
+	OverageClassACentsPer10k *int64  `json:"overage_class_a_cents_per_10k"`
+	OverageClassBCentsPer10k *int64  `json:"overage_class_b_cents_per_10k"`
+	OveragePolicy            *string `json:"overage_policy"`
+	BlockOnOverdue           *bool   `json:"block_on_overdue"`
+	GracePeriodDays          *int    `json:"grace_period_days"`
+	IsActive                 *bool   `json:"is_active"`
+	IsDefault                *bool   `json:"is_default"`
+}
+
 func (s *Server) handleAdminBillingUpdatePlan(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureBillingReady(w) {
 		return
@@ -405,43 +428,67 @@ func (s *Server) handleAdminBillingUpdatePlan(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar plano")
 		return
 	}
-	var req planPayload
+	var req planUpdatePayload
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
-	if req.Slug != "" {
-		slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if req.Slug != nil && *req.Slug != "" {
+		slug := strings.ToLower(strings.TrimSpace(*req.Slug))
 		if !planSlugRe.MatchString(slug) {
 			writeJSONError(w, http.StatusBadRequest, "slug inválido")
 			return
 		}
 		existing.Slug = slug
 	}
-	if strings.TrimSpace(req.Name) != "" {
-		existing.Name = strings.TrimSpace(req.Name)
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		existing.Name = strings.TrimSpace(*req.Name)
 	}
-	existing.Description = strings.TrimSpace(req.Description)
-	if strings.TrimSpace(req.Currency) != "" {
-		existing.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
+	if req.Description != nil {
+		existing.Description = strings.TrimSpace(*req.Description)
 	}
-	existing.MonthlyPriceCents = maxInt64(req.MonthlyPriceCents, 0)
-	existing.IncludedStorageBytes = maxInt64(req.IncludedStorageBytes, 0)
-	existing.IncludedEgressBytes = maxInt64(req.IncludedEgressBytes, 0)
-	existing.IncludedIngressBytes = maxInt64(req.IncludedIngressBytes, 0)
-	existing.IncludedClassAOps = maxInt64(req.IncludedClassAOps, 0)
-	existing.IncludedClassBOps = maxInt64(req.IncludedClassBOps, 0)
-	existing.OverageStorageCentsPerGB = maxInt64(req.OverageStorageCentsPerGB, 0)
-	existing.OverageEgressCentsPerGB = maxInt64(req.OverageEgressCentsPerGB, 0)
-	existing.OverageIngressCentsPerGB = maxInt64(req.OverageIngressCentsPerGB, 0)
-	existing.OverageClassACentsPer10k = maxInt64(req.OverageClassACentsPer10k, 0)
-	existing.OverageClassBCentsPer10k = maxInt64(req.OverageClassBCentsPer10k, 0)
-	if req.OveragePolicy != "" {
-		if !validOveragePolicy(req.OveragePolicy, false) {
+	if req.Currency != nil && strings.TrimSpace(*req.Currency) != "" {
+		existing.Currency = strings.ToUpper(strings.TrimSpace(*req.Currency))
+	}
+	if req.MonthlyPriceCents != nil {
+		existing.MonthlyPriceCents = maxInt64(*req.MonthlyPriceCents, 0)
+	}
+	if req.IncludedStorageBytes != nil {
+		existing.IncludedStorageBytes = maxInt64(*req.IncludedStorageBytes, 0)
+	}
+	if req.IncludedEgressBytes != nil {
+		existing.IncludedEgressBytes = maxInt64(*req.IncludedEgressBytes, 0)
+	}
+	if req.IncludedIngressBytes != nil {
+		existing.IncludedIngressBytes = maxInt64(*req.IncludedIngressBytes, 0)
+	}
+	if req.IncludedClassAOps != nil {
+		existing.IncludedClassAOps = maxInt64(*req.IncludedClassAOps, 0)
+	}
+	if req.IncludedClassBOps != nil {
+		existing.IncludedClassBOps = maxInt64(*req.IncludedClassBOps, 0)
+	}
+	if req.OverageStorageCentsPerGB != nil {
+		existing.OverageStorageCentsPerGB = maxInt64(*req.OverageStorageCentsPerGB, 0)
+	}
+	if req.OverageEgressCentsPerGB != nil {
+		existing.OverageEgressCentsPerGB = maxInt64(*req.OverageEgressCentsPerGB, 0)
+	}
+	if req.OverageIngressCentsPerGB != nil {
+		existing.OverageIngressCentsPerGB = maxInt64(*req.OverageIngressCentsPerGB, 0)
+	}
+	if req.OverageClassACentsPer10k != nil {
+		existing.OverageClassACentsPer10k = maxInt64(*req.OverageClassACentsPer10k, 0)
+	}
+	if req.OverageClassBCentsPer10k != nil {
+		existing.OverageClassBCentsPer10k = maxInt64(*req.OverageClassBCentsPer10k, 0)
+	}
+	if req.OveragePolicy != nil && *req.OveragePolicy != "" {
+		if !validOveragePolicy(*req.OveragePolicy, false) {
 			writeJSONError(w, http.StatusBadRequest, "overage_policy inválida")
 			return
 		}
-		existing.OveragePolicy = req.OveragePolicy
+		existing.OveragePolicy = *req.OveragePolicy
 	}
 	if req.BlockOnOverdue != nil {
 		existing.BlockOnOverdue = *req.BlockOnOverdue

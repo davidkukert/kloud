@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -138,7 +139,7 @@ func (s *Server) handleHeadBucket(w http.ResponseWriter, r *http.Request, user *
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
-	if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:ListBucket", "", s.realIP(r), "") {
+	if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:HeadBucket", "", s.realIP(r), "") {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}
@@ -528,7 +529,11 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 		if obj.Key == "" {
 			continue
 		}
-		if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:DeleteObject", obj.Key, s.realIP(r), "") {
+		action := "s3:DeleteObject"
+		if obj.VersionId != "" {
+			action = "s3:DeleteObjectVersion"
+		}
+		if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, action, obj.Key, s.realIP(r), "") {
 			result.Errors = append(result.Errors, deleteErrorXML{
 				Key:       obj.Key,
 				VersionId: obj.VersionId,
@@ -540,14 +545,18 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 		delRes, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, obj.Key, obj.VersionId, bypass)
 		if err != nil {
 			code := "InternalError"
+			msg := "We encountered an internal error. Please try again."
 			if errors.Is(err, service.ErrObjectLocked) {
 				code = "AccessDenied"
+				msg = "Object is protected by Object Lock retention or legal hold."
+			} else {
+				slog.Error("s3 bulk delete error", "bucket", bucketName, "key", obj.Key, "version_id", obj.VersionId, "err", err)
 			}
 			result.Errors = append(result.Errors, deleteErrorXML{
 				Key:       obj.Key,
 				VersionId: obj.VersionId,
 				Code:      code,
-				Message:   err.Error(),
+				Message:   msg,
 			})
 			continue
 		}

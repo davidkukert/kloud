@@ -429,16 +429,20 @@ func (s *Server) buildOIDCLogoutURL(ctx context.Context, idTokenEnc string) stri
 	if err != nil || rt.endSessionEndpoint == "" {
 		return ""
 	}
-	q := url.Values{
-		"client_id":                {s.svc.Cfg.OIDCClientID},
-		"post_logout_redirect_uri": {s.svc.Cfg.OIDCEffectivePostLogoutURL()},
+	u, err := url.Parse(rt.endSessionEndpoint)
+	if err != nil {
+		return ""
 	}
+	q := u.Query()
+	q.Set("client_id", s.svc.Cfg.OIDCClientID)
+	q.Set("post_logout_redirect_uri", s.svc.Cfg.OIDCEffectivePostLogoutURL())
 	if idTokenEnc != "" {
 		if rawID, err := s.svc.Cipher.Decrypt(idTokenEnc); err == nil && rawID != "" {
 			q.Set("id_token_hint", rawID)
 		}
 	}
-	return rt.endSessionEndpoint + "?" + q.Encode()
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, mappedRole string) (*model.User, error) {
@@ -447,6 +451,9 @@ func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, map
 
 	// 1. Primary lookup strictly by sub.
 	if u, err := s.svc.Users.GetUserByOIDCSubject(ctx, claims.Sub); err == nil {
+		if !u.IsActive {
+			return u, nil
+		}
 		synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, email, displayName, mappedRole)
 		if serr != nil {
 			return nil, serr
@@ -460,6 +467,9 @@ func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, map
 		if existing, err := s.svc.Users.GetUserByUsernameOrEmail(ctx, email); err == nil && strings.EqualFold(existing.Email, email) {
 			if existing.OIDCSubject != "" || !existing.EmailVerified || !claims.EmailVerified {
 				return nil, errors.New("email conflict with existing unlinked or unverified account")
+			}
+			if !existing.IsActive {
+				return nil, errors.New("account disabled")
 			}
 			linked, lerr := s.svc.Users.LinkUserOIDCSubject(ctx, existing.ID, claims.Sub)
 			if lerr != nil {

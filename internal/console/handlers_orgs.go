@@ -210,18 +210,31 @@ func (s *Server) handleUpdateOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name       string `json:"name"`
-		QuotaBytes *int64 `json:"quota_bytes"`
+		Name       *string `json:"name"`
+		QuotaBytes *int64  `json:"quota_bytes"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
+	name := ""
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			writeJSONError(w, http.StatusBadRequest, "nome da organização não pode ser vazio")
+			return
+		}
+		name = trimmed
+	}
 	var quota *int64
-	if user.Role == model.RoleAdmin {
+	if user.Role == model.RoleAdmin && req.QuotaBytes != nil {
+		if *req.QuotaBytes < 0 {
+			writeJSONError(w, http.StatusBadRequest, "cota não pode ser negativa")
+			return
+		}
 		quota = req.QuotaBytes
 	}
-	updated, err := s.svc.Orgs.UpdateOrg(r.Context(), orgID, req.Name, quota)
+	updated, err := s.svc.Orgs.UpdateOrg(r.Context(), orgID, name, quota)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "organização não encontrada")
@@ -314,6 +327,10 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.svc.Orgs.UpsertMember(r.Context(), orgID, target.ID, role); err != nil {
+		if errors.Is(err, repo.ErrLastOrgOwner) {
+			writeJSONError(w, http.StatusConflict, "a organização precisa manter pelo menos um proprietário (owner)")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao adicionar membro")
 		return
 	}

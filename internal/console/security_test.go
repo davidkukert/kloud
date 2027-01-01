@@ -4,14 +4,20 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -20,6 +26,8 @@ import (
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/payments"
+	"github.com/davidkukert/kloud/internal/service"
 	"github.com/google/uuid"
 )
 
@@ -491,21 +499,31 @@ func TestConsoleSecurity_PaymentsAuthTOTPAndWorm(t *testing.T) {
 	}
 	_ = json.NewDecoder(setupResp.Body).Decode(&setupData)
 	_ = setupResp.Body.Close()
-	code, err := crypto.ComputeTOTP(setupData.Secret, time.Now())
+	now := time.Now()
+	enableCode, err := crypto.ComputeTOTP(setupData.Secret, now)
 	if err != nil {
 		t.Fatalf("GenerateTOTP: %v", err)
 	}
-	enResp := consoleReq(t, totpCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/2fa/enable", "", `{"code":"`+code+`"}`)
+	enResp := consoleReq(t, totpCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/2fa/enable", "", `{"code":"`+enableCode+`"}`)
 	_ = enResp.Body.Close()
 	if enResp.StatusCode != http.StatusOK {
 		t.Fatalf("enable 2FA status=%d", enResp.StatusCode)
 	}
-	l1 := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"totpuser","password":"password123","totp_code":"`+code+`"}`)
+	l0 := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"totpuser","password":"password123","totp_code":"`+enableCode+`"}`)
+	_ = l0.Body.Close()
+	if l0.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed enable TOTP code on login expected 401, got %d", l0.StatusCode)
+	}
+	loginCode, err := crypto.ComputeTOTP(setupData.Secret, now.Add(30*time.Second))
+	if err != nil {
+		t.Fatalf("GenerateTOTP next step: %v", err)
+	}
+	l1 := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"totpuser","password":"password123","totp_code":"`+loginCode+`"}`)
 	_ = l1.Body.Close()
 	if l1.StatusCode != http.StatusOK {
 		t.Fatalf("first TOTP login expected 200, got %d", l1.StatusCode)
 	}
-	l2 := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"totpuser","password":"password123","totp_code":"`+code+`"}`)
+	l2 := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"totpuser","password":"password123","totp_code":"`+loginCode+`"}`)
 	_ = l2.Body.Close()
 	if l2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("replayed TOTP login expected 401, got %d", l2.StatusCode)
@@ -617,5 +635,436 @@ func TestConsoleSecurity_OIDCStateCookieEncrypted(t *testing.T) {
 	_ = cbResp.Body.Close()
 	if cbResp.StatusCode != http.StatusFound || !strings.Contains(cbResp.Header.Get("Location"), "sso_error=") {
 		t.Fatalf("expected tampered oidc cookie rejected with sso_error, got status=%d loc=%q", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
+}
+
+func TestConsoleSecurity_Round2Regressions(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	ctx := context.Background()
+	adminCli := loginClient(t, env.consoleSrv.URL, "admin", "kloudadmin123")
+
+	// 1. Display-name RFC 5322 email wrapping rejected on register and org invite.
+	badReg := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", `{"username":"wrapuser","email":"Name <victim@example.com>","password":"password123"}`)
+	_ = badReg.Body.Close()
+	if badReg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on wrapped email register, got %d", badReg.StatusCode)
+	}
+
+	// 2. Register rate-limits repeated successful registrations from the same IP (5 ok, 6th 429).
+	var gotReg429 bool
+	for i := 1; i <= 6; i++ {
+		body := `{"username":"regu` + string(rune('a'+i)) + `","email":"regu` + string(rune('a'+i)) + `@example.com","password":"password123"}`
+		rr := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/register", "", body)
+		_ = rr.Body.Close()
+		if i == 6 && rr.StatusCode == http.StatusTooManyRequests {
+			gotReg429 = true
+		}
+	}
+	if !gotReg429 {
+		t.Fatal("expected 6th registration from same IP to return 429")
+	}
+
+	userA, _ := env.svc.Users.GetUserByUsernameOrEmail(ctx, "regub")
+	userB, _ := env.svc.Users.GetUserByUsernameOrEmail(ctx, "reguc")
+	userACli := loginClient(t, env.consoleSrv.URL, "regub", "password123")
+	userBCli := loginClient(t, env.consoleSrv.URL, "reguc", "password123")
+
+	// 3. Org invite rejects wrapped email; org update rejects empty name / negative quota; sole owner cannot self-demote via POST /members.
+	orgResp := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"Team R2"}`)
+	var teamOrg model.Organization
+	_ = json.NewDecoder(orgResp.Body).Decode(&teamOrg)
+	_ = orgResp.Body.Close()
+	if orgResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create org failed: %d", orgResp.StatusCode)
+	}
+	badInv := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+teamOrg.ID.String()+"/invites", "", `{"email":"Boss <boss@example.com>","role":"viewer"}`)
+	_ = badInv.Body.Close()
+	if badInv.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on wrapped email invite, got %d", badInv.StatusCode)
+	}
+	emptyName := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/orgs/"+teamOrg.ID.String(), "", `{"name":"   "}`)
+	_ = emptyName.Body.Close()
+	if emptyName.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty org name, got %d", emptyName.StatusCode)
+	}
+	negQuota := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/orgs/"+teamOrg.ID.String(), "", `{"quota_bytes":-5}`)
+	_ = negQuota.Body.Close()
+	if negQuota.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative org quota_bytes, got %d", negQuota.StatusCode)
+	}
+	selfDemote := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+teamOrg.ID.String()+"/members", "", `{"identifier":"regub","role":"developer"}`)
+	_ = selfDemote.Body.Close()
+	if selfDemote.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when sole owner attempts self-demotion via POST /members, got %d", selfDemote.StatusCode)
+	}
+
+	// 4. Add userB as developer, create team bucket & audit, then remove userB -> loses audit & stats access.
+	addB := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+teamOrg.ID.String()+"/members", "", `{"identifier":"reguc","role":"developer"}`)
+	_ = addB.Body.Close()
+	teamBkt, err := env.svc.CreateBucketInOrg(ctx, "team-r2-bkt", userB.ID, teamOrg.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("CreateBucketInOrg: %v", err)
+	}
+	_ = env.svc.Audit.InsertAuditLog(ctx, &model.AuditLog{
+		ActorUsername: "regub", Source: model.AuditSourceConsole, Action: "SecretTeamAction", BucketName: teamBkt.Name, StatusCode: 200,
+	})
+	if err := env.svc.Orgs.RemoveMember(ctx, teamOrg.ID, userB.ID); err != nil {
+		t.Fatalf("RemoveMember: %v", err)
+	}
+	auditResp := consoleReq(t, userBCli, env.consoleSrv.URL, http.MethodGet, "/api/v1/audit?bucket="+teamBkt.Name, "", "")
+	auditRaw, _ := io.ReadAll(auditResp.Body)
+	_ = auditResp.Body.Close()
+	if strings.Contains(string(auditRaw), "SecretTeamAction") {
+		t.Fatalf("removed member must not see team bucket audit logs: %s", string(auditRaw))
+	}
+	stats, err := env.svc.Buckets.GetStats(ctx, userB)
+	if err != nil || stats.BucketCount != 0 {
+		t.Fatalf("removed member stats should exclude team bucket, got count=%d err=%v", stats.BucketCount, err)
+	}
+
+	// 5. Re-add userB as developer: cannot reactivate team org key disabled by org owner, can self-deactivate.
+	addB2 := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+teamOrg.ID.String()+"/members", "", `{"identifier":"reguc","role":"developer"}`)
+	_ = addB2.Body.Close()
+	teamKey, _, err := env.svc.CreateScopedAccessKeyInOrg(ctx, userB.ID, teamOrg.ID, "team-k", nil, "", model.KeyPermReadWrite, nil)
+	if err != nil {
+		t.Fatalf("CreateScopedAccessKeyInOrg: %v", err)
+	}
+	deactByOwner := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/access-keys/"+teamKey.ID.String(), "", `{"is_active":false}`)
+	_ = deactByOwner.Body.Close()
+	if deactByOwner.StatusCode != http.StatusOK {
+		t.Fatalf("owner disable team key expected 200, got %d", deactByOwner.StatusCode)
+	}
+	reactByDev := consoleReq(t, userBCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/access-keys/"+teamKey.ID.String(), "", `{"is_active":true}`)
+	_ = reactByDev.Body.Close()
+	if reactByDev.StatusCode != http.StatusForbidden {
+		t.Fatalf("developer reactivating team key expected 403, got %d", reactByDev.StatusCode)
+	}
+	reactByOwner := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/access-keys/"+teamKey.ID.String(), "", `{"is_active":true}`)
+	_ = reactByOwner.Body.Close()
+	if reactByOwner.StatusCode != http.StatusOK {
+		t.Fatalf("owner reactivating team key expected 200, got %d", reactByOwner.StatusCode)
+	}
+	selfDeact := consoleReq(t, userBCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/access-keys/"+teamKey.ID.String(), "", `{"is_active":false}`)
+	_ = selfDeact.Body.Close()
+	if selfDeact.StatusCode != http.StatusOK {
+		t.Fatalf("developer self-deactivating team key expected 200, got %d", selfDeact.StatusCode)
+	}
+
+	// 6. Admin creating access key for another user_id returns target username; expired key rejected in GetPresignCredential.
+	akResp := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/access-keys", "", `{"name":"for-a","user_id":"`+userA.ID.String()+`"}`)
+	var akData struct {
+		AccessKey model.AccessKey `json:"access_key"`
+	}
+	_ = json.NewDecoder(akResp.Body).Decode(&akData)
+	_ = akResp.Body.Close()
+	if akResp.StatusCode != http.StatusCreated || akData.AccessKey.Username != userA.Username {
+		t.Fatalf("expected target username %q, got status=%d username=%q", userA.Username, akResp.StatusCode, akData.AccessKey.Username)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	expKey, _, _ := env.svc.CreateScopedAccessKeyInOrg(ctx, userA.ID, userA.ID, "exp-k", nil, "", model.KeyPermReadWrite, &past)
+	if _, _, err := env.svc.GetPresignCredential(ctx, userA, expKey.AccessKeyID); err != service.ErrForbidden {
+		t.Fatalf("expected ErrForbidden for expired explicit presign key, got %v", err)
+	}
+
+	// 7. Billing role cannot read migration job by ID.
+	addBilling := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+teamOrg.ID.String()+"/members", "", `{"identifier":"regud","role":"billing"}`)
+	_ = addBilling.Body.Close()
+	billCli := loginClient(t, env.consoleSrv.URL, "regud", "password123")
+	creatorID := userA.ID
+	migJob := &model.BucketMigration{
+		ID: uuid.New(), OrgID: teamOrg.ID, DestBucketID: teamBkt.ID, DestBucketName: teamBkt.Name,
+		ProviderPreset: "s3", SourceEndpoint: "https://s3.amazonaws.com", SourceRegion: "us-east-1",
+		SourceBucket: "src", Status: "pending", CreatedBy: &creatorID,
+	}
+	if err := env.svc.Migrations.CreateJob(ctx, migJob); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	migReq, _ := http.NewRequest(http.MethodGet, env.consoleSrv.URL+"/api/v1/migrations/"+migJob.ID.String(), nil)
+	migReq.Header.Set("X-Kloud-Org", teamOrg.ID.String())
+	migResp, err := billCli.Do(migReq)
+	if err != nil {
+		t.Fatalf("get migration: %v", err)
+	}
+	_ = migResp.Body.Close()
+	if migResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for billing role reading migration job, got %d", migResp.StatusCode)
+	}
+
+	// 8. WORM-locked metadata mutation blocked (403); PDF inline preview has non-sandbox CSP; HTML remains attachment+sandbox.
+	wormBkt, _ := env.svc.CreateBucketInOrg(ctx, "meta-worm-r2", userA.ID, userA.ID, "us-east-1", false, true, "", 0)
+	until := time.Now().UTC().Add(24 * time.Hour)
+	_, _, _ = env.svc.PutObjectFull(ctx, wormBkt, "doc.txt", strings.NewReader("lock"), "text/plain", nil, nil, "", model.RetentionCompliance, &until, false)
+	metaResp := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPut, "/api/v1/buckets/meta-worm-r2/objects/metadata", "", `{"key":"doc.txt","content_type":"text/html"}`)
+	_ = metaResp.Body.Close()
+	if metaResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 modifying metadata of WORM-locked object, got %d", metaResp.StatusCode)
+	}
+	_, _, _ = env.svc.PutObject(ctx, wormBkt, "report.pdf", strings.NewReader("%PDF-1.4"), "application/pdf", nil)
+	_, _, _ = env.svc.PutObject(ctx, wormBkt, "page.html", strings.NewReader("<script>alert(1)</script>"), "text/html", nil)
+	pdfResp, _ := userACli.Get(env.consoleSrv.URL + "/api/v1/buckets/meta-worm-r2/objects/download?key=report.pdf&inline=1")
+	_ = pdfResp.Body.Close()
+	if !strings.HasPrefix(pdfResp.Header.Get("Content-Disposition"), "inline") || strings.Contains(pdfResp.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected inline non-sandbox CSP for PDF, got disp=%q csp=%q", pdfResp.Header.Get("Content-Disposition"), pdfResp.Header.Get("Content-Security-Policy"))
+	}
+	htmlResp, _ := userACli.Get(env.consoleSrv.URL + "/api/v1/buckets/meta-worm-r2/objects/download?key=page.html&inline=1")
+	_ = htmlResp.Body.Close()
+	if !strings.HasPrefix(htmlResp.Header.Get("Content-Disposition"), "attachment") || pdfResp.Header.Get("Content-Security-Policy") == "" || htmlResp.Header.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("expected attachment + sandbox for HTML, got disp=%q csp=%q", htmlResp.Header.Get("Content-Disposition"), htmlResp.Header.Get("Content-Security-Policy"))
+	}
+
+	// 9. SearchObjects treats % and _ literally.
+	_, _, _ = env.svc.PutObject(ctx, wormBkt, "a-b.txt", strings.NewReader("1"), "text/plain", nil)
+	_, _, _ = env.svc.PutObject(ctx, wormBkt, "a_b.txt", strings.NewReader("2"), "text/plain", nil)
+	sr, err := env.svc.Objects.SearchObjects(ctx, wormBkt.ID, "", "_", 50)
+	if err != nil || len(sr.Objects) != 1 || sr.Objects[0].Key != "a_b.txt" {
+		t.Fatalf("SearchObjects literal '_' failed: err=%v objs=%+v", err, sr.Objects)
+	}
+
+	// 10. Partial PATCH /api/v1/admin/billing/plans/{id} preserves omitted fields.
+	plan := &model.BillingPlan{
+		ID: uuid.New(), Slug: "patch-r2", Name: "Original", Description: "Desc OK", Currency: "BRL",
+		MonthlyPriceCents: 4990, IncludedStorageBytes: 1024, OverageStorageCentsPerGB: 33,
+		OveragePolicy: model.OverageCharge, IsActive: true,
+	}
+	if err := env.billingSvc.Repo().CreatePlan(ctx, plan); err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	pResp := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/admin/billing/plans/"+plan.ID.String(), "", `{"name":"Atualizado"}`)
+	var pUpdated model.BillingPlan
+	_ = json.NewDecoder(pResp.Body).Decode(&pUpdated)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || pUpdated.Name != "Atualizado" || pUpdated.MonthlyPriceCents != 4990 || pUpdated.IncludedStorageBytes != 1024 || pUpdated.Description != "Desc OK" || pUpdated.OverageStorageCentsPerGB != 33 {
+		t.Fatalf("partial plan PATCH zeroed fields: status=%d plan=%+v", pResp.StatusCode, pUpdated)
+	}
+
+	// 11. Suspended billing account blocked (402) on folder, thumbnail, multipart init, and share creation.
+	acctA, _ := env.billingSvc.Repo().EnsureAccount(ctx, userA.ID, false)
+	_, _ = env.pool.Exec(ctx, `UPDATE billing_accounts SET status = 'suspended' WHERE org_id = $1`, acctA.OrgID)
+	env.billingSvc.InvalidateAll()
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/v1/buckets/meta-worm-r2/objects/folder", `{"path":"sub/"}`},
+		{http.MethodGet, "/api/v1/buckets/meta-worm-r2/objects/thumbnail?key=doc.txt", ""},
+		{http.MethodPost, "/api/v1/buckets/meta-worm-r2/multipart/init", `{"key":"mp.bin"}`},
+		{http.MethodPost, "/api/v1/buckets/meta-worm-r2/shares", `{"key":"doc.txt"}`},
+	} {
+		r := consoleReq(t, userACli, env.consoleSrv.URL, tc.method, tc.path, "", tc.body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusPaymentRequired {
+			t.Fatalf("%s %s while suspended expected 402, got %d", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	// 12. Refund webhook transitions paid transaction to refunded.
+	_, _ = env.pool.Exec(ctx, `UPDATE billing_accounts SET status = 'active' WHERE org_id = $1`, acctA.OrgID)
+	env.billingSvc.InvalidateAll()
+	inv := &model.BillingInvoice{
+		ID: uuid.New(), OrgID: acctA.OrgID, UserID: userA.ID, InvoiceNumber: "KLD-REF-0001", PeriodStart: "2026-12-01", PeriodEnd: "2026-12-31",
+		Status: model.InvoiceStatusOpen, Currency: "BRL", BaseCents: 1000, SubtotalCents: 1000, TotalCents: 1000,
+		DueAt: time.Now().UTC().Add(48 * time.Hour),
+	}
+	if err := env.billingSvc.Repo().CreateInvoice(ctx, inv, false, nil); err != nil {
+		t.Fatalf("CreateInvoice: %v", err)
+	}
+	tx, err := env.paymentSvc.CreateInvoicePayment(ctx, inv.ID, userA.ID, "pix")
+	if err != nil {
+		t.Fatalf("CreateInvoicePayment: %v", err)
+	}
+	if _, err := env.paymentSvc.SimulateConfirm(ctx, tx.ID, userA.ID); err != nil {
+		t.Fatalf("SimulateConfirm: %v", err)
+	}
+	refundBody, _ := json.Marshal(map[string]any{
+		"event_id":           "evt-refund-1",
+		"provider_charge_id": tx.ProviderChargeID,
+		"invoice_id":         inv.ID.String(),
+		"method":             "pix",
+		"status":             "refunded",
+	})
+	refProv := payments.NewSimulatedProvider(env.svc.Cfg.PaymentWebhookSecret, env.svc.Cfg.ConsolePublicURL, "", "", "")
+	refReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payments/simulated", bytes.NewReader(refundBody))
+	refReq.Header.Set(payments.SimulatedSignatureHeader, refProv.SignPayload(refundBody))
+	refTx, err := env.paymentSvc.HandleWebhook(ctx, "simulated", refReq)
+	if err != nil || refTx.Status != "refunded" {
+		t.Fatalf("expected refunded tx after refund webhook, got status=%v err=%v", refTx, err)
+	}
+
+	// 13. CheckCSRF fails closed on malformed Referer.
+	csrfReq, _ := http.NewRequest(http.MethodPost, env.consoleSrv.URL+"/api/v1/auth/logout", nil)
+	csrfReq.Header.Set("Referer", "://bad-referer")
+	csrfResp, err := userACli.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("csrf req: %v", err)
+	}
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on malformed Referer, got %d", csrfResp.StatusCode)
+	}
+
+	// 14. 2FA enable/disable & change password rate limits (429).
+	setup2FA := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/2fa/setup", "", `{}`)
+	_ = setup2FA.Body.Close()
+	var got2FA429, gotPwd429 bool
+	for i := 0; i < 6; i++ {
+		r := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/2fa/enable", "", `{"code":"000000"}`)
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			got2FA429 = true
+			break
+		}
+	}
+	if !got2FA429 {
+		t.Fatal("expected 2FA enable brute-force to return 429")
+	}
+	for i := 0; i < 6; i++ {
+		r := consoleReq(t, userACli, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/change-password", "", `{"current_password":"wrongpassword","new_password":"newpassword123"}`)
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			gotPwd429 = true
+			break
+		}
+	}
+	if !gotPwd429 {
+		t.Fatal("expected change-password brute-force to return 429")
+	}
+
+	// 15. Login IP rate limiter blocks password spraying across distinct accounts.
+	var gotSpray429 bool
+	for i := 0; i < 25; i++ {
+		id := "spray-user-" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+		r := consoleReq(t, http.DefaultClient, env.consoleSrv.URL, http.MethodPost, "/api/v1/auth/login", "", `{"identifier":"`+id+`","password":"wrong"}`)
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			gotSpray429 = true
+			break
+		}
+	}
+	if !gotSpray429 {
+		t.Fatal("expected IP login limiter to block password spraying with 429")
+	}
+}
+
+func TestConsoleSecurity_OIDCLogoutQueryAndInactiveUserNotLinked(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	var srv *httptest.Server
+	var currentSub, currentEmail, lastNonce string
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                srv.URL,
+				"authorization_endpoint":                srv.URL + "/authorize",
+				"token_endpoint":                        srv.URL + "/oauth/token",
+				"userinfo_endpoint":                     srv.URL + "/userinfo",
+				"jwks_uri":                              srv.URL + "/keys",
+				"end_session_endpoint":                  srv.URL + "/end_session?tenant=acme",
+				"id_token_signing_alg_values_supported": []string{"RS256"},
+				"code_challenge_methods_supported":      []string{"S256"},
+			})
+		case "/keys":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{{
+					"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1",
+					"n": base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes()),
+				}},
+			})
+		case "/oauth/token":
+			now := time.Now().UTC()
+			sign := func(claims map[string]any) string {
+				h, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+				b, _ := json.Marshal(claims)
+				u := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(b)
+				sum := sha256.Sum256([]byte(u))
+				sig, _ := rsa.SignPKCS1v15(rand.Reader, priv, stdcrypto.SHA256, sum[:])
+				return u + "." + base64.RawURLEncoding.EncodeToString(sig)
+			}
+			idTok := sign(map[string]any{
+				"iss": srv.URL, "sub": currentSub, "aud": "kloud-client",
+				"email": currentEmail, "email_verified": true,
+				"nonce": lastNonce, "iat": now.Unix(), "exp": now.Add(10 * time.Minute).Unix(),
+			})
+			accTok := sign(map[string]any{
+				"iss": srv.URL, "sub": currentSub, "aud": "api:kloud-client",
+				"iat": now.Unix(), "exp": now.Add(10 * time.Minute).Unix(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": accTok, "id_token": idTok, "token_type": "Bearer", "expires_in": 600})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": currentSub, "email": currentEmail, "email_verified": true, "preferred_username": "oidcuser",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	env := setupConsoleEnv(t, func(c *config.Config) {
+		c.OIDCIssuer = srv.URL
+		c.OIDCClientID = "kloud-client"
+		c.OIDCClientSecret = "kloud-secret"
+	})
+	ctx := context.Background()
+
+	// Create inactive verified local user; OIDC callback must NOT link oidc_subject.
+	inactiveUser := &model.User{
+		ID: uuid.New(), Username: "disabledlocal", Email: "disabled@example.com",
+		EmailVerified: true, PasswordHash: "x", Role: model.RoleUser, IsActive: false,
+	}
+	if err := env.svc.Users.CreateUser(ctx, inactiveUser); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	currentSub = "sub-disabled"
+	currentEmail = "disabled@example.com"
+	jar, _ := cookiejar.New(nil)
+	noRedir := &http.Client{
+		Jar:           jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	startResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/login")
+	if err != nil {
+		t.Fatalf("oidc login: %v", err)
+	}
+	loc, _ := url.Parse(startResp.Header.Get("Location"))
+	_ = startResp.Body.Close()
+	state := loc.Query().Get("state")
+	lastNonce = loc.Query().Get("nonce")
+	cbResp, err := noRedir.Get(env.consoleSrv.URL + "/api/v1/auth/oidc/callback?code=c1&state=" + url.QueryEscape(state))
+	if err != nil {
+		t.Fatalf("oidc cb: %v", err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusFound || !strings.Contains(cbResp.Header.Get("Location"), "sso_error=") {
+		t.Fatalf("expected inactive local user callback rejected with sso_error, got %d %q", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
+	reloaded, err := env.svc.Users.GetUserByID(ctx, inactiveUser.ID)
+	if err != nil || reloaded.OIDCSubject != "" {
+		t.Fatalf("inactive local user must not be linked to oidc_subject, got %q err=%v", reloaded.OIDCSubject, err)
+	}
+
+	// Valid logout URL preserves ?tenant=acme cleanly (no double '?').
+	u := &model.User{
+		ID: uuid.New(), Username: "activeoidc", Email: "activeoidc@example.com",
+		EmailVerified: true, OIDCSubject: "sub-active", PasswordHash: "x", Role: model.RoleUser, IsActive: true,
+	}
+	_ = env.svc.Users.CreateUser(ctx, u)
+	rawTok, _, _ := env.svc.CreateSessionWithIDToken(ctx, u.ID, time.Hour, "dummy-id-token")
+	logoutReq, _ := http.NewRequest(http.MethodPost, env.consoleSrv.URL+"/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(&http.Cookie{Name: "kloud_session", Value: rawTok})
+	logoutResp, err := http.DefaultClient.Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	var loData struct {
+		LogoutURL string `json:"logout_url"`
+	}
+	_ = json.NewDecoder(logoutResp.Body).Decode(&loData)
+	_ = logoutResp.Body.Close()
+	if loData.LogoutURL == "" || strings.Count(loData.LogoutURL, "?") != 1 || !strings.Contains(loData.LogoutURL, "tenant=acme") || !strings.Contains(loData.LogoutURL, "client_id=kloud-client") {
+		t.Fatalf("unexpected OIDC logout URL: %q", loData.LogoutURL)
 	}
 }

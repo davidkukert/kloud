@@ -20,7 +20,10 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-var ErrInvalidStorageKey = errors.New("invalid storage key")
+var (
+	ErrInvalidStorageKey     = errors.New("invalid storage key")
+	ErrMaxUploadSizeExceeded = errors.New("object exceeds maximum upload size")
+)
 
 // WriteResult describes an immutable blob written to disk.
 type WriteResult struct {
@@ -418,9 +421,11 @@ func writeAdvancedAtomically(tmpPath, destPath string, r io.Reader, maxBytes int
 	tee := io.TeeReader(src, &countingMultiWriter{w: io.MultiWriter(md5Hash, shaHash), n: &plaintextSize})
 
 	var pipeSrc io.Reader = tee
+	var pipeReader *io.PipeReader
 	var compErrCh chan error
 	if compression == model.CompressionZstd {
 		pr, pw := io.Pipe()
+		pipeReader = pr
 		compErrCh = make(chan error, 1)
 		go func() {
 			enc, encErr := zstd.NewWriter(pw)
@@ -438,7 +443,6 @@ func writeAdvancedAtomically(tmpPath, destPath string, r io.Reader, maxBytes int
 			compErrCh <- cErr
 		}()
 		pipeSrc = pr
-		defer pr.Close()
 	}
 
 	if len(dataKey) > 0 {
@@ -446,16 +450,21 @@ func writeAdvancedAtomically(tmpPath, destPath string, r io.Reader, maxBytes int
 	} else {
 		_, err = io.Copy(out, pipeSrc)
 	}
+	if pipeReader != nil {
+		_ = pipeReader.Close()
+	}
+	var compErr error
 	if compErrCh != nil {
-		if cErr := <-compErrCh; cErr != nil {
-			return nil, fmt.Errorf("compress stream: %w", cErr)
-		}
+		compErr = <-compErrCh
 	}
 	if err != nil {
 		return nil, fmt.Errorf("write blob: %w", err)
 	}
+	if compErr != nil && !errors.Is(compErr, io.ErrClosedPipe) {
+		return nil, fmt.Errorf("compress stream: %w", compErr)
+	}
 	if maxBytes > 0 && plaintextSize > maxBytes {
-		return nil, fmt.Errorf("object exceeds maximum upload size (%d bytes)", maxBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", ErrMaxUploadSizeExceeded, maxBytes)
 	}
 	info, err := out.Stat()
 	if err != nil {

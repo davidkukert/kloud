@@ -196,6 +196,7 @@ func (s *Server) serveCustomDomain(sw *statusResponseWriter, r *http.Request, do
 	}
 
 	sw.Header().Set("Content-Type", obj.ContentType)
+	sw.Header().Set("X-Content-Type-Options", "nosniff")
 	sw.Header().Set("ETag", quotedETag)
 	sw.Header().Set("Accept-Ranges", "bytes")
 	sw.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))

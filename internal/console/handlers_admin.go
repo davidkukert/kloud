@@ -95,7 +95,8 @@ func (s *Server) handleRunLifecycle(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := s.lifecycle.RunLifecycleOnce(r.Context(), nowUTC())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "falha ao executar lifecycle: "+err.Error())
+		slog.Error("falha ao executar lifecycle", "err", err)
+		writeJSONError(w, http.StatusInternalServerError, "falha ao executar lifecycle")
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -108,7 +109,8 @@ func (s *Server) handleRunGC(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := s.lifecycle.RunGCOnce(r.Context(), s.svc.Cfg.GCGracePeriod)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "falha ao executar GC: "+err.Error())
+		slog.Error("falha ao executar GC", "err", err)
+		writeJSONError(w, http.StatusInternalServerError, "falha ao executar GC")
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -121,7 +123,8 @@ func (s *Server) handleRunScrub(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, err := s.lifecycle.RunScrubOnce(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "falha ao executar verificação de integridade: "+err.Error())
+		slog.Error("falha ao executar verificação de integridade", "err", err)
+		writeJSONError(w, http.StatusInternalServerError, "falha ao executar verificação de integridade")
 		return
 	}
 	s.recordConsoleAudit(r, "RunScrub", "", "", http.StatusOK)
@@ -147,7 +150,7 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	if user.Role != model.RoleAdmin {
 		filter.OwnerUserID = &user.ID
-		buckets, err := s.svc.Buckets.ListBuckets(r.Context(), &user.ID)
+		buckets, err := s.svc.Buckets.ListBucketsForUser(r.Context(), user.ID)
 		if err == nil {
 			for _, b := range buckets {
 				filter.BucketNames = append(filter.BucketNames, b.Name)

@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/xml"
+	"log/slog"
 	"net/http"
 )
 
@@ -15,6 +16,10 @@ type s3ErrorXML struct {
 
 func writeS3Error(w http.ResponseWriter, r *http.Request, status int, code, message, resource string) {
 	reqID := w.Header().Get("x-amz-request-id")
+	if status >= http.StatusInternalServerError && code == "InternalError" {
+		slog.Error("s3 internal error", "request_id", reqID, "resource", resource, "err", message)
+		message = "We encountered an internal error. Please try again."
+	}
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	if r.Method == http.MethodHead {
