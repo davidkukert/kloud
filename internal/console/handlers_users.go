@@ -159,7 +159,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, repo.ErrNotFound):
 			writeJSONError(w, http.StatusNotFound, "usuário não encontrado")
 		case errors.Is(err, repo.ErrUserHasBuckets):
-			writeJSONError(w, http.StatusConflict, "usuário possui buckets; exclua ou transfira antes de removê-lo")
+			writeJSONError(w, http.StatusConflict, "usuário possui buckets ou é proprietário principal de uma organização; exclua os buckets ou transfira a propriedade antes de removê-lo")
 		default:
 			writeJSONError(w, http.StatusInternalServerError, "falha ao excluir usuário")
 		}

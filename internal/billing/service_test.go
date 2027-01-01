@@ -356,11 +356,11 @@ func TestBillingRound3Regressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateInvoiceForUser team: %v", err)
 	}
-	if err := orgRepo.RemoveMember(ctx, team.ID, founder.ID); err != nil {
-		t.Fatalf("remove founder from team: %v", err)
-	}
 	if _, err := userRepo.Pool().Exec(ctx, `UPDATE organizations SET owner_user_id = $2 WHERE id = $1`, team.ID, successor.ID); err != nil {
 		t.Fatalf("transfer org owner_user_id: %v", err)
+	}
+	if err := orgRepo.RemoveMember(ctx, team.ID, founder.ID); err != nil {
+		t.Fatalf("remove founder from team: %v", err)
 	}
 	if _, err := userRepo.Pool().Exec(ctx, `UPDATE buckets SET owner_id = $2 WHERE id = $1`, teamBkt.ID, successor.ID); err != nil {
 		t.Fatalf("transfer bucket owner_id: %v", err)

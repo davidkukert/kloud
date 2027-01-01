@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"mime/multipart"
@@ -1181,7 +1182,7 @@ func TestConsoleSecurity_Round3Regressions(t *testing.T) {
 		t.Fatalf("personal org add member expected 400, got %d", rPersMem.StatusCode)
 	}
 
-	// 5. Team org: concurrent owner removals cannot leave 0 owners.
+	// 5. Team org: primary owner cannot be removed/demoted, and concurrent transfer vs target removal serializes cleanly.
 	orgResp := consoleReq(t, ownerCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"R3Team","slug":"r3-team"}`)
 	var team model.Organization
 	_ = json.NewDecoder(orgResp.Body).Decode(&team)
@@ -1189,33 +1190,41 @@ func TestConsoleSecurity_Round3Regressions(t *testing.T) {
 	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner2.ID, model.OrgRoleOwner)
 	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uDev.ID, model.OrgRoleDeveloper)
 
+	if err := env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner.ID); err != repo.ErrPrimaryOwnerProtected {
+		t.Fatalf("expected ErrPrimaryOwnerProtected removing primary owner, got %v", err)
+	}
+	if err := env.svc.Orgs.UpdateMemberRole(ctx, team.ID, uOwner.ID, model.OrgRoleAdmin); err != repo.ErrPrimaryOwnerProtected {
+		t.Fatalf("expected ErrPrimaryOwnerProtected demoting primary owner, got %v", err)
+	}
+
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
+	transferErrCh := make(chan error, 1)
+	removeErrCh := make(chan error, 1)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		errs <- env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner.ID)
+		_, err := env.svc.Orgs.TransferOwnership(ctx, team.ID, &uOwner.ID, uOwner2.ID, model.OrgRoleAdmin)
+		transferErrCh <- err
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner2.ID)
+		removeErrCh <- env.svc.Orgs.RemoveMember(ctx, team.ID, uOwner2.ID)
 	}()
 	wg.Wait()
-	close(errs)
-	var successCount, lastOwnerCount int
-	for e := range errs {
-		if e == nil {
-			successCount++
-		} else if e == repo.ErrLastOrgOwner {
-			lastOwnerCount++
-		} else {
-			t.Fatalf("unexpected concurrent RemoveMember error: %v", e)
+	transferErr := <-transferErrCh
+	removeErr := <-removeErrCh
+	switch {
+	case transferErr == nil && removeErr == repo.ErrPrimaryOwnerProtected:
+		// Transfer won; uOwner2 became primary owner and could not be removed.
+		if _, err := env.svc.Orgs.TransferOwnership(ctx, team.ID, nil, uOwner.ID, model.OrgRoleOwner); err != nil {
+			t.Fatalf("restore uOwner as primary owner: %v", err)
 		}
+	case removeErr == nil && transferErr == repo.ErrTargetNotOrgMember:
+		// Removal won; uOwner remained primary owner and transfer was rejected.
+	default:
+		t.Fatalf("unexpected concurrent TransferOwnership/RemoveMember outcome: transfer=%v remove=%v", transferErr, removeErr)
 	}
-	if successCount != 1 || lastOwnerCount != 1 {
-		t.Fatalf("expected exactly 1 removal success and 1 ErrLastOwner, got ok=%d lastOwner=%d", successCount, lastOwnerCount)
-	}
-	// Restore both owners for subsequent checks (either goroutine may have succeeded).
+	// Restore both owners for subsequent checks.
 	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner.ID, model.OrgRoleOwner)
 	_ = env.svc.Orgs.UpsertMember(ctx, team.ID, uOwner2.ID, model.OrgRoleOwner)
 
@@ -1293,5 +1302,264 @@ func TestConsoleSecurity_Round3Regressions(t *testing.T) {
 	_ = partial.Body.Close()
 	if partial.StatusCode != http.StatusOK || acct.CustomOveragePolicy != "block" || acct.AlertThresholdPct != 90 {
 		t.Fatalf("partial PATCH must preserve custom_overage_policy=block, got status=%d policy=%q thr=%d", partial.StatusCode, acct.CustomOveragePolicy, acct.AlertThresholdPct)
+	}
+}
+
+func TestOrgOwnershipTransfer(t *testing.T) {
+	env := setupConsoleEnv(t, nil)
+	ctx := context.Background()
+	adminCli := loginClient(t, env.consoleSrv.URL, "admin", "kloudadmin123")
+
+	mkUser := func(username, email, password string) (*model.User, *http.Client) {
+		t.Helper()
+		resp := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/users", "",
+			fmt.Sprintf(`{"username":%q,"email":%q,"password":%q,"role":"user"}`, username, email, password))
+		var u model.User
+		if err := json.NewDecoder(resp.Body).Decode(&u); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("decode user %s: %v", username, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create user %s status=%d", username, resp.StatusCode)
+		}
+		return &u, loginClient(t, env.consoleSrv.URL, username, password)
+	}
+
+	founder, founderCli := mkUser("trfounder", "trfounder@test.local", "password123")
+	coOwner, coOwnerCli := mkUser("trcoowner", "trcoowner@test.local", "password123")
+	orgAdmin, orgAdminCli := mkUser("trorgadmin", "trorgadmin@test.local", "password123")
+	dev, devCli := mkUser("trdev", "trdev@test.local", "password123")
+	inactive, _ := mkUser("trinactive", "trinactive@test.local", "password123")
+	outsider, outsiderCli := mkUser("troutsider", "troutsider@test.local", "password123")
+
+	// Deactivate inactive member account after creating it.
+	deact := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/users/"+inactive.ID.String(), "", `{"is_active":false}`)
+	_ = deact.Body.Close()
+	if deact.StatusCode != http.StatusOK {
+		t.Fatalf("deactivate user status=%d", deact.StatusCode)
+	}
+
+	// Create team org owned by founder.
+	orgResp := consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs", "", `{"name":"TransferTeam","slug":"transfer-team"}`)
+	var team model.Organization
+	_ = json.NewDecoder(orgResp.Body).Decode(&team)
+	_ = orgResp.Body.Close()
+	if orgResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create org status=%d", orgResp.StatusCode)
+	}
+
+	// Populate team members.
+	for _, m := range []struct {
+		id   uuid.UUID
+		role string
+	}{
+		{coOwner.ID, model.OrgRoleOwner},
+		{orgAdmin.ID, model.OrgRoleAdmin},
+		{dev.ID, model.OrgRoleDeveloper},
+		{inactive.ID, model.OrgRoleDeveloper},
+	} {
+		if err := env.svc.Orgs.UpsertMember(ctx, team.ID, m.id, m.role); err != nil {
+			t.Fatalf("add member %s: %v", m.id, err)
+		}
+	}
+
+	// Verify GET /api/v1/orgs/{id} exposes member is_active flag.
+	getOrgResp := consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodGet, "/api/v1/orgs/"+team.ID.String(), "", "")
+	var orgDetail struct {
+		Members []model.OrganizationMember `json:"members"`
+	}
+	_ = json.NewDecoder(getOrgResp.Body).Decode(&orgDetail)
+	_ = getOrgResp.Body.Close()
+	if getOrgResp.StatusCode != http.StatusOK {
+		t.Fatalf("get org status=%d", getOrgResp.StatusCode)
+	}
+	sawInactive := false
+	for _, m := range orgDetail.Members {
+		if m.UserID == inactive.ID {
+			sawInactive = !m.IsActive
+		}
+	}
+	if !sawInactive {
+		t.Fatalf("expected inactive member is_active=false in GET /orgs/{id}")
+	}
+
+	// Create two team buckets (one created by founder, one by dev) and one personal bucket owned by founder.
+	teamBkt1, err := env.svc.CreateBucketInOrg(ctx, "tr-team-bkt-1", founder.ID, team.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create teamBkt1: %v", err)
+	}
+	teamBkt2, err := env.svc.CreateBucketInOrg(ctx, "tr-team-bkt-2", dev.ID, team.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create teamBkt2: %v", err)
+	}
+	persBkt, err := env.svc.CreateBucketInOrg(ctx, "tr-founder-pers", founder.ID, founder.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create persBkt: %v", err)
+	}
+	if _, _, err := env.svc.PutObject(ctx, teamBkt1, "doc.txt", strings.NewReader("team-doc-1"), "text/plain", nil); err != nil {
+		t.Fatalf("put object teamBkt1: %v", err)
+	}
+	if _, _, err := env.svc.PutObject(ctx, teamBkt2, "app.bin", strings.NewReader("team-doc-2"), "application/octet-stream", nil); err != nil {
+		t.Fatalf("put object teamBkt2: %v", err)
+	}
+
+	// Ensure billing account and invoice exist for team org.
+	if env.billingSvc != nil {
+		if _, err := env.billingSvc.Repo().EnsureAccount(ctx, team.ID, false); err != nil {
+			t.Fatalf("ensure team billing account: %v", err)
+		}
+	}
+	var teamInvoiceID uuid.UUID
+	if env.billingSvc != nil {
+		inv, err := env.billingSvc.GenerateInvoiceForUser(ctx, team.ID, time.Now().UTC().Format("2006-01"), &founder.ID, founder.Username)
+		if err != nil {
+			t.Fatalf("generate team invoice: %v", err)
+		}
+		teamInvoiceID = inv.ID
+	}
+
+	// Rejections: unauthorized roles and invalid states.
+	cases := []struct {
+		name   string
+		client *http.Client
+		orgID  uuid.UUID
+		body   string
+		want   int
+	}{
+		{"co-owner forbidden", coOwnerCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, dev.ID), http.StatusForbidden},
+		{"org admin forbidden", orgAdminCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, dev.ID), http.StatusForbidden},
+		{"developer forbidden", devCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, coOwner.ID), http.StatusForbidden},
+		{"outsider forbidden on personal org", outsiderCli, founder.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, outsider.ID), http.StatusForbidden},
+		{"personal org by owner rejected", founderCli, founder.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, dev.ID), http.StatusBadRequest},
+		{"non-member target rejected", founderCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, outsider.ID), http.StatusBadRequest},
+		{"inactive member target rejected", founderCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, inactive.ID), http.StatusBadRequest},
+		{"same owner rejected", founderCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q}`, founder.ID), http.StatusBadRequest},
+		{"invalid previous_owner_role rejected", founderCli, team.ID, fmt.Sprintf(`{"new_owner_user_id":%q,"previous_owner_role":"superadmin"}`, dev.ID), http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		rr := consoleReq(t, tc.client, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+tc.orgID.String()+"/transfer-ownership", "", tc.body)
+		raw, _ := io.ReadAll(rr.Body)
+		_ = rr.Body.Close()
+		if rr.StatusCode != tc.want {
+			t.Fatalf("%s: expected status %d, got %d (%s)", tc.name, tc.want, rr.StatusCode, string(raw))
+		}
+	}
+
+	// Primary owner removal/demotion via API must return 409.
+	for _, rr := range []*http.Response{
+		consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodDelete, "/api/v1/orgs/"+team.ID.String()+"/members/"+founder.ID.String(), "", ""),
+		consoleReq(t, coOwnerCli, env.consoleSrv.URL, http.MethodPatch, "/api/v1/orgs/"+team.ID.String()+"/members/"+founder.ID.String(), "", `{"role":"admin"}`),
+		consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+team.ID.String()+"/members", "", `{"identifier":"trfounder","role":"developer"}`),
+	} {
+		raw, _ := io.ReadAll(rr.Body)
+		_ = rr.Body.Close()
+		if rr.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 protecting primary owner, got %d (%s)", rr.StatusCode, string(raw))
+		}
+	}
+
+	// Happy path: founder transfers primary ownership to dev (previous_owner_role omitted -> defaults to admin).
+	trResp := consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+team.ID.String()+"/transfer-ownership", "", fmt.Sprintf(`{"new_owner_user_id":%q}`, dev.ID))
+	var trOut struct {
+		Status             string             `json:"status"`
+		Org                model.Organization `json:"org"`
+		PreviousOwnerID    uuid.UUID          `json:"previous_owner_id"`
+		PreviousOwnerRole  string             `json:"previous_owner_role"`
+		NewOwnerID         uuid.UUID          `json:"new_owner_id"`
+		BucketsTransferred int64              `json:"buckets_transferred"`
+	}
+	_ = json.NewDecoder(trResp.Body).Decode(&trOut)
+	_ = trResp.Body.Close()
+	if trResp.StatusCode != http.StatusOK {
+		t.Fatalf("transfer expected 200, got %d", trResp.StatusCode)
+	}
+	if trOut.Status != "transferred" || trOut.BucketsTransferred != 2 || trOut.PreviousOwnerID != founder.ID || trOut.NewOwnerID != dev.ID || trOut.PreviousOwnerRole != model.OrgRoleAdmin || trOut.Org.OwnerUserID != dev.ID || trOut.Org.Role != model.OrgRoleAdmin {
+		t.Fatalf("unexpected transfer response: %+v", trOut)
+	}
+
+	// Verify DB state: org owner, bucket owners (team updated, personal untouched), billing_accounts.user_id, member roles, audit log.
+	var dbOrgOwner uuid.UUID
+	if err := env.pool.QueryRow(ctx, `SELECT owner_user_id FROM organizations WHERE id = $1`, team.ID).Scan(&dbOrgOwner); err != nil || dbOrgOwner != dev.ID {
+		t.Fatalf("expected org owner_user_id=%s, got %s err=%v", dev.ID, dbOrgOwner, err)
+	}
+	for _, bID := range []uuid.UUID{teamBkt1.ID, teamBkt2.ID} {
+		var bOwner uuid.UUID
+		if err := env.pool.QueryRow(ctx, `SELECT owner_id FROM buckets WHERE id = $1`, bID).Scan(&bOwner); err != nil || bOwner != dev.ID {
+			t.Fatalf("expected team bucket %s owner_id=%s, got %s err=%v", bID, dev.ID, bOwner, err)
+		}
+	}
+	var persOwner uuid.UUID
+	if err := env.pool.QueryRow(ctx, `SELECT owner_id FROM buckets WHERE id = $1`, persBkt.ID).Scan(&persOwner); err != nil || persOwner != founder.ID {
+		t.Fatalf("expected personal bucket owner_id unchanged=%s, got %s err=%v", founder.ID, persOwner, err)
+	}
+	if env.billingSvc != nil {
+		var billUID uuid.UUID
+		if err := env.pool.QueryRow(ctx, `SELECT user_id FROM billing_accounts WHERE org_id = $1`, team.ID).Scan(&billUID); err != nil || billUID != dev.ID {
+			t.Fatalf("expected billing_accounts.user_id=%s, got %s err=%v", dev.ID, billUID, err)
+		}
+	}
+	if r, err := env.svc.Orgs.GetMemberRole(ctx, team.ID, dev.ID); err != nil || r != model.OrgRoleOwner {
+		t.Fatalf("expected dev role=owner, got %q err=%v", r, err)
+	}
+	if r, err := env.svc.Orgs.GetMemberRole(ctx, team.ID, founder.ID); err != nil || r != model.OrgRoleAdmin {
+		t.Fatalf("expected founder role=admin, got %q err=%v", r, err)
+	}
+	var auditCount int
+	if err := env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = 'TransferOrgOwnership' AND status_code = 200`).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Fatalf("expected 1 TransferOrgOwnership audit log, got %d err=%v", auditCount, err)
+	}
+
+	// Former founder can now leave the team org, delete personal bucket, and be deleted by platform admin.
+	leaveResp := consoleReq(t, founderCli, env.consoleSrv.URL, http.MethodDelete, "/api/v1/orgs/"+team.ID.String()+"/members/"+founder.ID.String(), "", "")
+	_ = leaveResp.Body.Close()
+	if leaveResp.StatusCode != http.StatusOK {
+		t.Fatalf("former founder leave team org expected 200, got %d", leaveResp.StatusCode)
+	}
+	if err := env.svc.Buckets.DeleteBucket(ctx, persBkt.ID); err != nil {
+		t.Fatalf("delete founder personal bucket: %v", err)
+	}
+	delFounder := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodDelete, "/api/v1/users/"+founder.ID.String(), "", "")
+	rawDel, _ := io.ReadAll(delFounder.Body)
+	_ = delFounder.Body.Close()
+	if delFounder.StatusCode != http.StatusOK {
+		t.Fatalf("delete former founder expected 200, got %d (%s)", delFounder.StatusCode, string(rawDel))
+	}
+
+	// Team org, buckets, objects, and billing records survive and stay accessible by new owner.
+	dlResp := consoleReq(t, devCli, env.consoleSrv.URL, http.MethodGet, "/api/v1/buckets/tr-team-bkt-1/objects/download?key=doc.txt", team.ID.String(), "")
+	dlBody, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || string(dlBody) != "team-doc-1" {
+		t.Fatalf("new owner download team object failed: status=%d body=%q", dlResp.StatusCode, string(dlBody))
+	}
+	if env.billingSvc != nil {
+		if _, err := env.billingSvc.Repo().GetAccount(ctx, team.ID); err != nil {
+			t.Fatalf("team billing account missing after founder deletion: %v", err)
+		}
+		if _, err := env.billingSvc.Repo().GetInvoice(ctx, teamInvoiceID); err != nil {
+			t.Fatalf("team billing invoice missing after founder deletion: %v", err)
+		}
+	}
+
+	// Platform admin transfers team org to orgAdmin keeping previous owner (dev) as co-owner.
+	admTrResp := consoleReq(t, adminCli, env.consoleSrv.URL, http.MethodPost, "/api/v1/orgs/"+team.ID.String()+"/transfer-ownership", "",
+		fmt.Sprintf(`{"new_owner_user_id":%q,"previous_owner_role":"owner"}`, orgAdmin.ID))
+	var admTrOut struct {
+		PreviousOwnerRole  string             `json:"previous_owner_role"`
+		NewOwnerID         uuid.UUID          `json:"new_owner_id"`
+		BucketsTransferred int64              `json:"buckets_transferred"`
+		Org                model.Organization `json:"org"`
+	}
+	_ = json.NewDecoder(admTrResp.Body).Decode(&admTrOut)
+	_ = admTrResp.Body.Close()
+	if admTrResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin transfer expected 200, got %d", admTrResp.StatusCode)
+	}
+	if admTrOut.PreviousOwnerRole != model.OrgRoleOwner || admTrOut.NewOwnerID != orgAdmin.ID || admTrOut.Org.OwnerUserID != orgAdmin.ID || admTrOut.BucketsTransferred != 2 {
+		t.Fatalf("unexpected admin transfer output: %+v", admTrOut)
+	}
+	if r, err := env.svc.Orgs.GetMemberRole(ctx, team.ID, dev.ID); err != nil || r != model.OrgRoleOwner {
+		t.Fatalf("expected previous owner dev retained as co-owner, got %q err=%v", r, err)
 	}
 }

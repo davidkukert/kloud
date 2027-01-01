@@ -336,6 +336,54 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		fmt.Printf("OK: e-mail de teste enviado via driver %q para %s\n", svc.Mailer.Driver(), strings.TrimSpace(*to))
 		return 0
 
+	case "transfer-org":
+		fs := flag.NewFlagSet("admin transfer-org", flag.ContinueOnError)
+		orgRef := fs.String("org", "", "UUID ou slug da organização")
+		toUser := fs.String("to", "", "username ou e-mail do novo proprietário")
+		prevRole := fs.String("previous-owner-role", model.OrgRoleAdmin, "papel do proprietário anterior (owner, admin, developer, billing, viewer)")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*orgRef) == "" || strings.TrimSpace(*toUser) == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --org <uuid|slug> e --to <user>")
+			return 1
+		}
+		if svc.Orgs == nil {
+			fmt.Fprintln(os.Stderr, "erro: repositório de organizações indisponível")
+			return 1
+		}
+		var org *model.Organization
+		var err error
+		if orgID, perr := uuid.Parse(strings.TrimSpace(*orgRef)); perr == nil {
+			org, err = svc.Orgs.GetOrgByID(ctx, orgID)
+		} else {
+			org, err = svc.Orgs.GetOrgBySlug(ctx, strings.TrimSpace(*orgRef))
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro: organização %q não encontrada: %v\n", *orgRef, err)
+			return 1
+		}
+		target, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*toUser))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro: usuário %q não encontrado: %v\n", *toUser, err)
+			return 1
+		}
+		res, err := svc.Orgs.TransferOwnership(ctx, org.ID, nil, target.ID, *prevRole)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao transferir propriedade da organização: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(map[string]any{
+			"status":              "transferred",
+			"org":                 res.Org,
+			"previous_owner_id":   res.PreviousOwnerID,
+			"previous_owner_role": res.PreviousOwnerRole,
+			"new_owner_id":        res.NewOwnerID,
+			"buckets_transferred": res.BucketsTransferred,
+		}, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
 	default:
 		fmt.Fprintf(os.Stderr, "subcomando admin desconhecido: %q\n", sub)
 		printAdminUsage()
@@ -354,6 +402,7 @@ Comandos disponíveis:
   lifecycle
   scrub
   verify-domain    --domain <host>
+  transfer-org     --org <uuid|slug> --to <user> [--previous-owner-role admin]
   billing-snapshot [--hours 1.0]
   billing-generate [--month YYYY-MM] [--user <id> | --org <uuid>]
   test-email       --to <email>

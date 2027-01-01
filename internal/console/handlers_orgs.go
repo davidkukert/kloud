@@ -272,6 +272,107 @@ func (s *Server) handleDeleteOrg(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+func (s *Server) handleTransferOrgOwnership(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	orgID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id inválido")
+		return
+	}
+	var req struct {
+		NewOwnerUserID    string `json:"new_owner_user_id"`
+		PreviousOwnerRole string `json:"previous_owner_role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
+		return
+	}
+	newOwnerID, err := uuid.Parse(strings.TrimSpace(req.NewOwnerUserID))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "new_owner_user_id inválido")
+		return
+	}
+	prevRole := strings.ToLower(strings.TrimSpace(req.PreviousOwnerRole))
+	if prevRole == "" {
+		prevRole = model.OrgRoleAdmin
+	}
+	if !model.ValidOrgRole(prevRole) {
+		writeJSONError(w, http.StatusBadRequest, "papel inválido para o proprietário anterior (owner, admin, developer, billing, viewer)")
+		return
+	}
+	if s.svc.Orgs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "organizações indisponíveis")
+		return
+	}
+	org, err := s.svc.Orgs.GetOrgByID(r.Context(), orgID)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "organização não encontrada")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar organização")
+		return
+	}
+
+	var expectedOwnerID *uuid.UUID
+	if user.Role != model.RoleAdmin {
+		if org.OwnerUserID != user.ID {
+			writeJSONError(w, http.StatusForbidden, "apenas o proprietário principal da organização ou um administrador da plataforma pode transferir a propriedade")
+			return
+		}
+		role, rerr := s.svc.Orgs.GetMemberRole(r.Context(), orgID, user.ID)
+		if rerr != nil || role != model.OrgRoleOwner {
+			writeJSONError(w, http.StatusForbidden, "apenas o proprietário principal da organização ou um administrador da plataforma pode transferir a propriedade")
+			return
+		}
+		uid := user.ID
+		expectedOwnerID = &uid
+	}
+	if org.IsPersonal {
+		writeJSONError(w, http.StatusBadRequest, "organização pessoal não pode ter a propriedade transferida")
+		return
+	}
+
+	res, err := s.svc.Orgs.TransferOwnership(r.Context(), orgID, expectedOwnerID, newOwnerID, prevRole)
+	if err != nil {
+		switch {
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "organização ou usuário não encontrado")
+		case errors.Is(err, repo.ErrPersonalOrgProtected):
+			writeJSONError(w, http.StatusBadRequest, "organização pessoal não pode ter a propriedade transferida")
+		case errors.Is(err, repo.ErrNotPrimaryOwner):
+			writeJSONError(w, http.StatusForbidden, "apenas o proprietário principal da organização ou um administrador da plataforma pode transferir a propriedade")
+		case errors.Is(err, repo.ErrSameOrgOwner):
+			writeJSONError(w, http.StatusBadRequest, "este usuário já é o proprietário principal da organização")
+		case errors.Is(err, repo.ErrTargetNotOrgMember):
+			writeJSONError(w, http.StatusBadRequest, "o novo proprietário precisa ser um membro ativo da organização")
+		case errors.Is(err, repo.ErrTargetUserInactive):
+			writeJSONError(w, http.StatusBadRequest, "não é possível transferir a propriedade para um usuário inativo")
+		case errors.Is(err, repo.ErrInvalidTransition):
+			writeJSONError(w, http.StatusBadRequest, "papel inválido para o proprietário anterior")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "falha ao transferir propriedade da organização")
+		}
+		return
+	}
+	if user.Role == model.RoleAdmin {
+		res.Org.Role = model.OrgRoleOwner
+	} else if role, rerr := s.svc.Orgs.GetMemberRole(r.Context(), orgID, user.ID); rerr == nil {
+		res.Org.Role = role
+	} else {
+		res.Org.Role = res.PreviousOwnerRole
+	}
+	s.recordConsoleAudit(r, "TransferOrgOwnership", "", fmt.Sprintf("%s:%s->%s(buckets=%d,prev_role=%s)", orgID.String(), res.PreviousOwnerID.String(), res.NewOwnerID.String(), res.BucketsTransferred, res.PreviousOwnerRole), http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "transferred",
+		"org":                 res.Org,
+		"previous_owner_id":   res.PreviousOwnerID,
+		"previous_owner_role": res.PreviousOwnerRole,
+		"new_owner_id":        res.NewOwnerID,
+		"buckets_transferred": res.BucketsTransferred,
+	})
+}
+
 func (s *Server) actorOrgRole(r *http.Request, orgID uuid.UUID) string {
 	user := currentUser(r)
 	if user == nil {
@@ -331,6 +432,10 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
 			return
 		}
+		if errors.Is(err, repo.ErrPrimaryOwnerProtected) {
+			writeJSONError(w, http.StatusConflict, "não é possível alterar ou remover o proprietário principal; transfira a propriedade da organização primeiro")
+			return
+		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
 			writeJSONError(w, http.StatusConflict, "a organização precisa manter pelo menos um proprietário (owner)")
 			return
@@ -382,6 +487,10 @@ func (s *Server) handleUpdateOrgMemberRole(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
 			return
 		}
+		if errors.Is(err, repo.ErrPrimaryOwnerProtected) {
+			writeJSONError(w, http.StatusConflict, "não é possível alterar ou remover o proprietário principal; transfira a propriedade da organização primeiro")
+			return
+		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
 			writeJSONError(w, http.StatusBadRequest, "a organização precisa manter pelo menos um proprietário (owner)")
 			return
@@ -423,6 +532,10 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.Orgs.RemoveMember(r.Context(), orgID, memberID); err != nil {
 		if errors.Is(err, repo.ErrPersonalOrgProtected) {
 			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
+			return
+		}
+		if errors.Is(err, repo.ErrPrimaryOwnerProtected) {
+			writeJSONError(w, http.StatusConflict, "não é possível alterar ou remover o proprietário principal; transfira a propriedade da organização primeiro")
 			return
 		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
