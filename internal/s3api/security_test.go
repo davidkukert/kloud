@@ -726,3 +726,270 @@ func signSimpleV4(req *http.Request, ak, sk, region string, now time.Time) error
 	req.Header.Set("Authorization", s3auth.Algorithm+" Credential="+ak+"/"+scope+", SignedHeaders="+signedHeaders+", Signature="+sig)
 	return nil
 }
+
+func TestS3Security_Round3Regressions(t *testing.T) {
+	env := setupTestEnv(t)
+	env.svc.Audit = repo.NewAuditRepo(env.pool)
+	ctx := context.Background()
+
+	ownerA := &model.User{ID: uuid.New(), Username: "r3ownera", Email: "r3ownera@test.local", PasswordHash: "x", Role: model.RoleUser, IsActive: true}
+	ownerB := &model.User{ID: uuid.New(), Username: "r3ownerb", Email: "r3ownerb@test.local", PasswordHash: "x", Role: model.RoleUser, IsActive: true}
+	for _, u := range []*model.User{ownerA, ownerB} {
+		if err := env.svc.Users.CreateUser(ctx, u); err != nil {
+			t.Fatalf("create user %s: %v", u.Username, err)
+		}
+		if _, err := env.svc.Orgs.EnsurePersonalOrg(ctx, u); err != nil {
+			t.Fatalf("personal org %s: %v", u.Username, err)
+		}
+	}
+
+	orgA := &model.Organization{ID: uuid.New(), Name: "R3OrgA", Slug: "r3-org-a", IsPersonal: false, OwnerUserID: ownerA.ID}
+	orgB := &model.Organization{ID: uuid.New(), Name: "R3OrgB", Slug: "r3-org-b", IsPersonal: false, OwnerUserID: ownerB.ID}
+	if err := env.svc.Orgs.CreateOrg(ctx, orgA); err != nil {
+		t.Fatalf("create orgA: %v", err)
+	}
+	if err := env.svc.Orgs.CreateOrg(ctx, orgB); err != nil {
+		t.Fatalf("create orgB: %v", err)
+	}
+	// Add ownerA to orgB as owner so only access-key org scoping blocks cross-org DeleteBucket.
+	if err := env.svc.Orgs.UpsertMember(ctx, orgB.ID, ownerA.ID, model.OrgRoleOwner); err != nil {
+		t.Fatalf("add ownerA to orgB: %v", err)
+	}
+	bktB, err := env.svc.CreateBucketInOrg(ctx, "r3-bkt-b", ownerB.ID, orgB.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create bktB: %v", err)
+	}
+	akA, skA, err := env.svc.CreateScopedAccessKeyInOrg(ctx, ownerA.ID, orgA.ID, "orgA-key", nil, "", model.KeyPermReadWrite, nil)
+	if err != nil {
+		t.Fatalf("create key A: %v", err)
+	}
+	cliA := newClientForCreds(t, env.server.URL, akA.AccessKeyID, skA)
+
+	// 1. Cross-org DeleteBucket via orgA key must return 403 even though user is owner in both orgs.
+	if _, err := cliA.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bktB.Name)}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on cross-org DeleteBucket, got %v", err)
+	}
+
+	// 2. Write-only key must be denied bucket admin actions (DeleteBucket, PutBucketPolicy).
+	bktA, err := env.svc.CreateBucketInOrg(ctx, "r3-bkt-a", ownerA.ID, orgA.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create bktA: %v", err)
+	}
+	wOnlyAK, wOnlySK, err := env.svc.CreateScopedAccessKeyInOrg(ctx, ownerA.ID, orgA.ID, "w-only", nil, "", model.KeyPermWrite, nil)
+	if err != nil {
+		t.Fatalf("create write-only key: %v", err)
+	}
+	wOnlyCli := newClientForCreds(t, env.server.URL, wOnlyAK.AccessKeyID, wOnlySK)
+	if _, err := wOnlyCli.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bktA.Name), Key: aws.String("ok.txt"), Body: strings.NewReader("ok")}); err != nil {
+		t.Fatalf("write-only key PutObject failed: %v", err)
+	}
+	if _, err := wOnlyCli.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bktA.Name)}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on write-only key DeleteBucket, got %v", err)
+	}
+	pol := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::r3-bkt-a/*"}]}`
+	if _, err := wOnlyCli.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bktA.Name), Policy: aws.String(pol)}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on write-only key PutBucketPolicy, got %v", err)
+	}
+
+	// 3. Presigned POST: lowercase Content-Type field preserved over file header, key="/" returns 400, audit records actor.
+	sendPostWithFileCT := func(fields map[string]string, fileCT string) *http.Response {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for k, v := range fields {
+			_ = mw.WriteField(k, v)
+		}
+		h := make(map[string][]string)
+		h["Content-Disposition"] = []string{`form-data; name="file"; filename="test.txt"`}
+		h["Content-Type"] = []string{fileCT}
+		fw, _ := mw.CreatePart(h)
+		_, _ = fw.Write([]byte("post-body"))
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/"+bktA.Name, &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("send post: %v", err)
+		}
+		return resp
+	}
+	postFields, err := s3auth.GeneratePresignedPost(s3auth.PresignedPostOptions{
+		Bucket: bktA.Name, Key: "posted.txt", Region: "us-east-1",
+		AccessKeyID: akA.AccessKeyID, SecretKey: skA, Expires: 5 * time.Minute,
+		ContentType: "text/plain",
+	})
+	if err != nil {
+		t.Fatalf("GeneratePresignedPost ct: %v", err)
+	}
+	// Send mixed-case Content-Type form field to exercise lowercase normalization.
+	if v, ok := postFields["Content-Type"]; ok {
+		delete(postFields, "Content-Type")
+		postFields["content-type"] = v
+	} else if v, ok := postFields["content-type"]; ok {
+		delete(postFields, "content-type")
+		postFields["Content-Type"] = v
+	}
+	rPost := sendPostWithFileCT(postFields, "text/html")
+	_ = rPost.Body.Close()
+	if rPost.StatusCode != http.StatusNoContent && rPost.StatusCode != http.StatusOK {
+		t.Fatalf("expected 204/200 on presigned POST, got %d", rPost.StatusCode)
+	}
+	postedObj, err := env.svc.Objects.GetLatestObject(ctx, bktA.ID, "posted.txt")
+	if err != nil || postedObj.ContentType != "text/plain" {
+		t.Fatalf("expected signed Content-Type text/plain preserved (not file header text/html), got %+v err=%v", postedObj, err)
+	}
+	var auditActor string
+	if err := env.pool.QueryRow(ctx, `SELECT actor_username FROM audit_logs WHERE bucket_name = $1 AND object_key = 'posted.txt' ORDER BY created_at DESC LIMIT 1`, bktA.Name).Scan(&auditActor); err != nil || auditActor != ownerA.Username {
+		t.Fatalf("expected audit actor %q for presigned POST, got %q err=%v", ownerA.Username, auditActor, err)
+	}
+
+	slashFields, err := s3auth.GeneratePresignedPost(s3auth.PresignedPostOptions{
+		Bucket: bktA.Name, Key: "/", Region: "us-east-1",
+		AccessKeyID: akA.AccessKeyID, SecretKey: skA, Expires: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("GeneratePresignedPost slash: %v", err)
+	}
+	rSlash := sendPostWithFileCT(slashFields, "text/plain")
+	_ = rSlash.Body.Close()
+	if rSlash.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for key=/ on presigned POST, got %d", rSlash.StatusCode)
+	}
+
+	// 4. CopyObject and UploadPartCopy with versionId enforce s3:GetObjectVersion Deny.
+	_ = env.svc.Buckets.UpdateBucketVersioning(ctx, bktA.ID, model.VersioningEnabled)
+	bktA.VersioningStatus = model.VersioningEnabled
+	verOut, err := cliA.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bktA.Name), Key: aws.String("src.txt"), Body: strings.NewReader("v1-data")})
+	if err != nil {
+		t.Fatalf("put src.txt: %v", err)
+	}
+	denyGetVer := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::r3-bkt-a/src.txt"}]}`
+	if _, err := cliA.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bktA.Name), Policy: aws.String(denyGetVer)}); err != nil {
+		t.Fatalf("put denyGetVer policy: %v", err)
+	}
+	if _, err := cliA.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String(bktA.Name),
+		Key:        aws.String("dst-copy.txt"),
+		CopySource: aws.String(bktA.Name + "/src.txt?versionId=" + aws.ToString(verOut.VersionId)),
+	}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on CopyObject(versionId) with s3:GetObjectVersion Deny, got %v", err)
+	}
+	mpCopy, err := cliA.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(bktA.Name), Key: aws.String("dst-mp.txt")})
+	if err != nil {
+		t.Fatalf("init mp copy: %v", err)
+	}
+	if _, err := cliA.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:     aws.String(bktA.Name),
+		Key:        aws.String("dst-mp.txt"),
+		UploadId:   mpCopy.UploadId,
+		PartNumber: aws.Int32(1),
+		CopySource: aws.String(bktA.Name + "/src.txt?versionId=" + aws.ToString(verOut.VersionId)),
+	}); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 on UploadPartCopy(versionId) with s3:GetObjectVersion Deny, got %v", err)
+	}
+
+	// 5. PutObjectRetention / PutObjectLegalHold require ObjectLockEnabled and future RetainUntilDate.
+	adminCli := newClientForCreds(t, env.server.URL, env.adminAK, env.adminSK)
+	future := time.Now().UTC().Add(24 * time.Hour)
+	if _, err := adminCli.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
+		Bucket:    aws.String(bktA.Name),
+		Key:       aws.String("src.txt"),
+		Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: aws.Time(future)},
+	}); !isHTTPStatus(err, http.StatusBadRequest) {
+		t.Fatalf("expected 400 PutObjectRetention on non-ObjectLock bucket, got %v", err)
+	}
+	if _, err := adminCli.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{
+		Bucket:    aws.String(bktA.Name),
+		Key:       aws.String("src.txt"),
+		LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOn},
+	}); !isHTTPStatus(err, http.StatusBadRequest) {
+		t.Fatalf("expected 400 PutObjectLegalHold on non-ObjectLock bucket, got %v", err)
+	}
+	wormBkt, err := env.svc.CreateBucketInOrg(ctx, "r3-worm-bkt", ownerA.ID, orgA.ID, "us-east-1", false, true, "", 0)
+	if err != nil {
+		t.Fatalf("create wormBkt: %v", err)
+	}
+	if _, err := cliA.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(wormBkt.Name), Key: aws.String("w.txt"), Body: strings.NewReader("worm")}); err != nil {
+		t.Fatalf("put w.txt: %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	if _, err := cliA.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
+		Bucket:    aws.String(wormBkt.Name),
+		Key:       aws.String("w.txt"),
+		Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: aws.Time(past)},
+	}); !isHTTPStatus(err, http.StatusBadRequest) {
+		t.Fatalf("expected 400 PutObjectRetention with past date, got %v", err)
+	}
+
+	// 6. Failed multipart re-upload preserves prior committed part.
+	mpBkt, err := env.svc.CreateBucketInOrg(ctx, "r3-mp-preserve", env.admin.ID, env.admin.ID, "us-east-1", false, false, "", 0)
+	if err != nil {
+		t.Fatalf("create mpBkt: %v", err)
+	}
+	mp, err := adminCli.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(mpBkt.Name), Key: aws.String("keep.bin")})
+	if err != nil {
+		t.Fatalf("init mp preserve: %v", err)
+	}
+	origPart, err := adminCli.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket: aws.String(mpBkt.Name), Key: aws.String("keep.bin"), UploadId: mp.UploadId, PartNumber: aws.Int32(1),
+		Body: strings.NewReader("original-part-data"),
+	})
+	if err != nil {
+		t.Fatalf("upload original part 1: %v", err)
+	}
+	badReq, _ := http.NewRequest(http.MethodPut, env.server.URL+"/"+mpBkt.Name+"/keep.bin?partNumber=1&uploadId="+aws.ToString(mp.UploadId), strings.NewReader("corrupted-retry"))
+	now := time.Now().UTC()
+	badReq.Header.Set("X-Amz-Date", now.Format(s3auth.TimeFormat))
+	badReq.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	badReq.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(md5.New().Sum(nil)))
+	if err := signSimpleV4(badReq, env.adminAK, env.adminSK, "us-east-1", now); err != nil {
+		t.Fatalf("sign bad retry: %v", err)
+	}
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("do bad retry: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 BadDigest on failed part retry, got %d", badResp.StatusCode)
+	}
+	if _, err := adminCli.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String(mpBkt.Name),
+		Key:      aws.String("keep.bin"),
+		UploadId: mp.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: origPart.ETag}},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload failed after bad retry: %v", err)
+	}
+	gotObj, err := adminCli.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(mpBkt.Name), Key: aws.String("keep.bin")})
+	if err != nil {
+		t.Fatalf("GetObject keep.bin: %v", err)
+	}
+	gotBytes, _ := io.ReadAll(gotObj.Body)
+	_ = gotObj.Body.Close()
+	if string(gotBytes) != "original-part-data" {
+		t.Fatalf("prior committed part was corrupted by failed retry: got %q", string(gotBytes))
+	}
+
+	// 7. Deleting an organization cascades its access_keys rows.
+	if err := env.svc.ForceDeleteBucket(ctx, bktA); err != nil {
+		t.Fatalf("ForceDeleteBucket(bktA): %v", err)
+	}
+	if err := env.svc.ForceDeleteBucket(ctx, wormBkt); err != nil {
+		t.Fatalf("ForceDeleteBucket(wormBkt): %v", err)
+	}
+	var keyCountBefore int
+	_ = env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM access_keys WHERE org_id = $1`, orgA.ID).Scan(&keyCountBefore)
+	if keyCountBefore == 0 {
+		t.Fatal("expected orgA to have access keys before deletion")
+	}
+	if err := env.svc.Orgs.DeleteOrg(ctx, orgA.ID); err != nil {
+		t.Fatalf("DeleteOrg(orgA): %v", err)
+	}
+	var keyCountAfter int
+	_ = env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM access_keys WHERE id = $1`, akA.ID).Scan(&keyCountAfter)
+	if keyCountAfter != 0 {
+		t.Fatalf("expected orgA access keys cascaded on org deletion, got %d", keyCountAfter)
+	}
+}

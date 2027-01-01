@@ -32,12 +32,18 @@ func NewSlidingWindowLimiter(maxAttempts int, window time.Duration) *SlidingWind
 	}
 }
 
+const evictSampleSize = 32
+
 func (l *SlidingWindowLimiter) sweepLocked(now time.Time) {
-	cutoff := now.Add(-l.window)
-	if now.Sub(l.lastSweep) < time.Minute && len(l.entries) < l.maxEntries {
+	interval := time.Minute
+	if len(l.entries) >= l.maxEntries {
+		interval = 5 * time.Second
+	}
+	if now.Sub(l.lastSweep) < interval {
 		return
 	}
 	l.lastSweep = now
+	cutoff := now.Add(-l.window)
 	for k, items := range l.entries {
 		valid := pruneOlder(items, cutoff)
 		if len(valid) == 0 {
@@ -46,14 +52,42 @@ func (l *SlidingWindowLimiter) sweepLocked(now time.Time) {
 			l.entries[k] = valid
 		}
 	}
-	if len(l.entries) >= l.maxEntries {
-		// Evict oldest-last-seen entries if still saturated after pruning expired keys.
-		for k := range l.entries {
+}
+
+func (l *SlidingWindowLimiter) ensureCapacityLocked(key string, now time.Time) {
+	if _, exists := l.entries[key]; exists || len(l.entries) < l.maxEntries {
+		return
+	}
+	cutoff := now.Add(-l.window)
+	var candidateUnlocked, candidateAny string
+	var oldestUnlocked, oldestAny time.Time
+	sampled := 0
+	for k, items := range l.entries {
+		valid := pruneOlder(items, cutoff)
+		if len(valid) == 0 {
 			delete(l.entries, k)
-			if len(l.entries) < l.maxEntries {
-				break
-			}
+			return
 		}
+		lastSeen := valid[len(valid)-1]
+		if len(valid) < l.max && (candidateUnlocked == "" || lastSeen.Before(oldestUnlocked)) {
+			candidateUnlocked = k
+			oldestUnlocked = lastSeen
+		}
+		if candidateAny == "" || lastSeen.Before(oldestAny) {
+			candidateAny = k
+			oldestAny = lastSeen
+		}
+		sampled++
+		if sampled >= evictSampleSize {
+			break
+		}
+	}
+	if candidateUnlocked != "" {
+		delete(l.entries, candidateUnlocked)
+		return
+	}
+	if candidateAny != "" {
+		delete(l.entries, candidateAny)
 	}
 }
 
@@ -84,6 +118,7 @@ func (l *SlidingWindowLimiter) RecordFailure(key string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sweepLocked(now)
+	l.ensureCapacityLocked(key, now)
 	cutoff := now.Add(-l.window)
 	valid := append(pruneOlder(l.entries[key], cutoff), now)
 	l.entries[key] = valid
@@ -138,7 +173,11 @@ func NewTokenBucketLimiter(rps float64, burst int) *TokenBucketLimiter {
 }
 
 func (l *TokenBucketLimiter) sweepLocked(now time.Time) {
-	if now.Sub(l.lastSweep) < time.Minute && len(l.buckets) < l.maxEntries {
+	interval := time.Minute
+	if len(l.buckets) >= l.maxEntries {
+		interval = 5 * time.Second
+	}
+	if now.Sub(l.lastSweep) < interval {
 		return
 	}
 	l.lastSweep = now
@@ -148,20 +187,27 @@ func (l *TokenBucketLimiter) sweepLocked(now time.Time) {
 			delete(l.buckets, k)
 		}
 	}
-	if len(l.buckets) >= l.maxEntries {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, b := range l.buckets {
-			if first || b.last.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = b.last
-				first = false
-			}
+}
+
+func (l *TokenBucketLimiter) ensureCapacityLocked(key string) {
+	if _, exists := l.buckets[key]; exists || len(l.buckets) < l.maxEntries {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	sampled := 0
+	for k, b := range l.buckets {
+		if oldestKey == "" || b.last.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = b.last
 		}
-		if oldestKey != "" {
-			delete(l.buckets, oldestKey)
+		sampled++
+		if sampled >= evictSampleSize {
+			break
 		}
+	}
+	if oldestKey != "" {
+		delete(l.buckets, oldestKey)
 	}
 }
 
@@ -175,6 +221,7 @@ func (l *TokenBucketLimiter) Allow(key string, now time.Time) bool {
 	l.sweepLocked(now)
 	b, ok := l.buckets[key]
 	if !ok {
+		l.ensureCapacityLocked(key)
 		l.buckets[key] = &bucketState{tokens: l.burst - 1, last: now}
 		return true
 	}

@@ -53,6 +53,13 @@ func (r *DomainRepo) CreateDomain(ctx context.Context, d *model.BucketDomain) er
 	if d.Mode == "" {
 		d.Mode = model.DomainModeAuto
 	}
+	var alreadyVerified bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bucket_domains WHERE domain = $1 AND is_verified = true)`, d.Domain).Scan(&alreadyVerified); err != nil {
+		return err
+	}
+	if alreadyVerified {
+		return ErrAlreadyExists
+	}
 	err := r.pool.QueryRow(ctx, `
 		INSERT INTO bucket_domains (
 			id, bucket_id, domain, prefix, mode, cache_control,
@@ -76,7 +83,7 @@ func (r *DomainRepo) GetDomainByID(ctx context.Context, id uuid.UUID) (*model.Bu
 }
 
 func (r *DomainRepo) GetDomainByHost(ctx context.Context, domain string) (*model.BucketDomain, error) {
-	return scanDomain(r.pool.QueryRow(ctx, domainSelectSQL+` WHERE d.domain = $1`, domain))
+	return scanDomain(r.pool.QueryRow(ctx, domainSelectSQL+` WHERE d.domain = $1 ORDER BY d.is_verified DESC, d.created_at DESC LIMIT 1`, domain))
 }
 
 func (r *DomainRepo) ListDomainsByBucket(ctx context.Context, bucketID uuid.UUID) ([]model.BucketDomain, error) {
@@ -135,9 +142,15 @@ func (r *DomainRepo) UpdateDomain(ctx context.Context, d *model.BucketDomain) (*
 }
 
 func (r *DomainRepo) SetDomainVerification(ctx context.Context, id uuid.UUID, verified bool, lastErr string, checkedAt time.Time) (*model.BucketDomain, error) {
-	var tagRows int64
 	if verified {
-		tag, err := r.pool.Exec(ctx, `
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		var domain string
+		err = tx.QueryRow(ctx, `
 			UPDATE bucket_domains
 			SET is_verified = true,
 				verified_at = $2,
@@ -145,26 +158,41 @@ func (r *DomainRepo) SetDomainVerification(ctx context.Context, id uuid.UUID, ve
 				last_error = $3,
 				updated_at = NOW()
 			WHERE id = $1
-		`, id, checkedAt, lastErr)
+			RETURNING domain
+		`, id, checkedAt, lastErr).Scan(&domain)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if isUniqueViolation(err) {
+			return nil, ErrAlreadyExists
+		}
 		if err != nil {
 			return nil, err
 		}
-		tagRows = tag.RowsAffected()
-	} else {
-		tag, err := r.pool.Exec(ctx, `
-			UPDATE bucket_domains
-			SET is_verified = false,
-				last_check_at = $2,
-				last_error = $3,
-				updated_at = NOW()
-			WHERE id = $1
-		`, id, checkedAt, lastErr)
-		if err != nil {
+		// Evict any unverified squatter claims for the same domain now that ownership is verified.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM bucket_domains
+			WHERE domain = $1 AND id <> $2 AND is_verified = false
+		`, domain, id); err != nil {
 			return nil, err
 		}
-		tagRows = tag.RowsAffected()
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return r.GetDomainByID(ctx, id)
 	}
-	if tagRows == 0 {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE bucket_domains
+		SET is_verified = false,
+			last_check_at = $2,
+			last_error = $3,
+			updated_at = NOW()
+		WHERE id = $1
+	`, id, checkedAt, lastErr)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
 		return nil, ErrNotFound
 	}
 	return r.GetDomainByID(ctx, id)

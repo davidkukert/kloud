@@ -23,6 +23,9 @@ func TestIsPrivateOrSpecialAddr(t *testing.T) {
 		"::ffff:169.254.169.254",
 		"fe80::1",
 		"fc00::1",
+		"fec0::1%eth0",
+		"64:ff9b::7f00:1",
+		"64:ff9b:1::a00:1",
 	}
 	for _, raw := range blocked {
 		addr := netip.MustParseAddr(raw)

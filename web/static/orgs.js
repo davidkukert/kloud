@@ -77,7 +77,7 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
   const members = data.members || [];
   const invites = data.invites || [];
   const isPlatformAdmin = state.user?.role === 'admin';
-  const canManageMembers = isPlatformAdmin || org.role === 'owner' || org.role === 'admin';
+  const canManageMembers = !org.is_personal && (isPlatformAdmin || org.role === 'owner' || org.role === 'admin');
   const canManageOrg = isPlatformAdmin || org.role === 'owner';
 
   container.innerHTML = `
@@ -159,7 +159,7 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
                 </td>
                 <td class="mono-subtle">${formatDate(m.joined_at)}</td>
                 <td style="text-align:right;">
-                  ${(canManageMembers || m.user_id === state.user.id) ? `
+                  ${(!org.is_personal && (canManageMembers || m.user_id === state.user.id)) ? `
                     <button type="button" class="btn btn-secondary btn-sm org-member-remove" data-uid="${escapeHtml(m.user_id)}" data-self="${m.user_id === state.user.id ? '1' : '0'}">
                       ${m.user_id === state.user.id ? 'Sair' : 'Remover'}
                     </button>

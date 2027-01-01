@@ -162,7 +162,15 @@ func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, r
 		if dstBucket.BillingOrgID() != srcBucket.BillingOrgID() {
 			return service.ErrForbidden
 		}
+		if w.svc.Billing != nil && obj.Size > 0 {
+			if err := w.svc.Billing.CheckAccess(ctx, dstBucket.BillingOrgID(), "write", obj.Size); err != nil {
+				return err
+			}
+		}
 		_, err = w.svc.CopyObjectWithOptions(service.WithSkipReplication(ctx), obj, dstBucket, obj.Key, obj.ContentType, obj.UserMetadata, obj.Tags, dstBucket.DefaultEncryption)
+		if err == nil && w.svc.Billing != nil {
+			w.svc.Billing.RecordUsage(dstBucket.BillingOrgID(), dstBucket.ID, dstBucket.Name, 0, obj.Size, 1, 0)
+		}
 		return err
 	}
 

@@ -49,6 +49,7 @@ type Worker struct {
 
 	mu      sync.Mutex
 	cancels map[uuid.UUID]context.CancelFunc
+	sem     chan struct{}
 	wg      sync.WaitGroup
 }
 
@@ -57,6 +58,7 @@ func NewWorker(svc *service.StorageService, repos *repo.MigrationRepo) *Worker {
 		svc:     svc,
 		repos:   repos,
 		cancels: make(map[uuid.UUID]context.CancelFunc),
+		sem:     make(chan struct{}, 4),
 	}
 }
 
@@ -184,6 +186,19 @@ func (w *Worker) StartJob(jobID uuid.UUID) {
 			delete(w.cancels, jobID)
 			w.mu.Unlock()
 		}()
+		select {
+		case w.sem <- struct{}{}:
+			defer func() { <-w.sem }()
+		case <-ctx.Done():
+			end := time.Now().UTC()
+			_ = w.repos.UpdateJobStatus(context.Background(), jobID, "canceled", "cancelada pelo usuário", nil, &end)
+			return
+		}
+		if ctx.Err() != nil {
+			end := time.Now().UTC()
+			_ = w.repos.UpdateJobStatus(context.Background(), jobID, "canceled", "cancelada pelo usuário", nil, &end)
+			return
+		}
 		w.runJob(ctx, jobID)
 	}()
 }
@@ -211,13 +226,11 @@ func (w *Worker) Close() {
 }
 
 func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
-	job, err := w.repos.GetJob(ctx, jobID)
+	job, err := w.repos.GetJob(context.Background(), jobID)
 	if err != nil {
 		slog.Warn("migration job not found", "job_id", jobID, "err", err)
 		return
 	}
-	now := time.Now().UTC()
-	_ = w.repos.UpdateJobStatus(ctx, jobID, "running", "", &now, nil)
 
 	finish := func(status, lastErr string) {
 		end := time.Now().UTC()
@@ -241,8 +254,20 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		finish("canceled", "cancelada pelo usuário")
+		return
+	}
+
+	now := time.Now().UTC()
+	_ = w.repos.UpdateJobStatus(context.Background(), jobID, "running", "", &now, nil)
+
 	destBucket, err := w.svc.Buckets.GetBucketByID(ctx, job.DestBucketID)
 	if err != nil {
+		if ctx.Err() != nil {
+			finish("canceled", "cancelada pelo usuário")
+			return
+		}
 		finish("failed", "bucket de destino não encontrado: "+err.Error())
 		return
 	}
@@ -254,6 +279,10 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 	allowPrivate := w.svc != nil && w.svc.Cfg != nil && w.svc.Cfg.AllowPrivateTargets
 	client, err := buildS3Client(ctx, job.SourceEndpoint, job.SourceRegion, job.SourceAccessKey, secret, job.UsePathStyle, allowPrivate)
 	if err != nil {
+		if ctx.Err() != nil {
+			finish("canceled", "cancelada pelo usuário")
+			return
+		}
 		finish("failed", "falha ao criar cliente S3: "+err.Error())
 		return
 	}
@@ -290,6 +319,11 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 		}
 		out, err := client.ListObjectsV2(ctx, inp)
 		if err != nil {
+			if ctx.Err() != nil {
+				flushProgress("", true)
+				finish("canceled", "cancelada pelo usuário")
+				return
+			}
 			finish("failed", "falha ao listar origem: "+err.Error())
 			return
 		}
@@ -311,7 +345,8 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 			if srcPrefix != "" {
 				rel = strings.TrimPrefix(srcKey, srcPrefix)
 			}
-			destKey := dstPrefix + rel
+			rel = strings.TrimPrefix(rel, "/")
+			destKey := strings.TrimPrefix(dstPrefix+rel, "/")
 			if destKey == "" {
 				skippedObjs++
 				flushProgress(srcKey, false)
@@ -385,6 +420,14 @@ func (w *Worker) runJob(ctx context.Context, jobID uuid.UUID) {
 				lastObjErr = fmt.Sprintf("%s: %v", destKey, putErr)
 				flushProgress(destKey, false)
 				continue
+			}
+			if w.svc.Billing != nil && ver.Size > srcSize {
+				if err := w.svc.Billing.CheckAccess(ctx, destBucket.BillingOrgID(), "write", ver.Size-srcSize); err != nil {
+					_, _ = w.svc.DeleteObject(ctx, destBucket, destKey, ver.VersionID)
+					flushProgress(destKey, true)
+					finish("failed", "bloqueado por cobrança/limite do plano: "+err.Error())
+					return
+				}
 			}
 
 			copiedObjs++

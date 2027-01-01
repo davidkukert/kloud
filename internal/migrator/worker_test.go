@@ -242,6 +242,46 @@ func TestWorker_TestConnectionDryRunCopyAndCancel(t *testing.T) {
 		t.Fatalf("unexpected skip job: %+v", doneSkip)
 	}
 
+	// SourcePrefix without trailing slash must strip leading '/' from destKey.
+	noSlashJob := &model.BucketMigration{
+		ID: uuid.New(), OrgID: admin.ID, DestBucketID: dstBucket.ID, DestBucketName: dstBucket.Name,
+		CreatedBy: &uid, ProviderPreset: "minio", SourceEndpoint: s3Srv.URL, SourceRegion: "us-east-1",
+		SourceBucket: srcBucket.Name, SourcePrefix: "docs", DestPrefix: "",
+		SourceAccessKey: key.AccessKeyID, SourceSecretEnc: encSecret, UsePathStyle: true,
+		OverwriteExisting: true, Status: "pending",
+	}
+	if err := migRepo.CreateJob(ctx, noSlashJob); err != nil {
+		t.Fatalf("CreateJob noSlash: %v", err)
+	}
+	worker.StartJob(noSlashJob.ID)
+	doneNoSlash := waitJob(noSlashJob.ID)
+	if doneNoSlash.Status != "completed" || doneNoSlash.CopiedObjects != 1 {
+		t.Fatalf("unexpected noSlash job: %+v", doneNoSlash)
+	}
+	if _, err := svc.Objects.GetLatestObject(ctx, dstBucket.ID, "hello.txt"); err != nil {
+		t.Fatalf("expected object saved as hello.txt without leading slash, got: %v", err)
+	}
+
+	// Rapid cancel cycles must always reach a terminal status with finished_at set (never stuck in pending/running).
+	for i := 0; i < 5; i++ {
+		cancelJob := &model.BucketMigration{
+			ID: uuid.New(), OrgID: admin.ID, DestBucketID: dstBucket.ID, DestBucketName: dstBucket.Name,
+			CreatedBy: &uid, ProviderPreset: "minio", SourceEndpoint: s3Srv.URL, SourceRegion: "us-east-1",
+			SourceBucket: srcBucket.Name, SourcePrefix: "docs/", DestPrefix: "cancel-dst/",
+			SourceAccessKey: key.AccessKeyID, SourceSecretEnc: encSecret, UsePathStyle: true,
+			OverwriteExisting: true, Status: "pending",
+		}
+		if err := migRepo.CreateJob(ctx, cancelJob); err != nil {
+			t.Fatalf("CreateJob cancel %d: %v", i, err)
+		}
+		worker.StartJob(cancelJob.ID)
+		worker.CancelJob(cancelJob.ID)
+		doneCancel := waitJob(cancelJob.ID)
+		if doneCancel.FinishedAt == nil {
+			t.Fatalf("iteration %d: expected FinishedAt populated on terminal migration status=%s", i, doneCancel.Status)
+		}
+	}
+
 	// CancelJob returns false when no job is running.
 	if worker.CancelJob(uuid.New()) {
 		t.Fatalf("expected CancelJob to return false for unknown job")

@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -193,7 +192,7 @@ func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBy
 		return nil, fmt.Errorf("invalid part number: %d", partNumber)
 	}
 
-	storageKey := filepath.ToSlash(filepath.Join("multipart", uploadID, strconv.Itoa(partNumber)))
+	storageKey := filepath.ToSlash(filepath.Join("multipart", uploadID, fmt.Sprintf("%d-%s", partNumber, uuid.NewString())))
 	destPath, err := s.resolveSafePath(storageKey)
 	if err != nil {
 		return nil, err

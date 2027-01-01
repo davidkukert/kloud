@@ -277,6 +277,21 @@ func (r *OrgRepo) ListMembers(ctx context.Context, orgID uuid.UUID) ([]model.Org
 	return out, rows.Err()
 }
 
+func (r *OrgRepo) lockTeamOrgForMemberMutation(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) error {
+	var isPersonal bool
+	err := tx.QueryRow(ctx, `SELECT is_personal FROM organizations WHERE id = $1 FOR UPDATE`, orgID).Scan(&isPersonal)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if isPersonal {
+		return ErrPersonalOrgProtected
+	}
+	return nil
+}
+
 func (r *OrgRepo) UpsertMember(ctx context.Context, orgID, userID uuid.UUID, role string) error {
 	if !model.ValidOrgRole(role) {
 		return ErrInvalidTransition
@@ -286,6 +301,10 @@ func (r *OrgRepo) UpsertMember(ctx context.Context, orgID, userID uuid.UUID, rol
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+		return err
+	}
 
 	var current string
 	err = tx.QueryRow(ctx, `
@@ -325,6 +344,10 @@ func (r *OrgRepo) UpdateMemberRole(ctx context.Context, orgID, userID uuid.UUID,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+		return err
+	}
+
 	var current string
 	if err := tx.QueryRow(ctx, `
 		SELECT role FROM organization_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE
@@ -359,6 +382,10 @@ func (r *OrgRepo) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) err
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+		return err
+	}
 
 	var current string
 	if err := tx.QueryRow(ctx, `
@@ -524,4 +551,12 @@ func (r *OrgRepo) DeleteInvite(ctx context.Context, orgID, inviteID uuid.UUID) e
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (r *OrgRepo) DeleteExpiredInvites(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM organization_invites WHERE expires_at < NOW() OR accepted_at < NOW() - INTERVAL '30 days'`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

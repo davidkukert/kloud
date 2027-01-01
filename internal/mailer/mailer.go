@@ -223,6 +223,11 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 	if err != nil {
 		return fmt.Errorf("conectar SMTP %s: %w", addr, err)
 	}
+	deadline := time.Now().Add(30 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
 
 	client, err := smtp.NewClient(conn, s.host)
 	if err != nil {
@@ -352,15 +357,21 @@ func buildMIMEMessage(from, to, subject, textBody, htmlBody string) []byte {
 	fmt.Fprintf(&b, "--%s\r\n", boundary)
 	fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(&b, "Content-Transfer-Encoding: 8bit\r\n\r\n")
-	b.WriteString(strings.ReplaceAll(textBody, "\n", "\r\n"))
+	b.WriteString(normalizeCRLF(textBody))
 	b.WriteString("\r\n\r\n")
 
 	fmt.Fprintf(&b, "--%s\r\n", boundary)
 	fmt.Fprintf(&b, "Content-Type: text/html; charset=UTF-8\r\n")
 	fmt.Fprintf(&b, "Content-Transfer-Encoding: 8bit\r\n\r\n")
-	b.WriteString(strings.ReplaceAll(htmlBody, "\n", "\r\n"))
+	b.WriteString(normalizeCRLF(htmlBody))
 	b.WriteString("\r\n\r\n")
 
 	fmt.Fprintf(&b, "--%s--\r\n", boundary)
 	return b.Bytes()
+}
+
+func normalizeCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
 }

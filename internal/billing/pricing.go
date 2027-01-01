@@ -44,6 +44,14 @@ func PeriodHours(periodStart, periodEnd string) float64 {
 	return float64(days * 24)
 }
 
+func periodIncludesToday(periodStart, periodEnd string, now time.Time) bool {
+	if periodStart == "" || periodEnd == "" {
+		return true
+	}
+	today := now.UTC().Format("2006-01-02")
+	return today >= periodStart && today <= periodEnd
+}
+
 // CalculateCharges computes the hybrid monthly fee, overage items, allowance utilization percentages, and credit application.
 func CalculateCharges(plan *model.BillingPlan, acct *model.BillingAccount, usage *model.UsageSummary) *model.BillingEstimate {
 	policy := EffectivePolicy(plan, acct)
@@ -53,11 +61,12 @@ func CalculateCharges(plan *model.BillingPlan, acct *model.BillingAccount, usage
 	}
 
 	hours := PeriodHours(usage.PeriodStart, usage.PeriodEnd)
+	includesToday := periodIncludesToday(usage.PeriodStart, usage.PeriodEnd, time.Now().UTC())
 	storageGBMonths := usage.StorageGBMonths
 	if storageGBMonths == 0 {
 		if usage.StorageByteHours > 0 {
 			storageGBMonths = float64(usage.StorageByteHours) / (GiB * hours)
-		} else if usage.CurrentStorageBytes > 0 {
+		} else if includesToday && usage.CurrentStorageBytes > 0 {
 			storageGBMonths = float64(usage.CurrentStorageBytes) / GiB
 		}
 	}
@@ -72,11 +81,14 @@ func CalculateCharges(plan *model.BillingPlan, acct *model.BillingAccount, usage
 		Items:           make([]model.InvoiceLineItem, 0, 6),
 	}
 
-	// Utilization percentages based on live storage for enforcement/UI visibility,
-	// or GB-months when higher.
+	// Utilization percentages based on live storage for enforcement/UI visibility
+	// (only when period includes today), or GB-months when higher.
 	includedStorageGB := float64(plan.IncludedStorageBytes) / GiB
-	currentStorageGB := float64(usage.CurrentStorageBytes) / GiB
-	effectiveStorageForPct := math.Max(storageGBMonths, currentStorageGB)
+	effectiveStorageForPct := storageGBMonths
+	if includesToday {
+		currentStorageGB := float64(usage.CurrentStorageBytes) / GiB
+		effectiveStorageForPct = math.Max(storageGBMonths, currentStorageGB)
+	}
 	if plan.IncludedStorageBytes > 0 {
 		est.StoragePct = (effectiveStorageForPct / includedStorageGB) * 100
 	}

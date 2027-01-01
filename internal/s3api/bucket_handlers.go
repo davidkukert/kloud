@@ -161,7 +161,8 @@ func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request, user
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName)
 		return
 	}
-	if !s.svc.CanDeleteBucketCtx(r.Context(), user, bucket) || (ak != nil && !service.CheckAccessKeyScope(ak, "s3:DeleteBucket", bucket.Name, "", "")) {
+	if !s.svc.CanDeleteBucketCtx(r.Context(), user, bucket) ||
+		!s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:DeleteBucket", "", s.realIP(r), "") {
 		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName)
 		return
 	}

@@ -327,6 +327,10 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.svc.Orgs.UpsertMember(r.Context(), orgID, target.ID, role); err != nil {
+		if errors.Is(err, repo.ErrPersonalOrgProtected) {
+			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
+			return
+		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
 			writeJSONError(w, http.StatusConflict, "a organização precisa manter pelo menos um proprietário (owner)")
 			return
@@ -374,6 +378,10 @@ func (s *Server) handleUpdateOrgMemberRole(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.svc.Orgs.UpdateMemberRole(r.Context(), orgID, memberID, role); err != nil {
+		if errors.Is(err, repo.ErrPersonalOrgProtected) {
+			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
+			return
+		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
 			writeJSONError(w, http.StatusBadRequest, "a organização precisa manter pelo menos um proprietário (owner)")
 			return
@@ -413,6 +421,10 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.svc.Orgs.RemoveMember(r.Context(), orgID, memberID); err != nil {
+		if errors.Is(err, repo.ErrPersonalOrgProtected) {
+			writeJSONError(w, http.StatusBadRequest, "organização pessoal não permite gerenciar membros")
+			return
+		}
 		if errors.Is(err, repo.ErrLastOrgOwner) {
 			writeJSONError(w, http.StatusBadRequest, "a organização precisa manter pelo menos um proprietário (owner)")
 			return
@@ -442,6 +454,10 @@ func (s *Server) handleCreateOrgInvite(w http.ResponseWriter, r *http.Request) {
 	org, err := s.svc.Orgs.GetOrgByID(r.Context(), orgID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "organização não encontrada")
+		return
+	}
+	if org.IsPersonal {
+		writeJSONError(w, http.StatusBadRequest, "organização pessoal não aceita convites")
 		return
 	}
 	var req struct {

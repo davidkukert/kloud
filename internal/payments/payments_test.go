@@ -11,11 +11,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/billing"
+	"github.com/davidkukert/kloud/internal/config"
+	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/db"
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/repo"
 	"github.com/google/uuid"
 )
 
@@ -128,6 +134,10 @@ func TestAsaasProvider_MockedAPIAndWebhook(t *testing.T) {
 	if ch.ProviderChargeID != "pay_456" || ch.PixCopyPaste != "000201PIX" || !strings.HasPrefix(ch.PixQRCode, "data:image/png;base64,") {
 		t.Fatalf("unexpected Asaas charge: %+v", ch)
 	}
+	wantBRT := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+	if ch.ExpiresAt == nil || !ch.ExpiresAt.Equal(wantBRT) {
+		t.Fatalf("expected Asaas expiration 2027-01-01 12:00 BRT -> 15:00 UTC, got %v", ch.ExpiresAt)
+	}
 
 	whBody := []byte(`{"id":"evt_1","event":"PAYMENT_CONFIRMED","payment":{"id":"pay_456","externalReference":"` + inv.ID.String() + `","billingType":"PIX","value":79.00,"paymentDate":"2026-12-31"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(whBody))
@@ -148,12 +158,15 @@ func TestAsaasProvider_MockedAPIAndWebhook(t *testing.T) {
 }
 
 func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
+	var gotPIDataInvoiceID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer sk_test_123" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions" {
+			_ = r.ParseForm()
+			gotPIDataInvoiceID = r.Form.Get("payment_intent_data[metadata][invoice_id]")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":"cs_test_789","url":"https://checkout.stripe.com/c/pay/cs_test_789","expires_at":1893456000}`))
 			return
@@ -176,6 +189,9 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 	ch, err := prov.CreateCharge(context.Background(), ChargeRequest{Invoice: inv, Method: "card", SuccessURL: "http://localhost:9001/ok", CancelURL: "http://localhost:9001/cancel"})
 	if err != nil {
 		t.Fatalf("Stripe CreateCharge: %v", err)
+	}
+	if gotPIDataInvoiceID != inv.ID.String() {
+		t.Fatalf("expected payment_intent_data[metadata][invoice_id]=%s, got %q", inv.ID, gotPIDataInvoiceID)
 	}
 	if ch.ProviderChargeID != "cs_test_789" || !strings.Contains(ch.CheckoutURL, "checkout.stripe.com") {
 		t.Fatalf("unexpected Stripe charge: %+v", ch)
@@ -201,6 +217,18 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 		t.Fatalf("unexpected Stripe event: %+v", ev)
 	}
 
+	// charge.refunded parses amount_refunded and metadata.invoice_id.
+	refBody := []byte(`{"id":"evt_r1","type":"charge.refunded","data":{"object":{"id":"ch_999","amount_refunded":29900,"currency":"brl","metadata":{"invoice_id":"` + inv.ID.String() + `"}}}}`)
+	rReq := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(refBody))
+	rReq.Header.Set("Stripe-Signature", sign(now, refBody))
+	rEv, err := prov.ParseWebhook(rReq, refBody)
+	if err != nil {
+		t.Fatalf("Stripe ParseWebhook charge.refunded: %v", err)
+	}
+	if rEv.Status != "refunded" || rEv.AmountCents != 29900 || rEv.InvoiceID != inv.ID.String() {
+		t.Fatalf("unexpected Stripe refund event: %+v", rEv)
+	}
+
 	// Expired timestamp (>300s replay attack) must fail.
 	if VerifyStripeSignature(sign(now.Add(-10*time.Minute), whBody), whBody, "whsec_test", now) {
 		t.Fatalf("expected expired Stripe timestamp to be rejected")
@@ -221,5 +249,113 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 		if uEv.Status == "paid" {
 			t.Fatalf("expected payment_status=%q not to produce paid status, got %+v", ps, uEv)
 		}
+	}
+}
+
+func TestPaymentService_RetryHealAndRefundReopen(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate db: %v", err)
+	}
+	_, _ = pool.Exec(ctx, `TRUNCATE bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
+
+	cipher, err := crypto.NewCipher("test-payments-encryption-key-32!")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	cfg := &config.Config{
+		BillingCurrency:      "BRL",
+		BillingDueDays:       10,
+		PaymentProvider:      "simulated",
+		PaymentWebhookSecret: "pay-secret-r3",
+		ConsolePublicURL:     "http://localhost:9001",
+		PixMerchantKey:       "pix@kloud.local",
+		PixMerchantName:      "KLOUD",
+		PixMerchantCity:      "SAO PAULO",
+	}
+	userRepo := repo.NewUserRepo(pool)
+	auditRepo := repo.NewAuditRepo(pool)
+	billingRepo := repo.NewBillingRepo(pool)
+	payRepo := repo.NewPaymentRepo(pool)
+	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
+	defer billingSvc.Close()
+	if err := billingSvc.Seed(ctx); err != nil {
+		t.Fatalf("seed plans: %v", err)
+	}
+	paySvc := NewService(cfg, payRepo, billingSvc, auditRepo)
+	simProv := paySvc.providers["simulated"].(*SimulatedProvider)
+
+	u := &model.User{ID: uuid.New(), Username: "payr3", Email: "payr3@example.com", PasswordHash: "x", Role: model.RoleUser, IsActive: true}
+	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	pro, err := billingRepo.GetPlanBySlug(ctx, "pro")
+	if err != nil {
+		t.Fatalf("get pro plan: %v", err)
+	}
+	if _, err := billingRepo.EnsureAccount(ctx, u.ID, false); err != nil {
+		t.Fatalf("ensure account: %v", err)
+	}
+	if _, err := billingRepo.UpdateAccountAdmin(ctx, u.ID, pro.ID, model.BillingStatusActive, "", 80); err != nil {
+		t.Fatalf("set pro plan: %v", err)
+	}
+	inv, err := billingSvc.GenerateInvoiceForUser(ctx, u.ID, time.Now().UTC().Format("2006-01"), &u.ID, u.Username)
+	if err != nil {
+		t.Fatalf("generate invoice: %v", err)
+	}
+	tx, err := paySvc.CreateInvoicePayment(ctx, inv.ID, u.ID, "pix")
+	if err != nil {
+		t.Fatalf("CreateInvoicePayment: %v", err)
+	}
+
+	// Simulate prior partial failure where payment_transactions.status='paid' while invoice is still 'open'.
+	paidAt := time.Now().UTC()
+	if _, err := payRepo.UpdateTransactionStatus(ctx, tx.ID, "paid", &paidAt, "ev-prior", nil); err != nil {
+		t.Fatalf("force tx paid: %v", err)
+	}
+	sendWH := func(eventID, status string) *model.PaymentTransaction {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"event_id":           eventID,
+			"provider_charge_id": tx.ProviderChargeID,
+			"invoice_id":         inv.ID.String(),
+			"method":             "pix",
+			"status":             status,
+			"amount_cents":       tx.AmountCents,
+			"currency":           tx.Currency,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payments/simulated", bytes.NewReader(raw))
+		req.Header.Set(SimulatedSignatureHeader, simProv.SignPayload(raw))
+		got, err := paySvc.HandleWebhook(ctx, "simulated", req)
+		if err != nil {
+			t.Fatalf("HandleWebhook(%s): %v", status, err)
+		}
+		return got
+	}
+
+	// Retry heals invoice to 'paid'.
+	sendWH("ev-heal", "paid")
+	reloadedInv, err := billingRepo.GetInvoice(ctx, inv.ID)
+	if err != nil || reloadedInv.Status != model.InvoiceStatusPaid {
+		t.Fatalf("expected retried paid webhook to heal invoice to paid, got status=%v err=%v", reloadedInv, err)
+	}
+
+	// Refund reopens the invoice (open or overdue) and marks tx refunded.
+	gotTx := sendWH("ev-refund", "refunded")
+	if gotTx.Status != "refunded" {
+		t.Fatalf("expected tx status refunded, got %q", gotTx.Status)
+	}
+	reopened, err := billingRepo.GetInvoice(ctx, inv.ID)
+	if err != nil || (reopened.Status != model.InvoiceStatusOpen && reopened.Status != model.InvoiceStatusOverdue) {
+		t.Fatalf("expected refunded webhook to reopen invoice, got status=%v err=%v", reopened, err)
 	}
 }

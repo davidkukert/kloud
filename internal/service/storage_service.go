@@ -293,6 +293,10 @@ func (s *StorageService) CanReadBucketCtx(ctx context.Context, user *model.User,
 	return model.OrgRoleCanReadBuckets(s.BucketMemberRole(ctx, user, bucket))
 }
 
+func (s *StorageService) CanReadBucketMemberCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
+	return model.OrgRoleCanReadBuckets(s.BucketMemberRole(ctx, user, bucket))
+}
+
 func (s *StorageService) CanWriteBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
 	return model.OrgRoleCanWriteObjects(s.BucketMemberRole(ctx, user, bucket))
 }
@@ -303,6 +307,22 @@ func (s *StorageService) CanManageBucketCtx(ctx context.Context, user *model.Use
 
 func (s *StorageService) CanDeleteBucketCtx(ctx context.Context, user *model.User, bucket *model.Bucket) bool {
 	return model.OrgRoleCanDeleteBucket(s.BucketMemberRole(ctx, user, bucket))
+}
+
+func isBucketAdminAction(action string) bool {
+	switch action {
+	case "s3:DeleteBucket",
+		"s3:PutBucketPolicy", "s3:DeleteBucketPolicy",
+		"s3:PutBucketCORS", "s3:DeleteBucketCORS",
+		"s3:PutLifecycleConfiguration", "s3:DeleteLifecycleConfiguration",
+		"s3:PutBucketVersioning",
+		"s3:PutEncryptionConfiguration", "s3:DeleteEncryptionConfiguration",
+		"s3:PutBucketWebsite", "s3:DeleteBucketWebsite",
+		"s3:PutBucketObjectLockConfiguration",
+		"s3:PutObjectRetention", "s3:PutObjectLegalHold":
+		return true
+	}
+	return false
 }
 
 // CheckAccessKeyScope enforces scoped access key restrictions (bucket allowlist, prefix, read/write, expiry).
@@ -346,8 +366,13 @@ func CheckAccessKeyScope(ak *model.AccessKey, action, bucketName, key, prefix st
 	if perm == model.KeyPermRead && !isReadOnlyAction(action) {
 		return false
 	}
-	if perm == model.KeyPermWrite && isReadOnlyAction(action) && action != "s3:ListBucket" && action != "s3:GetBucketLocation" && action != "s3:HeadBucket" {
-		return false
+	if perm == model.KeyPermWrite {
+		if isBucketAdminAction(action) {
+			return false
+		}
+		if isReadOnlyAction(action) && action != "s3:ListBucket" && action != "s3:GetBucketLocation" && action != "s3:HeadBucket" {
+			return false
+		}
 	}
 	return true
 }
@@ -365,8 +390,13 @@ func (s *StorageService) AuthorizeS3ActionWithKey(user *model.User, ak *model.Ac
 		effectiveAction = "s3:ListBucket"
 	}
 	isPlatformAdmin := user != nil && user.IsActive && user.Role == model.RoleAdmin
-	if !isPlatformAdmin && ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil && bucket.OrgID != uuid.Nil && *ak.OrgID != bucket.OrgID {
-		return false
+	if !isPlatformAdmin && ak != nil {
+		if ak.OrgID == nil || *ak.OrgID == uuid.Nil {
+			return false
+		}
+		if bucket.OrgID != uuid.Nil && *ak.OrgID != bucket.OrgID {
+			return false
+		}
 	}
 	memberRole := s.BucketMemberRole(context.Background(), user, bucket)
 	isBucketAdmin := isPlatformAdmin || memberRole == model.OrgRoleOwner || memberRole == model.OrgRoleAdmin
@@ -536,14 +566,16 @@ func (s *StorageService) CheckQuota(ctx context.Context, bucket *model.Bucket, i
 			}
 		}
 	}
-	owner, err := s.Users.GetUserByID(ctx, bucket.OwnerID)
-	if err == nil && owner.QuotaBytes > 0 {
-		used, err := s.Buckets.GetUserTotalStoredBytes(ctx, owner.ID)
-		if err != nil {
-			return err
-		}
-		if used+delta > owner.QuotaBytes {
-			return ErrQuotaExceeded
+	if bucket.BillingOrgID() == bucket.OwnerID {
+		owner, err := s.Users.GetUserByID(ctx, bucket.OwnerID)
+		if err == nil && owner.QuotaBytes > 0 {
+			used, err := s.Buckets.GetUserTotalStoredBytes(ctx, owner.ID)
+			if err != nil {
+				return err
+			}
+			if used+delta > owner.QuotaBytes {
+				return ErrQuotaExceeded
+			}
 		}
 	}
 	return nil
@@ -665,6 +697,57 @@ func (s *StorageService) GetPresignCredential(ctx context.Context, user *model.U
 	return "", "", repo.ErrNotFound
 }
 
+func (s *StorageService) GetPresignCredentialForBucket(ctx context.Context, user *model.User, bucket *model.Bucket, method, key, accessKeyID string) (string, string, error) {
+	action := "s3:GetObject"
+	if strings.EqualFold(method, "PUT") {
+		action = "s3:PutObject"
+	}
+	targetOrg := bucket.BillingOrgID()
+	matchesOrg := func(ak *model.AccessKey) bool {
+		if user.Role == model.RoleAdmin {
+			return true
+		}
+		return ak.OrgID != nil && *ak.OrgID == targetOrg
+	}
+	if accessKeyID != "" {
+		ak, owner, err := s.Users.GetAccessKeyByKeyID(ctx, accessKeyID)
+		if err != nil {
+			return "", "", err
+		}
+		if user.Role != model.RoleAdmin && owner.ID != user.ID {
+			return "", "", ErrForbidden
+		}
+		if !ak.IsActive || !owner.IsActive || (ak.ExpiresAt != nil && time.Now().UTC().After(*ak.ExpiresAt)) {
+			return "", "", ErrForbidden
+		}
+		if !matchesOrg(ak) || !CheckAccessKeyScope(ak, action, bucket.Name, key, "") {
+			return "", "", ErrForbidden
+		}
+		sec, err := s.Cipher.Decrypt(ak.SecretKeyEnc)
+		return ak.AccessKeyID, sec, err
+	}
+	keys, err := s.Users.ListAccessKeys(ctx, &user.ID)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().UTC()
+	for i := range keys {
+		k := &keys[i]
+		if !k.IsActive || (k.ExpiresAt != nil && now.After(*k.ExpiresAt)) {
+			continue
+		}
+		if !matchesOrg(k) || !CheckAccessKeyScope(k, action, bucket.Name, key, "") {
+			continue
+		}
+		sec, err := s.Cipher.Decrypt(k.SecretKeyEnc)
+		if err != nil {
+			return "", "", err
+		}
+		return k.AccessKeyID, sec, nil
+	}
+	return "", "", repo.ErrNotFound
+}
+
 func (s *StorageService) CreateBucket(ctx context.Context, name string, ownerID uuid.UUID, region string, isPublic bool) (*model.Bucket, error) {
 	return s.CreateBucketWithOptions(ctx, name, ownerID, region, isPublic, false, "", 0)
 }
@@ -731,20 +814,9 @@ func (s *StorageService) PutObjectFull(ctx context.Context, bucket *model.Bucket
 		return nil, nil, err
 	}
 
-	// Safe deduplication for unencrypted objects.
-	if s.Cfg.DedupEnabled && sseAlgo == "" {
-		if existingKey, existingStored, _, ok := s.Objects.FindReusableBlob(ctx, wr.SHA256Hex, comp); ok && existingKey != wr.StorageKey {
-			_ = s.Store.Delete(wr.StorageKey)
-			wr.StorageKey = existingKey
-			wr.StoredSize = existingStored
-		}
-	}
-
 	replacing := s.ReplacingSize(ctx, bucket, key)
 	if err := s.CheckQuota(ctx, bucket, wr.Size, replacing); err != nil {
-		if !s.isSharedBlob(ctx, wr.StorageKey) {
-			_ = s.Store.Delete(wr.StorageKey)
-		}
+		_ = s.Store.Delete(wr.StorageKey)
 		return nil, nil, err
 	}
 	mode, until := s.ResolveDefaultRetention(bucket, retMode, retainUntil)
@@ -784,6 +856,7 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 		RetainUntil:      retainUntil,
 		LegalHold:        legalHold,
 		Tags:             tags,
+		DedupEnabled:     s.Cfg.DedupEnabled,
 	})
 	if err != nil {
 		if !s.isSharedBlob(ctx, wr.StorageKey) {
@@ -794,7 +867,12 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 		}
 		return nil, nil, err
 	}
-	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != wr.StorageKey {
+	if res.RedundantStorageKey != "" && res.RedundantStorageKey != res.Version.StorageKey {
+		_ = s.Store.Delete(res.RedundantStorageKey)
+		wr.StorageKey = res.Version.StorageKey
+		wr.StoredSize = res.Version.StoredSize
+	}
+	if res.ObsoleteStorageKey != "" && res.ObsoleteStorageKey != res.Version.StorageKey {
 		_ = s.Store.Delete(res.ObsoleteStorageKey)
 	}
 	return res.Version, wr, nil

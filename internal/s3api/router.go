@@ -122,6 +122,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip := s.realIP(r)
 
 	var actor *model.User
+	var ak *model.AccessKey
 	var targetBucket *model.Bucket
 	var bytesUp int64
 	defer func() {
@@ -148,6 +149,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ownerID = targetBucket.BillingOrgID()
 				bucketID = targetBucket.ID
 				bName = targetBucket.Name
+			} else if ak != nil && ak.OrgID != nil && *ak.OrgID != uuid.Nil {
+				ownerID = *ak.OrgID
 			} else if actor != nil {
 				ownerID = actor.ID
 			}
@@ -225,7 +228,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if bucket != "" && key == "" && r.Method == http.MethodPost && !q.Has("delete") &&
 		r.Header.Get("Authorization") == "" &&
 		strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-		s.handlePostObject(sw, r, bucket)
+		postActor, postKey := s.handlePostObject(sw, r, bucket)
+		actor = postActor
+		if postKey != "" {
+			key = postKey
+		}
 		return
 	}
 
@@ -242,7 +249,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var ak *model.AccessKey
 	if !authRes.Anonymous && authRes.Caller != nil {
 		caller := authRes.Caller.(*authCaller)
 		actor = caller.User

@@ -52,6 +52,8 @@ func (p *StripeProvider) CreateCharge(ctx context.Context, req ChargeRequest) (*
 	form.Set("client_reference_id", req.Invoice.ID.String())
 	form.Set("metadata[invoice_id]", req.Invoice.ID.String())
 	form.Set("metadata[invoice_number]", req.Invoice.InvoiceNumber)
+	form.Set("payment_intent_data[metadata][invoice_id]", req.Invoice.ID.String())
+	form.Set("payment_intent_data[metadata][invoice_number]", req.Invoice.InvoiceNumber)
 	form.Set("line_items[0][quantity]", "1")
 	form.Set("line_items[0][price_data][currency]", strings.ToLower(req.Invoice.Currency))
 	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(req.Invoice.TotalCents, 10))
@@ -157,6 +159,8 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 				PaymentStatus     string            `json:"payment_status"`
 				AmountTotal       int64             `json:"amount_total"`
 				AmountReceived    int64             `json:"amount_received"`
+				AmountRefunded    int64             `json:"amount_refunded"`
+				Amount            int64             `json:"amount"`
 				Currency          string            `json:"currency"`
 				ClientReferenceID string            `json:"client_reference_id"`
 				Metadata          map[string]string `json:"metadata"`
@@ -184,6 +188,12 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 	amountCents := ev.Data.Object.AmountTotal
 	if amountCents == 0 {
 		amountCents = ev.Data.Object.AmountReceived
+	}
+	if amountCents == 0 {
+		amountCents = ev.Data.Object.AmountRefunded
+	}
+	if amountCents == 0 {
+		amountCents = ev.Data.Object.Amount
 	}
 	invID := ev.Data.Object.ClientReferenceID
 	if invID == "" && ev.Data.Object.Metadata != nil {

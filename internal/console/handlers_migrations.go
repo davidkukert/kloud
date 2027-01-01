@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/davidkukert/kloud/internal/migrator"
 	"github.com/davidkukert/kloud/internal/model"
@@ -228,7 +229,8 @@ func (s *Server) handleCancelMigration(w http.ResponseWriter, r *http.Request) {
 	}
 	canceled := s.migrator.CancelJob(id)
 	if !canceled && (job.Status == "pending" || job.Status == "running") {
-		_ = s.svc.Migrations.UpdateJobStatus(r.Context(), id, "canceled", "cancelada pelo usuário", nil, nil)
+		now := time.Now().UTC()
+		_ = s.svc.Migrations.UpdateJobStatus(r.Context(), id, "canceled", "cancelada pelo usuário", nil, &now)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "canceling"})
 }

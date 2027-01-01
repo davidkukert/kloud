@@ -91,6 +91,13 @@ func (s *Server) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "compressão inválida (use '' ou 'zstd')")
 		return
 	}
+	if req.QuotaBytes < 0 {
+		writeJSONError(w, http.StatusBadRequest, "cota não pode ser negativa")
+		return
+	}
+	if !s.checkConsoleBilling(w, r, orgID, "write", 0) {
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	b, err := s.svc.CreateBucketInOrg(r.Context(), name, user.ID, orgID, strings.TrimSpace(req.Region), req.IsPublic, req.ObjectLockEnabled, comp, req.QuotaBytes)
 	if err != nil {
@@ -131,7 +138,7 @@ func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar bucket")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado a este bucket")
 		return
 	}
@@ -263,7 +270,7 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -310,7 +317,7 @@ func (s *Server) handleListVersions(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -500,7 +507,7 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -635,7 +642,7 @@ func (s *Server) handleObjectThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -703,20 +710,6 @@ func (s *Server) handleUpdateObjectMetadata(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "key obrigatória")
 		return
 	}
-	var existing *model.ObjectVersion
-	if req.VersionID != "" {
-		existing, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID)
-	} else {
-		existing, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key)
-	}
-	if err != nil || existing.IsDeleteMarker {
-		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
-		return
-	}
-	if existing.LegalHold || (existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) && (existing.RetentionMode == model.RetentionCompliance || existing.RetentionMode == model.RetentionGovernance)) {
-		writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
-		return
-	}
 	ct := strings.TrimSpace(req.ContentType)
 	if ct == "" {
 		ct = "application/octet-stream"
@@ -730,6 +723,10 @@ func (s *Server) handleUpdateObjectMetadata(w http.ResponseWriter, r *http.Reque
 	}
 	updated, err := s.svc.Objects.UpdateObjectMetadata(r.Context(), b.ID, req.Key, req.VersionID, ct, cleanMeta)
 	if err != nil {
+		if errors.Is(err, repo.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+			return
+		}
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
 			return
@@ -751,6 +748,10 @@ func (s *Server) handleUpdateObjectLegalHold(w http.ResponseWriter, r *http.Requ
 	}
 	if !s.svc.CanManageBucketCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "sem permissão para alterar Legal Hold")
+		return
+	}
+	if !b.ObjectLockEnabled {
+		writeJSONError(w, http.StatusBadRequest, "o bucket não possui Object Lock habilitado")
 		return
 	}
 	var req struct {
@@ -787,6 +788,10 @@ func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusForbidden, "sem permissão para alterar retenção")
 		return
 	}
+	if !b.ObjectLockEnabled {
+		writeJSONError(w, http.StatusBadRequest, "o bucket não possui Object Lock habilitado")
+		return
+	}
 	var req struct {
 		Key              string `json:"key"`
 		VersionID        string `json:"version_id"`
@@ -819,31 +824,16 @@ func (s *Server) handleUpdateObjectRetention(w http.ResponseWriter, r *http.Requ
 		u := t.UTC()
 		until = &u
 	}
-	var existing *model.ObjectVersion
-	if req.VersionID != "" {
-		existing, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID)
-	} else {
-		existing, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key)
-	}
-	if err != nil || existing.IsDeleteMarker {
-		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
+	if mode != "" && (until == nil || !until.After(time.Now().UTC())) {
+		writeJSONError(w, http.StatusBadRequest, "retain_until deve ser uma data futura quando o modo de retenção estiver definido")
 		return
 	}
-	if existing.RetentionMode == model.RetentionCompliance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
-		if mode != model.RetentionCompliance || until == nil || until.Before(*existing.RetainUntil) {
-			writeJSONError(w, http.StatusForbidden, "retenção COMPLIANCE não pode ser reduzida ou removida antes do vencimento")
-			return
-		}
-	}
-	if existing.RetentionMode == model.RetentionGovernance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
-		reducing := (mode != model.RetentionGovernance && mode != model.RetentionCompliance) || until == nil || until.Before(*existing.RetainUntil)
-		if reducing && !req.BypassGovernance {
-			writeJSONError(w, http.StatusForbidden, "retenção GOVERNANCE ativa exige bypass_governance=true para ser reduzida ou removida")
-			return
-		}
-	}
-	updated, err := s.svc.Objects.UpdateObjectRetention(r.Context(), b.ID, req.Key, req.VersionID, mode, until)
+	updated, err := s.svc.Objects.UpdateObjectRetentionChecked(r.Context(), b.ID, req.Key, req.VersionID, mode, until, req.BypassGovernance)
 	if err != nil {
+		if errors.Is(err, repo.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "retenção protegida por Object Lock (COMPLIANCE ou GOVERNANCE sem bypass)")
+			return
+		}
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
 			return
@@ -1014,7 +1004,7 @@ func (s *Server) handleBatchDownloadObjects(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -1097,7 +1087,7 @@ func (s *Server) handleGetObjectTags(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
 		return
 	}
-	if !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -1180,6 +1170,10 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	restored, err := s.svc.CopyObject(r.Context(), src, b, req.Key, src.ContentType, src.UserMetadata)
 	if err != nil {
+		if errors.Is(err, service.ErrObjectLocked) {
+			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
+			return
+		}
 		if errors.Is(err, service.ErrQuotaExceeded) {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "cota de armazenamento excedida")
 			return
@@ -1221,7 +1215,7 @@ func (s *Server) handlePresignObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "método deve ser GET ou PUT")
 		return
 	}
-	if method == http.MethodGet && !s.svc.CanReadBucketCtx(r.Context(), user, b) {
+	if method == http.MethodGet && !s.svc.CanReadBucketMemberCtx(r.Context(), user, b) {
 		writeJSONError(w, http.StatusForbidden, "acesso negado")
 		return
 	}
@@ -1236,7 +1230,7 @@ func (s *Server) handlePresignObject(w http.ResponseWriter, r *http.Request) {
 		req.ExpiresSeconds = s3auth.MaxPresignSeconds
 	}
 
-	akID, secret, err := s.svc.GetPresignCredential(r.Context(), user, req.AccessKeyID)
+	akID, secret, err := s.svc.GetPresignCredentialForBucket(r.Context(), user, b, method, req.Key, req.AccessKeyID)
 	if err != nil {
 		if errors.Is(err, repo.ErrNotFound) {
 			writeJSONError(w, http.StatusPreconditionFailed, "crie uma Chave de Acesso S3 ativa antes de gerar URLs pré-assinadas")
@@ -1371,9 +1365,6 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 			slog.Error("falha ao enviar parte multipart", "bucket", b.Name, "key", key, "err", err)
 			writeJSONError(w, http.StatusInternalServerError, "falha ao enviar parte")
 		}
-		return
-	}
-	if part.Size > incoming && !s.checkConsoleBilling(w, r, b.BillingOrgID(), "write", part.Size) {
 		return
 	}
 	if s.svc.Billing != nil {

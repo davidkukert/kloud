@@ -3,6 +3,7 @@ package console
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -47,7 +48,15 @@ func (s *Server) handleBillingSummary(w http.ResponseWriter, r *http.Request) {
 	month := strings.TrimSpace(r.URL.Query().Get("month"))
 	acct, usage, est, err := s.billing.EstimateForUser(r.Context(), orgID, month)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		switch {
+		case errors.Is(err, billing.ErrInvalidPeriod):
+			writeJSONError(w, http.StatusBadRequest, "período inválido (use YYYY-MM)")
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "conta não encontrada")
+		default:
+			slog.Error("falha ao calcular resumo de cobrança", "org_id", orgID, "month", month, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao calcular resumo de cobrança")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -77,6 +86,11 @@ func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
 		return
 	}
+	billingEmail := strings.TrimSpace(req.BillingEmail)
+	if billingEmail != "" && !isValidEmail(billingEmail) {
+		writeJSONError(w, http.StatusBadRequest, "informe um e-mail de cobrança válido")
+		return
+	}
 	isAdmin := user.Role == model.RoleAdmin && orgID == user.ID
 	if _, err := s.billing.Repo().EnsureAccount(r.Context(), orgID, isAdmin); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao preparar conta")
@@ -85,7 +99,7 @@ func (s *Server) handleBillingUpdateProfile(w http.ResponseWriter, r *http.Reque
 	acct, err := s.billing.Repo().UpdateAccountProfile(
 		r.Context(),
 		orgID,
-		strings.TrimSpace(req.BillingEmail),
+		billingEmail,
 		strings.TrimSpace(req.TaxID),
 		strings.TrimSpace(req.CompanyName),
 		req.AlertThresholdPct,
@@ -109,7 +123,15 @@ func (s *Server) handleBillingUsageCSV(w http.ResponseWriter, r *http.Request) {
 	month := strings.TrimSpace(r.URL.Query().Get("month"))
 	_, usage, _, err := s.billing.EstimateForUser(r.Context(), orgID, month)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		switch {
+		case errors.Is(err, billing.ErrInvalidPeriod):
+			writeJSONError(w, http.StatusBadRequest, "período inválido (use YYYY-MM)")
+		case errors.Is(err, repo.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "conta não encontrada")
+		default:
+			slog.Error("falha ao gerar CSV de uso", "org_id", orgID, "month", month, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "falha ao gerar CSV de uso")
+		}
 		return
 	}
 	fname := "kloud-uso-" + usage.PeriodStart[:7] + ".csv"
@@ -572,10 +594,10 @@ func (s *Server) handleAdminBillingUpdateAccount(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
-		PlanID              string `json:"plan_id"`
-		Status              string `json:"status"`
-		CustomOveragePolicy string `json:"custom_overage_policy"`
-		AlertThresholdPct   int    `json:"alert_threshold_pct"`
+		PlanID              string  `json:"plan_id"`
+		Status              string  `json:"status"`
+		CustomOveragePolicy *string `json:"custom_overage_policy"`
+		AlertThresholdPct   int     `json:"alert_threshold_pct"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "requisição inválida")
@@ -598,10 +620,13 @@ func (s *Server) handleAdminBillingUpdateAccount(w http.ResponseWriter, r *http.
 		}
 		status = strings.TrimSpace(req.Status)
 	}
-	customPolicy := strings.TrimSpace(req.CustomOveragePolicy)
-	if !validOveragePolicy(customPolicy, true) {
-		writeJSONError(w, http.StatusBadRequest, "custom_overage_policy inválida")
-		return
+	customPolicy := existing.CustomOveragePolicy
+	if req.CustomOveragePolicy != nil {
+		customPolicy = strings.TrimSpace(*req.CustomOveragePolicy)
+		if !validOveragePolicy(customPolicy, true) {
+			writeJSONError(w, http.StatusBadRequest, "custom_overage_policy inválida")
+			return
+		}
 	}
 	threshold := existing.AlertThresholdPct
 	if req.AlertThresholdPct > 0 && req.AlertThresholdPct <= 100 {
@@ -707,7 +732,15 @@ func (s *Server) handleAdminBillingGenerateInvoices(w http.ResponseWriter, r *ht
 			return
 		}
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			switch {
+			case errors.Is(err, billing.ErrInvalidPeriod):
+				writeJSONError(w, http.StatusBadRequest, "período inválido (use YYYY-MM)")
+			case errors.Is(err, repo.ErrNotFound):
+				writeJSONError(w, http.StatusNotFound, "conta ou organização não encontrada")
+			default:
+				slog.Error("falha ao gerar fatura", "target_id", targetID, "month", req.Month, "err", err)
+				writeJSONError(w, http.StatusInternalServerError, "falha ao gerar fatura")
+			}
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"created": []model.BillingInvoice{*inv}, "skipped": 0})
@@ -715,7 +748,12 @@ func (s *Server) handleAdminBillingGenerateInvoices(w http.ResponseWriter, r *ht
 	}
 	created, skipped, err := s.billing.GenerateInvoicesForMonth(r.Context(), req.Month, &actor.ID, actor.Username)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, billing.ErrInvalidPeriod) {
+			writeJSONError(w, http.StatusBadRequest, "período inválido (use YYYY-MM)")
+			return
+		}
+		slog.Error("falha ao gerar faturas do mês", "month", req.Month, "err", err)
+		writeJSONError(w, http.StatusInternalServerError, "falha ao gerar faturas")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"created": created, "skipped": skipped})

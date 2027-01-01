@@ -161,7 +161,8 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 		_, _ = c.chunkHash.Write(p[:n])
 	}
 	c.remaining -= int64(n)
-	if c.remaining == 0 && err == nil {
+	isEOF := errors.Is(err, io.EOF)
+	if c.remaining == 0 && (err == nil || isEOF) {
 		if c.verifyCfg.VerifySignatures {
 			chunkSum := hex.EncodeToString(c.chunkHash.Sum(nil))
 			if sigErr := c.verifyChunkSignature(chunkSum); sigErr != nil {
@@ -169,11 +170,19 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 			}
 		}
 		if errCRLF := c.consumeCRLF(); errCRLF != nil {
+			if c.verifyCfg.VerifySignatures {
+				return 0, ErrChunkSignatureMismatch
+			}
 			return n, errCRLF
 		}
 	}
-	if errors.Is(err, io.EOF) && c.remaining > 0 {
-		return n, io.ErrUnexpectedEOF
+	if isEOF && !c.done {
+		if c.verifyCfg.VerifySignatures {
+			return 0, ErrChunkSignatureMismatch
+		}
+		if c.remaining > 0 {
+			return n, io.ErrUnexpectedEOF
+		}
 	}
 	return n, err
 }

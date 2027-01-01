@@ -140,6 +140,10 @@ func (s *Server) handlePutObjectRetention(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return
 	}
+	if !bucket.ObjectLockEnabled {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidRequest", "Bucket is missing Object Lock Configuration.", "/"+bucketName+"/"+key)
+		return
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
 	if err != nil {
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "Unable to read Retention XML.", "/"+bucketName+"/"+key)
@@ -156,42 +160,21 @@ func (s *Server) handlePutObjectRetention(w http.ResponseWriter, r *http.Request
 		return
 	}
 	until, err := parseRetentionDate(ret.RetainUntilDate)
-	if err != nil {
-		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid RetainUntilDate.", "/"+bucketName+"/"+key)
+	if err != nil || !until.After(time.Now().UTC()) {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "RetainUntilDate must be a valid future timestamp.", "/"+bucketName+"/"+key)
 		return
 	}
 	vid := r.URL.Query().Get("versionId")
-	var existing *model.ObjectVersion
-	if vid != "" {
-		existing, err = s.svc.Objects.GetObjectByVersion(r.Context(), bucket.ID, key, vid)
-	} else {
-		existing, err = s.svc.Objects.GetLatestObject(r.Context(), bucket.ID, key)
-	}
-	if err != nil || existing.IsDeleteMarker {
-		writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)
-		return
-	}
-	if existing.RetentionMode == model.RetentionCompliance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
-		if mode != model.RetentionCompliance || until.Before(*existing.RetainUntil) {
-			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "COMPLIANCE retention cannot be reduced or changed before it expires.", "/"+bucketName+"/"+key)
-			return
-		}
-	}
-	if existing.RetentionMode == model.RetentionGovernance && existing.RetainUntil != nil && existing.RetainUntil.After(time.Now().UTC()) {
-		if mode != model.RetentionGovernance && mode != model.RetentionCompliance || until.Before(*existing.RetainUntil) {
-			bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
-			if !bypass {
-				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "GOVERNANCE retention cannot be reduced without bypass header and bucket admin permission.", "/"+bucketName+"/"+key)
-				return
-			}
-		}
-	}
-	if _, err := s.svc.Objects.UpdateObjectRetention(r.Context(), bucket.ID, key, vid, mode, &until); err != nil {
-		if errors.Is(err, repo.ErrNotFound) {
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
+	if _, err := s.svc.Objects.UpdateObjectRetentionChecked(r.Context(), bucket.ID, key, vid, mode, &until, bypass); err != nil {
+		switch {
+		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)
-			return
+		case errors.Is(err, repo.ErrObjectLocked):
+			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object retention cannot be reduced or changed before it expires.", "/"+bucketName+"/"+key)
+		default:
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -223,6 +206,10 @@ func (s *Server) handleGetObjectLegalHold(w http.ResponseWriter, r *http.Request
 func (s *Server) handlePutObjectLegalHold(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
 	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObjectLegalHold", key, "")
 	if err != nil {
+		return
+	}
+	if !bucket.ObjectLockEnabled {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidRequest", "Bucket is missing Object Lock Configuration.", "/"+bucketName+"/"+key)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 8*1024))

@@ -159,6 +159,9 @@ func (p *AsaasProvider) CreateCharge(ctx context.Context, req ChargeRequest) (*C
 			ExpirationDate string `json:"expirationDate"`
 		}
 		if _, err := p.doJSON(ctx, http.MethodGet, "/payments/"+url.PathEscape(payResp.ID)+"/pixQrCode", nil, &qr); err != nil {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = p.doJSON(cancelCtx, http.MethodDelete, "/payments/"+url.PathEscape(payResp.ID), nil, nil)
 			return nil, fmt.Errorf("obter QR Code Pix Asaas: %w", err)
 		}
 		if qr.EncodedImage != "" {
@@ -170,8 +173,13 @@ func (p *AsaasProvider) CreateCharge(ctx context.Context, req ChargeRequest) (*C
 		}
 		out.PixCopyPaste = qr.Payload
 		if qr.ExpirationDate != "" {
-			if parsed, err := time.Parse("2006-01-02 15:04:05", qr.ExpirationDate); err == nil {
-				out.ExpiresAt = &parsed
+			loc, locErr := time.LoadLocation("America/Sao_Paulo")
+			if locErr != nil {
+				loc = time.FixedZone("BRT", -3*3600)
+			}
+			if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", qr.ExpirationDate, loc); err == nil {
+				utc := parsed.UTC()
+				out.ExpiresAt = &utc
 			}
 		}
 	}

@@ -41,6 +41,10 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 			fmt.Fprintln(os.Stderr, "erro: informe --user e --password (mínimo 6 caracteres)")
 			return 1
 		}
+		if len(*password) > 72 {
+			fmt.Fprintln(os.Stderr, "erro: a senha deve ter no máximo 72 bytes")
+			return 1
+		}
 		u, err := svc.Users.GetUserByUsernameOrEmail(ctx, strings.TrimSpace(*userID))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "erro: usuário %q não encontrado: %v\n", *userID, err)
@@ -55,6 +59,9 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		if _, err := svc.Users.UpdateUser(ctx, u.ID, nil, nil, &h, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "erro ao atualizar senha: %v\n", err)
 			return 1
+		}
+		if err := svc.Users.DeleteUserSessions(ctx, u.ID); err != nil {
+			fmt.Fprintf(os.Stderr, "aviso: falha ao revogar sessões: %v\n", err)
 		}
 		fmt.Printf("Senha atualizada para %s (%s)\n", u.Username, u.Email)
 		return 0

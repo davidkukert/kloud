@@ -385,7 +385,7 @@ func (s *Server) authenticateOIDCBearer(ctx context.Context, rawToken string) (*
 			return nil, errors.New("user is inactive")
 		}
 		if mappedRole != "" && u.Role != mappedRole {
-			if synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, "", "", mappedRole); serr == nil {
+			if synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, "", false, "", mappedRole); serr == nil {
 				u = synced
 			}
 		}
@@ -454,7 +454,7 @@ func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, map
 		if !u.IsActive {
 			return u, nil
 		}
-		synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, email, displayName, mappedRole)
+		synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, email, claims.EmailVerified, displayName, mappedRole)
 		if serr != nil {
 			return nil, serr
 		}
@@ -478,7 +478,7 @@ func (s *Server) resolveOIDCUser(ctx context.Context, claims oidcUserClaims, map
 			if !linked {
 				return nil, errors.New("failed to link oidc subject to existing account")
 			}
-			synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, existing.ID, email, displayName, mappedRole)
+			synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, existing.ID, email, claims.EmailVerified, displayName, mappedRole)
 			if serr != nil {
 				return nil, serr
 			}

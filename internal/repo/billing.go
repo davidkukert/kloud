@@ -717,7 +717,12 @@ func (r *BillingRepo) UpsertUsageDailyBatch(ctx context.Context, rows []model.Us
 			INSERT INTO usage_daily (
 				day, org_id, user_id, bucket_id, bucket_name,
 				egress_bytes, ingress_bytes, class_a_ops, class_b_ops
-			) VALUES ($1::date, $2, (SELECT owner_user_id FROM organizations WHERE id = $2), $3, $4, $5, $6, $7, $8)
+			)
+			SELECT $1::date, o.id, o.owner_user_id,
+			       (SELECT b.id FROM buckets b WHERE b.id = $3),
+			       $4, $5, $6, $7, $8
+			FROM organizations o
+			WHERE o.id = $2
 			ON CONFLICT (day, org_id, bucket_name) DO UPDATE SET
 				bucket_id = COALESCE(EXCLUDED.bucket_id, usage_daily.bucket_id),
 				egress_bytes = usage_daily.egress_bytes + EXCLUDED.egress_bytes,
@@ -900,16 +905,25 @@ func (r *BillingRepo) GetUsageSummary(ctx context.Context, orgID uuid.UUID, peri
 	}
 
 	hours := periodHours(periodStart, periodEnd)
+	includesToday := periodIncludesToday(periodStart, periodEnd, time.Now().UTC())
 	if summary.StorageByteHours > 0 {
 		summary.StorageGBMonths = float64(summary.StorageByteHours) / (float64(GiB) * hours)
-	} else if summary.CurrentStorageBytes > 0 {
+	} else if includesToday && summary.CurrentStorageBytes > 0 {
 		summary.StorageGBMonths = float64(summary.CurrentStorageBytes) / float64(GiB)
 	}
-	if summary.CurrentStorageBytes > summary.PeakStorageBytes {
+	if includesToday && summary.CurrentStorageBytes > summary.PeakStorageBytes {
 		summary.PeakStorageBytes = summary.CurrentStorageBytes
 	}
 
 	return summary, nil
+}
+
+func periodIncludesToday(periodStart, periodEnd string, now time.Time) bool {
+	if periodStart == "" || periodEnd == "" {
+		return true
+	}
+	today := now.UTC().Format("2006-01-02")
+	return today >= periodStart && today <= periodEnd
 }
 
 func periodHours(periodStart, periodEnd string) float64 {
@@ -1165,6 +1179,30 @@ func (r *BillingRepo) MarkInvoicePaid(ctx context.Context, id uuid.UUID, method,
 			notes = CASE WHEN $5 <> '' THEN $5 ELSE notes END
 		WHERE id = $1 AND status IN ('open', 'overdue')
 	`, id, paidAt, method, ref, notes)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := r.GetInvoice(ctx, id); errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, ErrInvalidTransition
+	}
+	return r.GetInvoice(ctx, id)
+}
+
+func (r *BillingRepo) ReopenRefundedInvoice(ctx context.Context, id uuid.UUID, notes string) (*model.BillingInvoice, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE billing_invoices
+		SET status = CASE WHEN due_at < NOW() THEN 'overdue' ELSE 'open' END,
+		    paid_at = NULL,
+		    notes = CASE
+		        WHEN $2 = '' THEN notes
+		        WHEN notes = '' THEN $2
+		        ELSE notes || E'\n' || $2
+		    END
+		WHERE id = $1 AND status = 'paid'
+	`, id, notes)
 	if err != nil {
 		return nil, err
 	}
