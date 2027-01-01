@@ -16,7 +16,22 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrObjectLocked = errors.New("object is locked by retention or legal hold")
+var (
+	ErrObjectLocked       = errors.New("object is locked by retention or legal hold")
+	ErrPreconditionFailed = errors.New("precondition failed")
+	ErrConditionNotFound  = errors.New("conditional target object does not exist")
+)
+
+func etagHeaderMatches(header, rawETag string) bool {
+	targetClean := strings.Trim(strings.TrimPrefix(strings.TrimSpace(rawETag), "W/"), `"`)
+	for _, candidate := range strings.Split(header, ",") {
+		c := strings.Trim(strings.TrimPrefix(strings.TrimSpace(candidate), "W/"), `"`)
+		if c != "" && strings.EqualFold(c, targetClean) {
+			return true
+		}
+	}
+	return false
+}
 
 func isObjectLocked(legalHold bool, retMode string, retainUntil *time.Time, bypassGovernance bool, now time.Time) bool {
 	if legalHold {
@@ -43,24 +58,27 @@ func NewObjectRepo(pool *pgxpool.Pool) *ObjectRepo {
 }
 
 type PutObjectParams struct {
-	BucketID         uuid.UUID
-	Key              string
-	VersioningStatus string
-	Size             int64
-	StoredSize       int64
-	ETag             string
-	ContentType      string
-	StorageKey       string
-	UserMetadata     map[string]string
-	ChecksumSHA256   string
-	SSEAlgorithm     string
-	SSEKeyEnc        string
-	Compression      string
-	RetentionMode    string
-	RetainUntil      *time.Time
-	LegalHold        bool
-	Tags             map[string]string
-	DedupEnabled     bool
+	BucketID          uuid.UUID
+	Key               string
+	VersioningStatus  string
+	Size              int64
+	StoredSize        int64
+	ETag              string
+	ContentType       string
+	StorageKey        string
+	UserMetadata      map[string]string
+	ChecksumSHA256    string
+	SSEAlgorithm      string
+	SSEKeyEnc         string
+	SSECustomerKeyMD5 string
+	Compression       string
+	RetentionMode     string
+	RetainUntil       *time.Time
+	LegalHold         bool
+	Tags              map[string]string
+	DedupEnabled      bool
+	IfMatch           string
+	IfNoneMatch       string
 }
 
 type PutObjectResult struct {
@@ -72,7 +90,7 @@ type PutObjectResult struct {
 const objectSelectColumns = `
 	id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
 	size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-	sse_algorithm, sse_key_enc, compression, retention_mode, retain_until, legal_hold,
+	sse_algorithm, sse_key_enc, sse_customer_key_md5, compression, retention_mode, retain_until, legal_hold,
 	tags, created_at
 `
 
@@ -97,7 +115,7 @@ func (r *ObjectRepo) FindReusableBlob(ctx context.Context, sha256Hex, compressio
 	return storageKey, storedSize, etag, true
 }
 
-// PutObjectVersion atomically creates a new object version honoring versioning and dedup reference safety.
+// PutObjectVersion atomically creates a new object version honoring versioning, conditional writes, and dedup reference safety.
 func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*PutObjectResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -115,6 +133,42 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+
+	ifMatch := strings.TrimSpace(p.IfMatch)
+	ifNoneMatch := strings.TrimSpace(p.IfNoneMatch)
+	if ifMatch != "" || ifNoneMatch != "" {
+		var latestETag string
+		var latestDM bool
+		latestExists := false
+		qErr := tx.QueryRow(ctx, `
+			SELECT etag, is_delete_marker
+			FROM objects
+			WHERE bucket_id = $1 AND object_key = $2 AND is_latest = true
+			FOR UPDATE
+		`, p.BucketID, p.Key).Scan(&latestETag, &latestDM)
+		if qErr == nil {
+			latestExists = !latestDM
+		} else if !errors.Is(qErr, pgx.ErrNoRows) {
+			return nil, qErr
+		}
+		if ifNoneMatch != "" {
+			if ifNoneMatch == "*" {
+				if latestExists {
+					return nil, ErrPreconditionFailed
+				}
+			} else if latestExists && etagHeaderMatches(ifNoneMatch, latestETag) {
+				return nil, ErrPreconditionFailed
+			}
+		}
+		if ifMatch != "" {
+			if !latestExists {
+				return nil, ErrConditionNotFound
+			}
+			if ifMatch != "*" && !etagHeaderMatches(ifMatch, latestETag) {
+				return nil, ErrPreconditionFailed
+			}
+		}
 	}
 
 	meta := p.UserMetadata
@@ -290,26 +344,27 @@ func (r *ObjectRepo) PutObjectVersion(ctx context.Context, p PutObjectParams) (*
 		StorageKey:     storageKey,
 		UserMetadata:   meta,
 		ChecksumSHA256: p.ChecksumSHA256,
-		SSEAlgorithm:   p.SSEAlgorithm,
-		SSEKeyEnc:      p.SSEKeyEnc,
-		Compression:    p.Compression,
-		RetentionMode:  p.RetentionMode,
-		RetainUntil:    p.RetainUntil,
-		LegalHold:      p.LegalHold,
-		Tags:           tags,
+		SSEAlgorithm:      p.SSEAlgorithm,
+		SSEKeyEnc:         p.SSEKeyEnc,
+		SSECustomerKeyMD5: p.SSECustomerKeyMD5,
+		Compression:       p.Compression,
+		RetentionMode:     p.RetentionMode,
+		RetainUntil:       p.RetainUntil,
+		LegalHold:         p.LegalHold,
+		Tags:              tags,
 	}
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO objects (
 			id, bucket_id, object_key, version_id, is_latest, is_delete_marker,
 			size, stored_size, etag, content_type, storage_key, user_metadata, checksum_sha256,
-			sse_algorithm, sse_key_enc, compression, retention_mode, retain_until, legal_hold, tags
+			sse_algorithm, sse_key_enc, sse_customer_key_md5, compression, retention_mode, retain_until, legal_hold, tags
 		)
-		VALUES ($1, $2, $3, $4, true, false, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+		VALUES ($1, $2, $3, $4, true, false, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		RETURNING created_at
 	`, obj.ID, obj.BucketID, obj.Key, obj.VersionID, obj.Size, obj.StoredSize, obj.ETag,
 		obj.ContentType, obj.StorageKey, metaJSON, obj.ChecksumSHA256,
-		obj.SSEAlgorithm, obj.SSEKeyEnc, obj.Compression, obj.RetentionMode, obj.RetainUntil, obj.LegalHold, tagsJSON).Scan(&obj.CreatedAt)
+		obj.SSEAlgorithm, obj.SSEKeyEnc, obj.SSECustomerKeyMD5, obj.Compression, obj.RetentionMode, obj.RetainUntil, obj.LegalHold, tagsJSON).Scan(&obj.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1169,7 +1224,7 @@ func scanObjectVersion(row rowScanner) (*model.ObjectVersion, error) {
 	err := row.Scan(
 		&obj.ID, &obj.BucketID, &obj.Key, &obj.VersionID, &obj.IsLatest, &obj.IsDeleteMarker,
 		&obj.Size, &obj.StoredSize, &obj.ETag, &obj.ContentType, &obj.StorageKey, &metaJSON, &obj.ChecksumSHA256,
-		&obj.SSEAlgorithm, &obj.SSEKeyEnc, &obj.Compression, &obj.RetentionMode, &obj.RetainUntil, &obj.LegalHold,
+		&obj.SSEAlgorithm, &obj.SSEKeyEnc, &obj.SSECustomerKeyMD5, &obj.Compression, &obj.RetentionMode, &obj.RetainUntil, &obj.LegalHold,
 		&tagsJSON, &obj.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {

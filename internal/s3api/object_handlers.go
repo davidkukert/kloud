@@ -97,19 +97,47 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
+	conds, condErr := parseWriteConditions(r)
+	if condErr != nil {
+		writeS3Error(w, r, condErr.status, condErr.code, condErr.message, "/"+bucketName+"/"+key)
+		return
+	}
+	ssec, ssecErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if ssecErr != nil {
+		writeS3Error(w, r, ssecErr.status, ssecErr.code, ssecErr.message, "/"+bucketName+"/"+key)
+		return
+	}
+	reqSSE := strings.TrimSpace(r.Header.Get("X-Amz-Server-Side-Encryption"))
+	if ssec != nil && reqSSE != "" {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Server Side Encryption with Customer provided key cannot be combined with Server Side Encryption.", "/"+bucketName+"/"+key)
+		return
+	}
+
 	contentType := r.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	userMeta := extractUserMetadata(r.Header)
 
-	sseAlgo := s.svc.ResolveSSEAlgorithm(bucket, r.Header.Get("X-Amz-Server-Side-Encryption"))
-	comp := s.svc.ResolveCompression(bucket, contentType, key)
-	dataKey, encKey, err := s.svc.PrepareDataKey(sseAlgo)
+	var (
+		sseAlgo   string
+		dataKey   []byte
+		encKey    string
+		sseKeyMD5 string
+	)
+	if ssec != nil {
+		sseAlgo = model.SSEC
+		sseKeyMD5 = ssec.KeyMD5
+		dataKey, encKey, err = s.svc.PrepareCustomerDataKey(ssec)
+	} else {
+		sseAlgo = s.svc.ResolveSSEAlgorithm(bucket, reqSSE)
+		dataKey, encKey, err = s.svc.PrepareDataKey(sseAlgo)
+	}
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
+	comp := s.svc.ResolveCompression(bucket, contentType, key)
 
 	body := makeChunkReader(r, authRes)
 	wr, err := s.svc.Store.PutAdvanced(body, s.svc.Cfg.MaxUploadSize, dataKey, comp)
@@ -171,32 +199,40 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 
 	retMode, retainUntil := s.svc.ResolveDefaultRetention(bucket, reqRetMode, reqRetUntil)
 	res, err := s.svc.Objects.PutObjectVersion(r.Context(), repo.PutObjectParams{
-		BucketID:         bucket.ID,
-		Key:              key,
-		VersioningStatus: bucket.VersioningStatus,
-		Size:             wr.Size,
-		StoredSize:       wr.StoredSize,
-		ETag:             wr.ETag,
-		ContentType:      contentType,
-		StorageKey:       wr.StorageKey,
-		UserMetadata:     userMeta,
-		ChecksumSHA256:   wr.SHA256Hex,
-		SSEAlgorithm:     sseAlgo,
-		SSEKeyEnc:        encKey,
-		Compression:      comp,
-		RetentionMode:    retMode,
-		RetainUntil:      retainUntil,
-		LegalHold:        legalHold,
-		Tags:             tags,
-		DedupEnabled:     s.svc.Cfg.DedupEnabled,
+		BucketID:          bucket.ID,
+		Key:               key,
+		VersioningStatus:  bucket.VersioningStatus,
+		Size:              wr.Size,
+		StoredSize:        wr.StoredSize,
+		ETag:              wr.ETag,
+		ContentType:       contentType,
+		StorageKey:        wr.StorageKey,
+		UserMetadata:      userMeta,
+		ChecksumSHA256:    wr.SHA256Hex,
+		SSEAlgorithm:      sseAlgo,
+		SSEKeyEnc:         encKey,
+		SSECustomerKeyMD5: sseKeyMD5,
+		Compression:       comp,
+		RetentionMode:     retMode,
+		RetainUntil:       retainUntil,
+		LegalHold:         legalHold,
+		Tags:              tags,
+		DedupEnabled:      s.svc.Cfg.DedupEnabled,
+		IfMatch:           conds.IfMatch,
+		IfNoneMatch:       conds.IfNoneMatch,
 	})
 	if err != nil {
 		_ = s.svc.Store.Delete(wr.StorageKey)
-		if errors.Is(err, repo.ErrObjectLocked) || errors.Is(err, service.ErrObjectLocked) {
+		switch {
+		case errors.Is(err, repo.ErrPreconditionFailed):
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", "/"+bucketName+"/"+key)
+		case errors.Is(err, repo.ErrConditionNotFound):
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)
+		case errors.Is(err, repo.ErrObjectLocked), errors.Is(err, service.ErrObjectLocked):
 			writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Object is protected by Object Lock retention or legal hold.", "/"+bucketName+"/"+key)
-			return
+		default:
+			writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		}
-		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
 	if res.RedundantStorageKey != "" && res.RedundantStorageKey != res.Version.StorageKey {
@@ -227,9 +263,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		sw.ingressBytes = res.Version.Size
 	}
 	w.Header().Set("ETag", model.QuotedETag(res.Version.ETag))
-	if sseAlgo != "" {
-		w.Header().Set("x-amz-server-side-encryption", sseAlgo)
-	}
+	writeSSEHeaders(w, res.Version.SSEAlgorithm, res.Version.SSECustomerKeyMD5)
 	if bucket.VersioningStatus != model.VersioningUnversioned {
 		w.Header().Set("x-amz-version-id", res.Version.VersionID)
 	}
@@ -244,6 +278,12 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	}
 	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, action, key, "")
 	if err != nil {
+		return
+	}
+
+	ssec, ssecErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if ssecErr != nil {
+		writeS3Error(w, r, ssecErr.status, ssecErr.code, ssecErr.message, "/"+bucketName+"/"+key)
 		return
 	}
 
@@ -274,6 +314,14 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 			return
 		}
 		writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)
+		return
+	}
+
+	if _, err := s.svc.DecryptObjectDataKeyWithCustomer(obj, ssec); err != nil {
+		if writeSSECServiceError(w, r, err, "/"+bucketName+"/"+key) {
+			return
+		}
+		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", "Failed to verify object encryption key.", "/"+bucketName+"/"+key)
 		return
 	}
 
@@ -321,9 +369,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 	w.Header().Set("ETag", quotedETag)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
-	if obj.SSEAlgorithm != "" {
-		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
-	}
+	writeSSEHeaders(w, obj.SSEAlgorithm, obj.SSECustomerKeyMD5)
 	if obj.RetentionMode != "" {
 		w.Header().Set("x-amz-object-lock-mode", obj.RetentionMode)
 	}
@@ -375,8 +421,11 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 
-	rc, err := s.svc.OpenObject(obj)
+	rc, err := s.svc.OpenObjectWithCustomerKey(obj, ssec)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, "/"+bucketName+"/"+key) {
+			return
+		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", "Failed to open stored object.", "/"+bucketName+"/"+key)
 		return
 	}
@@ -437,6 +486,27 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 	if err != nil {
 		return
 	}
+	conds, condErr := parseWriteConditions(r)
+	if condErr != nil {
+		writeS3Error(w, r, condErr.status, condErr.code, condErr.message, "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+	srcSSEC, srcSSECErr := parseSSECustomerHeaders(r.Header, copySourceSSECHeaderPrefix)
+	if srcSSECErr != nil {
+		writeS3Error(w, r, srcSSECErr.status, srcSSECErr.code, srcSSECErr.message, "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+	dstSSEC, dstSSECErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if dstSSECErr != nil {
+		writeS3Error(w, r, dstSSECErr.status, dstSSECErr.code, dstSSECErr.message, "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+	reqSSE := strings.TrimSpace(r.Header.Get("X-Amz-Server-Side-Encryption"))
+	if dstSSEC != nil && reqSSE != "" {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Server Side Encryption with Customer provided key cannot be combined with Server Side Encryption.", "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+
 	rawSource := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source"))
 	srcBucketName, srcKey, srcVersionID, err := parseCopySource(rawSource)
 	if err != nil {
@@ -462,6 +532,19 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 	if err != nil || srcObj.IsDeleteMarker {
 		writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
 		return
+	}
+
+	if csIfMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Match")); csIfMatch != "" && csIfMatch != "*" {
+		if !etagMatches(csIfMatch, model.QuotedETag(srcObj.ETag)) {
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", rawSource)
+			return
+		}
+	}
+	if csIfNoneMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-None-Match")); csIfNoneMatch != "" {
+		if csIfNoneMatch == "*" || etagMatches(csIfNoneMatch, model.QuotedETag(srcObj.ETag)) {
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", rawSource)
+			return
+		}
 	}
 
 	if s.svc.Billing != nil && srcObj.Size > 0 {
@@ -496,9 +579,16 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		tags = parsedTags
 	}
 
-	copied, err := s.svc.CopyObjectWithOptions(r.Context(), srcObj, dstBucket, dstKey, contentType, userMeta, tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	copied, err := s.svc.CopyObjectAdvanced(r.Context(), srcObj, srcSSEC, dstBucket, dstKey, contentType, userMeta, tags, reqSSE, dstSSEC, conds)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, rawSource) {
+			return
+		}
 		switch {
+		case errors.Is(err, service.ErrPreconditionFailed):
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", "/"+dstBucketName+"/"+dstKey)
+		case errors.Is(err, service.ErrConditionNotFound):
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+dstBucketName+"/"+dstKey)
 		case errors.Is(err, service.ErrDeleteMarker):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified source key does not exist.", rawSource)
 		case errors.Is(err, service.ErrQuotaExceeded):
@@ -511,9 +601,7 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 
-	if copied.SSEAlgorithm != "" {
-		w.Header().Set("x-amz-server-side-encryption", copied.SSEAlgorithm)
-	}
+	writeSSEHeaders(w, copied.SSEAlgorithm, copied.SSECustomerKeyMD5)
 	if srcBucket.VersioningStatus != model.VersioningUnversioned || srcObj.VersionID != model.NullVersionID {
 		w.Header().Set("x-amz-copy-source-version-id", srcObj.VersionID)
 	}

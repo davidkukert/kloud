@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/davidkukert/kloud/internal/model"
+	"github.com/davidkukert/kloud/internal/storage"
 )
 
 // RunScrubOnce reads every stored object through decryption/decompression and verifies its SHA-256 against PostgreSQL.
+// For SSE-C objects (whose customer encryption key is never stored), scrub verifies blob presence and KLOUDENC framing.
 func (w *Worker) RunScrubOnce(ctx context.Context) (*model.ScrubReport, error) {
 	report := &model.ScrubReport{RanAt: time.Now().UTC()}
 	objects, err := w.svc.Objects.ListAllObjectsForScrub(ctx)
@@ -24,6 +26,37 @@ func (w *Worker) RunScrubOnce(ctx context.Context) (*model.ScrubReport, error) {
 	for _, obj := range objects {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
+		}
+		if obj.IsSSEC() {
+			f, err := w.svc.Store.Open(obj.StorageKey)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					report.Missing++
+					report.Issues = append(report.Issues, model.ScrubIssue{
+						BucketID: obj.BucketID, Key: obj.Key, VersionID: obj.VersionID,
+						StorageKey: obj.StorageKey, Reason: "blob missing on disk",
+					})
+				} else {
+					report.Corrupted++
+					report.Issues = append(report.Issues, model.ScrubIssue{
+						BucketID: obj.BucketID, Key: obj.Key, VersionID: obj.VersionID,
+						StorageKey: obj.StorageKey, Reason: err.Error(),
+					})
+				}
+				continue
+			}
+			hdrErr := storage.ValidateEncryptedBlobHeader(f)
+			_ = f.Close()
+			if hdrErr != nil {
+				report.Corrupted++
+				report.Issues = append(report.Issues, model.ScrubIssue{
+					BucketID: obj.BucketID, Key: obj.Key, VersionID: obj.VersionID,
+					StorageKey: obj.StorageKey, Reason: "sse-c header/framing check failed: " + hdrErr.Error(),
+				})
+				continue
+			}
+			report.Verified++
+			continue
 		}
 		rc, err := w.svc.OpenObject(&obj)
 		if err != nil {

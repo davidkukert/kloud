@@ -530,6 +530,10 @@ func (s *Server) handleDownloadObject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
 		return
 	}
+	if obj.IsSSEC() {
+		writeJSONError(w, http.StatusBadRequest, "este objeto usa criptografia SSE-C (chave do cliente) e só pode ser baixado via API S3 fornecendo a chave")
+		return
+	}
 	rc, err := s.svc.OpenObject(obj)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao abrir arquivo")
@@ -667,6 +671,10 @@ func (s *Server) handleObjectThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	if obj.Size > 25*1024*1024 {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "imagem muito grande para miniatura")
+		return
+	}
+	if obj.IsSSEC() {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "miniatura indisponível para objeto criptografado com SSE-C")
 		return
 	}
 	rc, err := s.svc.OpenObject(obj)
@@ -925,6 +933,8 @@ func (s *Server) handleMoveObject(w http.ResponseWriter, r *http.Request) {
 	moved, err := s.svc.MoveObject(r.Context(), srcBucket, req.SourceKey, dstBucket, dstKey)
 	if err != nil {
 		switch {
+		case errors.Is(err, service.ErrSSECustomerKeyRequired):
+			writeJSONError(w, http.StatusBadRequest, "objetos criptografados com SSE-C devem ser copiados/movidos via API S3 fornecendo a chave do cliente")
 		case errors.Is(err, service.ErrInvalidInput):
 			writeJSONError(w, http.StatusBadRequest, "origem e destino são iguais")
 		case errors.Is(err, service.ErrQuotaExceeded):
@@ -1170,6 +1180,10 @@ func (s *Server) handleRestoreVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	restored, err := s.svc.CopyObject(r.Context(), src, b, req.Key, src.ContentType, src.UserMetadata)
 	if err != nil {
+		if errors.Is(err, service.ErrSSECustomerKeyRequired) {
+			writeJSONError(w, http.StatusBadRequest, "versões criptografadas com SSE-C devem ser restauradas via API S3 fornecendo a chave do cliente")
+			return
+		}
 		if errors.Is(err, service.ErrObjectLocked) {
 			writeJSONError(w, http.StatusForbidden, "objeto protegido por Object Lock ou Legal Hold")
 			return

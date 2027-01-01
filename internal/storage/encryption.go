@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ const (
 	encChunkSize   = 64 * 1024 // 64 KiB plaintext per chunk
 	encTagSize     = 16        // AES-GCM authentication tag
 	encNoncePrefix = 8         // 8-byte random prefix + 4-byte chunk index = 12-byte GCM nonce
+	ssecWrapAAD    = "kloud-ssec-v1"
 )
 
 var (
@@ -25,13 +27,82 @@ var (
 	ErrCorruptEncryptedChunk  = errors.New("corrupt encrypted object chunk")
 )
 
-// GenerateDataKey generates a random 256-bit AES data key for SSE-S3 envelope encryption.
+// GenerateDataKey generates a random 256-bit AES data key for SSE-S3 / SSE-C envelope encryption.
 func GenerateDataKey() ([]byte, error) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, fmt.Errorf("generate data key: %w", err)
 	}
 	return key, nil
+}
+
+// WrapKeyWithCustomerKey encrypts a 32-byte object DEK under a customer-supplied 32-byte AES-256 key.
+// The customer key itself is never persisted by the server.
+func WrapKeyWithCustomerKey(customerKey, dataKey []byte) (string, error) {
+	if len(dataKey) != 32 {
+		return "", fmt.Errorf("expected 32-byte data key, got %d", len(dataKey))
+	}
+	aead, err := newGCM(customerKey)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("generate wrap nonce: %w", err)
+	}
+	sealed := aead.Seal(nonce, nonce, dataKey, []byte(ssecWrapAAD))
+	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// UnwrapKeyWithCustomerKey authenticates and decrypts a customer-wrapped 32-byte object DEK.
+func UnwrapKeyWithCustomerKey(customerKey []byte, wrappedB64 string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(wrappedB64)
+	if err != nil {
+		return nil, ErrCorruptEncryptedChunk
+	}
+	aead, err := newGCM(customerKey)
+	if err != nil {
+		return nil, err
+	}
+	ns := aead.NonceSize()
+	if len(raw) < ns+aead.Overhead() {
+		return nil, ErrCorruptEncryptedChunk
+	}
+	plain, err := aead.Open(nil, raw[:ns], raw[ns:], []byte(ssecWrapAAD))
+	if err != nil || len(plain) != 32 {
+		return nil, ErrCorruptEncryptedChunk
+	}
+	return plain, nil
+}
+
+// ValidateEncryptedBlobHeader checks the KLOUDENC container header and chunk framing without requiring the encryption key.
+func ValidateEncryptedBlobHeader(f *os.File) error {
+	var header [encHeaderSize]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidEncryptedHeader, err)
+	}
+	if string(header[0:8]) != encMagic || header[8] != encVersion {
+		return ErrInvalidEncryptedHeader
+	}
+	cSize := int64(binary.BigEndian.Uint32(header[12:16]))
+	if cSize <= 0 || cSize > 16*1024*1024 {
+		return ErrInvalidEncryptedHeader
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	dataBytes := info.Size() - encHeaderSize
+	if dataBytes < 0 {
+		return ErrInvalidEncryptedHeader
+	}
+	if dataBytes > 0 {
+		rem := dataBytes % (cSize + encTagSize)
+		if rem > 0 && rem < encTagSize {
+			return ErrCorruptEncryptedChunk
+		}
+	}
+	return nil
 }
 
 func newGCM(dataKey []byte) (cipher.AEAD, error) {

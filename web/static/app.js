@@ -1510,6 +1510,7 @@ function buildBreadcrumbs(bucketName, prefix) {
 function objectBadgesHtml(obj) {
   let out = '';
   if (obj.sse_algorithm === 'AES256') out += ` <span class="badge badge-accent" style="font-size:10px;padding:1px 5px;">AES256</span>`;
+  else if (obj.sse_algorithm === 'SSE-C') out += ` <span class="badge badge-lock" style="font-size:10px;padding:1px 5px;" title="Criptografia com chave do cliente (SSE-C)">SSE-C</span>`;
   if (obj.compression === 'zstd') out += ` <span class="badge badge-comp" style="font-size:10px;padding:1px 5px;">zstd</span>`;
   if (obj.legal_hold) out += ` <span class="badge badge-lock" style="font-size:10px;padding:1px 5px;">Hold</span>`;
   else if (obj.retention_mode) out += ` <span class="badge badge-lock" style="font-size:10px;padding:1px 5px;">${escapeHtml(obj.retention_mode)}</span>`;
@@ -2657,7 +2658,9 @@ async function renderDrawerDetails() {
   const inlineUrl = `${dlUrl}&inline=1`;
 
   let previewHtml = '';
-  if (canPreviewImage(obj.content_type, obj.key)) {
+  if (obj.sse_algorithm === 'SSE-C') {
+    previewHtml = `<div class="inline-alert inline-alert-info">Objeto protegido com <strong>SSE-C (chave do cliente)</strong>. A prévia e o download direto requerem a chave AES-256 via API S3.</div>`;
+  } else if (canPreviewImage(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><img src="${inlineUrl}" alt="${escapeHtml(obj.key)}" /></div>`;
   } else if (canPreviewVideo(obj.content_type, obj.key)) {
     previewHtml = `<div class="preview-box"><video class="media-player" controls preload="metadata" src="${inlineUrl}"></video></div>`;
@@ -2679,7 +2682,9 @@ async function renderDrawerDetails() {
 
   const sseLabel = obj.sse_algorithm === 'AES256'
     ? `<span class="badge badge-accent">SSE-S3 (AES256)</span>`
-    : 'Não criptografado';
+    : obj.sse_algorithm === 'SSE-C'
+      ? `<span class="badge badge-lock">SSE-C (AES256)</span>${obj.sse_customer_key_md5 ? ` <code class="mono-subtle">MD5: ${escapeHtml(obj.sse_customer_key_md5)}</code>` : ''}`
+      : 'Não criptografado';
 
   let compRow = '';
   if (obj.compression === 'zstd') {
