@@ -74,6 +74,7 @@ func main() {
 	billingRepo := repo.NewBillingRepo(pool)
 	paymentRepo := repo.NewPaymentRepo(pool)
 	migrationRepo := repo.NewMigrationRepo(pool)
+	webhookDeliveryRepo := repo.NewWebhookDeliveryRepo(pool)
 	mailSvc := mailer.NewFromConfig(cfg)
 
 	svc := service.NewStorageService(
@@ -91,14 +92,17 @@ func main() {
 	svc.Replication = repo.NewReplicationRepo(pool)
 	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Migrations = migrationRepo
+	svc.WebhookDeliveries = webhookDeliveryRepo
 	svc.Mailer = mailSvc
 	svc.Events = events.NewDispatcher(256, 4)
 	svc.Events.SetCipher(cipher)
+	svc.Events.SetDeliveryRecorder(webhookDeliveryRepo)
 	svc.Events.SetAllowPrivateTargets(cfg.AllowPrivateTargets)
 	repWorker := replication.NewWorker(svc)
 	svc.Replicator = repWorker
 	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
 	billingSvc.SetNotifier(mailSvc)
+	billingSvc.SetDeliveryRepo(webhookDeliveryRepo)
 	if err := billingSvc.Seed(ctx); err != nil {
 		slog.Error("falha ao inicializar planos de cobrança", "err", err)
 		os.Exit(1)

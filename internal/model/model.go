@@ -193,6 +193,44 @@ type WebhookRule struct {
 	Enabled   bool     `json:"enabled"`
 }
 
+const (
+	WebhookKindBucket      = "bucket"
+	WebhookKindBilling     = "billing"
+	WebhookDeliverySuccess = "success"
+	WebhookDeliveryFailed  = "failed"
+)
+
+// WebhookDelivery records a bucket or billing webhook delivery outcome and payload for inspection and manual retry.
+type WebhookDelivery struct {
+	ID            uuid.UUID       `json:"id"`
+	Kind          string          `json:"kind"` // "bucket" | "billing"
+	BucketID      *uuid.UUID      `json:"bucket_id,omitempty"`
+	BucketName    string          `json:"bucket_name,omitempty"`
+	WebhookID     string          `json:"webhook_id,omitempty"`
+	EventName     string          `json:"event_name"`
+	TargetURL     string          `json:"target_url"`
+	PayloadJSON   json.RawMessage `json:"payload"`
+	Status        string          `json:"status"` // "success" | "failed"
+	HTTPStatus    int             `json:"http_status"`
+	Attempts      int             `json:"attempts"`
+	DurationMS    int64           `json:"duration_ms"`
+	ResponseBody  string          `json:"response_body,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
+	RetriedFromID *uuid.UUID      `json:"retried_from_id,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+// WebhookDeliveryFilter narrows queries over webhook delivery history.
+type WebhookDeliveryFilter struct {
+	Kind      string
+	BucketID  *uuid.UUID
+	WebhookID string
+	Status    string
+	EventName string
+	Limit     int
+	Offset    int
+}
+
 // ObjectLockConfig summarizes a bucket's WORM / Object Lock settings.
 type ObjectLockConfig struct {
 	Enabled              bool   `json:"enabled"`

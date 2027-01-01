@@ -484,6 +484,116 @@ func (s *Server) handlePutBucketWebhooks(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"rules": masked})
 }
 
+func parseWebhookDeliveryFilter(r *http.Request) (model.WebhookDeliveryFilter, error) {
+	q := r.URL.Query()
+	status := strings.TrimSpace(strings.ToLower(q.Get("status")))
+	if status != "" && status != model.WebhookDeliverySuccess && status != model.WebhookDeliveryFailed {
+		return model.WebhookDeliveryFilter{}, errors.New("status inválido; use success ou failed")
+	}
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 200 {
+			return model.WebhookDeliveryFilter{}, errors.New("limit deve estar entre 1 e 200")
+		}
+		limit = v
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			return model.WebhookDeliveryFilter{}, errors.New("offset inválido")
+		}
+		offset = v
+	}
+	return model.WebhookDeliveryFilter{
+		WebhookID: strings.TrimSpace(q.Get("webhook_id")),
+		Status:    status,
+		EventName: strings.TrimSpace(q.Get("event")),
+		Limit:     limit,
+		Offset:    offset,
+	}, nil
+}
+
+func (s *Server) handleListBucketWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
+	if s.svc.WebhookDeliveries == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "histórico de entregas indisponível")
+		return
+	}
+	b, ok := s.loadManagedBucket(w, r)
+	if !ok {
+		return
+	}
+	filter, err := parseWebhookDeliveryFilter(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	filter.Kind = model.WebhookKindBucket
+	filter.BucketID = &b.ID
+
+	deliveries, err := s.svc.WebhookDeliveries.ListDeliveries(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar entregas de webhook")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deliveries": deliveries})
+}
+
+func (s *Server) handleRetryBucketWebhookDelivery(w http.ResponseWriter, r *http.Request) {
+	if s.svc.WebhookDeliveries == nil || s.svc.Events == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "serviço de webhooks indisponível")
+		return
+	}
+	b, ok := s.loadManagedBucket(w, r)
+	if !ok {
+		return
+	}
+	deliveryID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id de entrega inválido")
+		return
+	}
+	orig, err := s.svc.WebhookDeliveries.GetDeliveryByID(r.Context(), deliveryID)
+	if errors.Is(err, repo.ErrNotFound) || (err == nil && (orig.Kind != model.WebhookKindBucket || orig.BucketID == nil || *orig.BucketID != b.ID)) {
+		writeJSONError(w, http.StatusNotFound, "entrega de webhook não encontrada")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar entrega de webhook")
+		return
+	}
+
+	var rules []model.WebhookRule
+	if len(b.WebhooksJSON) > 0 {
+		_ = json.Unmarshal(b.WebhooksJSON, &rules)
+	}
+	var matched *model.WebhookRule
+	for i := range rules {
+		if orig.WebhookID != "" && rules[i].ID == orig.WebhookID {
+			matched = &rules[i]
+			break
+		}
+	}
+	if matched == nil && orig.WebhookID == "" {
+		for i := range rules {
+			if rules[i].URL == orig.TargetURL {
+				matched = &rules[i]
+				break
+			}
+		}
+	}
+	if matched == nil {
+		writeJSONError(w, http.StatusBadRequest, "regra de webhook não encontrada na configuração atual do bucket")
+		return
+	}
+
+	origID := orig.ID
+	result := s.svc.Events.DeliverOnce(r.Context(), b.ID, b.Name, *matched, orig.EventName, orig.PayloadJSON, &origID)
+	s.recordConsoleAudit(r, "RetryBucketWebhook", b.Name, orig.ID.String(), http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"delivery": result})
+}
+
 func (s *Server) handleGetBucketObjectLock(w http.ResponseWriter, r *http.Request) {
 	b, ok := s.loadManagedBucket(w, r)
 	if !ok {

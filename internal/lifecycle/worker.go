@@ -257,6 +257,12 @@ func (w *Worker) RunGCOnce(ctx context.Context, gracePeriod time.Duration) (*mod
 			report.Errors++
 		}
 	}
+	if w.svc.WebhookDeliveries != nil && w.svc.Cfg.AuditRetentionDays > 0 {
+		whCutoff := now.Add(-time.Duration(w.svc.Cfg.AuditRetentionDays) * 24 * time.Hour)
+		if _, err := w.svc.WebhookDeliveries.DeleteOldDeliveries(ctx, whCutoff); err != nil {
+			report.Errors++
+		}
+	}
 
 	if rm, rec, err := w.svc.Store.CleanOldTempFiles(gracePeriod); err == nil {
 		report.TempFilesRemoved = rm

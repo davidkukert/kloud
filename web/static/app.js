@@ -2048,6 +2048,31 @@ async function openBucketSettingsModal(activeTab = 'general') {
     const res = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/webhooks`);
     let rules = res.rules ? [...res.rules] : [];
 
+    content.innerHTML = `
+      <div id="wh-rules-area"></div>
+      <div class="config-card" style="margin-top:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <strong>Histórico de entregas</strong>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select id="bwh-deliv-status" class="input input-sm" style="width:auto;">
+              <option value="">Todos os status</option>
+              <option value="success">Sucesso</option>
+              <option value="failed">Falha</option>
+            </select>
+            <input id="bwh-deliv-event" type="text" class="input input-sm" style="width:160px;" placeholder="Filtrar evento..." />
+            <button id="btn-refresh-bwh-deliv" type="button" class="btn btn-secondary btn-sm">Atualizar</button>
+          </div>
+        </div>
+        <div id="bwh-deliv-list"><p class="mono-subtle" style="text-align:center;padding:12px;">Carregando entregas...</p></div>
+        <div id="bwh-deliv-detail" class="config-card hidden" style="margin-top:12px;background:var(--bg-subtle, rgba(255,255,255,0.02));"></div>
+      </div>
+    `;
+
+    const rulesArea = el('wh-rules-area');
+    const delivList = el('bwh-deliv-list');
+    const delivDetail = el('bwh-deliv-detail');
+    let cachedDeliveries = [];
+
     const renderHooks = () => {
       const listHtml = rules.length === 0
         ? `<p class="field-hint">Nenhum webhook configurado. Receba notificações HTTP assinadas com HMAC-SHA256 (<code style="font-family:var(--font-mono);">X-Kloud-Signature-256</code>).</p>`
@@ -2070,7 +2095,7 @@ async function openBucketSettingsModal(activeTab = 'general') {
             </div>
           `).join('');
 
-      content.innerHTML = `
+      rulesArea.innerHTML = `
         <div id="wh-err" class="inline-alert inline-alert-danger hidden"></div>
         ${listHtml}
         <button id="btn-add-wh" type="button" class="btn btn-secondary btn-sm">+ Adicionar webhook</button>
@@ -2082,16 +2107,16 @@ async function openBucketSettingsModal(activeTab = 'general') {
         rules.push({ id: `wh-${rules.length + 1}`, url: '', secret: '', events: ['s3:ObjectCreated:*', 's3:ObjectRemoved:*'], prefix: '', suffix: '', enabled: true });
         renderHooks();
       });
-      content.querySelectorAll('[data-rm-wh]').forEach((btn) => {
+      rulesArea.querySelectorAll('[data-rm-wh]').forEach((btn) => {
         btn.addEventListener('click', () => { rules.splice(Number(btn.dataset.rmWh), 1); renderHooks(); });
       });
-      content.querySelectorAll('[data-wh-enabled]').forEach((cb) => {
+      rulesArea.querySelectorAll('[data-wh-enabled]').forEach((cb) => {
         cb.addEventListener('change', () => { rules[Number(cb.dataset.whEnabled)].enabled = cb.checked; });
       });
-      content.querySelectorAll('[data-wh-field]').forEach((inp) => {
+      rulesArea.querySelectorAll('[data-wh-field]').forEach((inp) => {
         inp.addEventListener('input', () => { rules[Number(inp.dataset.idx)][inp.dataset.whField] = inp.value; });
       });
-      content.querySelectorAll('[data-wh-events]').forEach((inp) => {
+      rulesArea.querySelectorAll('[data-wh-events]').forEach((inp) => {
         inp.addEventListener('input', () => {
           rules[Number(inp.dataset.whEvents)].events = inp.value.split(',').map((s) => s.trim()).filter(Boolean);
         });
@@ -2109,7 +2134,59 @@ async function openBucketSettingsModal(activeTab = 'general') {
         }
       });
     };
+
+    const loadBucketDeliveries = async () => {
+      const qs = new URLSearchParams({ limit: '50' });
+      const statusVal = el('bwh-deliv-status')?.value || '';
+      const eventVal = (el('bwh-deliv-event')?.value || '').trim();
+      if (statusVal) qs.set('status', statusVal);
+      if (eventVal) qs.set('event', eventVal);
+      try {
+        const dRes = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/webhooks/deliveries?${qs.toString()}`);
+        cachedDeliveries = dRes.deliveries || [];
+        delivList.innerHTML = renderWebhookDeliveriesTableHtml(cachedDeliveries, {
+          detailAttr: 'data-bwh-deliv-detail',
+          retryAttr: 'data-bwh-deliv-retry',
+        });
+        delivList.querySelectorAll('[data-bwh-deliv-detail]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const d = cachedDeliveries.find((x) => x.id === btn.dataset.bwhDelivDetail);
+            if (!d) return;
+            delivDetail.innerHTML = renderWebhookDeliveryDetailHtml(d, 'btn-close-bwh-detail');
+            delivDetail.classList.remove('hidden');
+            el('btn-close-bwh-detail')?.addEventListener('click', () => delivDetail.classList.add('hidden'));
+          });
+        });
+        delivList.querySelectorAll('[data-bwh-deliv-retry]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.dataset.bwhDelivRetry;
+            btn.disabled = true;
+            try {
+              const r = await apiRequest(`/api/v1/buckets/${encodeURIComponent(b.name)}/webhooks/deliveries/${encodeURIComponent(id)}/retry`, { method: 'POST' });
+              const resDeliv = r.delivery;
+              if (resDeliv && resDeliv.status === 'success') {
+                showToast(`Reenvio concluído (HTTP ${resDeliv.http_status || 200})`);
+              } else {
+                const detail = resDeliv?.error_message || (resDeliv?.http_status ? `HTTP ${resDeliv.http_status}` : 'falha na entrega');
+                showToast(`Reenvio falhou: ${detail}`, 'error');
+              }
+              await loadBucketDeliveries();
+            } catch (err) {
+              showToast(err.message || 'Falha ao reenviar webhook', 'error');
+              btn.disabled = false;
+            }
+          });
+        });
+      } catch (err) {
+        delivList.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message || 'Falha ao carregar histórico de entregas')}</div>`;
+      }
+    };
+
     renderHooks();
+    el('bwh-deliv-status').addEventListener('change', loadBucketDeliveries);
+    el('bwh-deliv-event').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadBucketDeliveries(); } });
+    el('btn-refresh-bwh-deliv').addEventListener('click', loadBucketDeliveries);
+    loadBucketDeliveries();
     return;
   }
 
@@ -4559,6 +4636,24 @@ async function renderBillingAdminTab(container) {
         </table>
       </div>
     </section>
+
+    <section class="panel" style="margin-top:16px;">
+      <div class="panel-toolbar" style="flex-wrap:wrap;gap:8px;">
+        <strong class="billing-section-title">Histórico de Entregas de Cobrança</strong>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <select id="adm-bwh-deliv-status" class="input input-sm" style="width:auto;">
+            <option value="">Todos os status</option>
+            <option value="success">Sucesso</option>
+            <option value="failed">Falha</option>
+          </select>
+          <input id="adm-bwh-deliv-event" type="text" class="input input-sm" style="width:170px;" placeholder="Filtrar evento..." />
+          <button id="btn-refresh-adm-bwh-deliv" type="button" class="btn btn-secondary btn-sm">Atualizar</button>
+        </div>
+      </div>
+      <div id="adm-bwh-deliv-list" style="padding:0 12px 12px;">
+        <p class="mono-subtle" style="text-align:center;padding:14px;">Carregando entregas...</p>
+      </div>
+    </section>
   `;
 
   el('btn-adm-snapshot').addEventListener('click', async () => {
@@ -4783,6 +4878,159 @@ async function renderBillingAdminTab(container) {
       }
     });
   });
+
+  const admDelivList = el('adm-bwh-deliv-list');
+  let cachedAdmDeliveries = [];
+  const loadBillingDeliveries = async () => {
+    const qs = new URLSearchParams({ limit: '50' });
+    const statusVal = el('adm-bwh-deliv-status')?.value || '';
+    const eventVal = (el('adm-bwh-deliv-event')?.value || '').trim();
+    if (statusVal) qs.set('status', statusVal);
+    if (eventVal) qs.set('event', eventVal);
+    try {
+      const dRes = await apiRequest(`/api/v1/admin/billing/webhooks/deliveries?${qs.toString()}`);
+      cachedAdmDeliveries = dRes.deliveries || [];
+      admDelivList.innerHTML = renderWebhookDeliveriesTableHtml(cachedAdmDeliveries, {
+        detailAttr: 'data-adm-bwh-deliv-detail',
+        retryAttr: 'data-adm-bwh-deliv-retry',
+      });
+      admDelivList.querySelectorAll('[data-adm-bwh-deliv-detail]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const d = cachedAdmDeliveries.find((x) => x.id === btn.dataset.admBwhDelivDetail);
+          if (!d) return;
+          openModal('Detalhes da Entrega de Webhook', renderWebhookDeliveryDetailHtml(d, 'btn-close-adm-wh-detail'), true);
+          el('btn-close-adm-wh-detail')?.addEventListener('click', closeModal);
+        });
+      });
+      admDelivList.querySelectorAll('[data-adm-bwh-deliv-retry]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.admBwhDelivRetry;
+          btn.disabled = true;
+          try {
+            const r = await apiRequest(`/api/v1/admin/billing/webhooks/deliveries/${encodeURIComponent(id)}/retry`, { method: 'POST' });
+            const resDeliv = r.delivery;
+            if (resDeliv && resDeliv.status === 'success') {
+              showToast(`Reenvio concluído (HTTP ${resDeliv.http_status || 200})`);
+            } else {
+              const detail = resDeliv?.error_message || (resDeliv?.http_status ? `HTTP ${resDeliv.http_status}` : 'falha na entrega');
+              showToast(`Reenvio falhou: ${detail}`, 'error');
+            }
+            await loadBillingDeliveries();
+          } catch (err) {
+            showToast(err.message || 'Falha ao reenviar webhook', 'error');
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (err) {
+      admDelivList.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message || 'Falha ao carregar histórico de entregas')}</div>`;
+    }
+  };
+
+  el('adm-bwh-deliv-status')?.addEventListener('change', loadBillingDeliveries);
+  el('adm-bwh-deliv-event')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadBillingDeliveries(); } });
+  el('btn-refresh-adm-bwh-deliv')?.addEventListener('click', loadBillingDeliveries);
+  loadBillingDeliveries();
+}
+
+/* ==================== WEBHOOK DELIVERY HELPERS ==================== */
+
+function formatWebhookPayloadPretty(payload) {
+  if (payload == null) return '{}';
+  if (typeof payload === 'string') {
+    try {
+      return JSON.stringify(JSON.parse(payload), null, 2);
+    } catch {
+      return payload;
+    }
+  }
+  try {
+    return JSON.stringify(payload, null, 2);
+  } catch {
+    return String(payload);
+  }
+}
+
+function renderWebhookDeliveryStatusBadge(d) {
+  const pill = d.status === 'success'
+    ? `<span class="badge badge-success">Sucesso</span>`
+    : `<span class="badge badge-danger">Falha</span>`;
+  const httpCode = d.http_status > 0 ? ` <code class="mono-subtle">${escapeHtml(String(d.http_status))}</code>` : '';
+  return `${pill}${httpCode}`;
+}
+
+function renderWebhookDeliveriesTableHtml(deliveries, opts) {
+  if (!deliveries || deliveries.length === 0) {
+    return `<p class="mono-subtle" style="text-align:center;padding:14px;">Nenhuma entrega registrada.</p>`;
+  }
+  return `
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Data</th>
+            <th>Evento</th>
+            <th>Destino</th>
+            <th>Status</th>
+            <th>Tentativas</th>
+            <th style="text-align:right;">Ações</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${deliveries.map((d) => `
+            <tr>
+              <td class="mono-subtle" style="white-space:nowrap;">${escapeHtml(formatDate(d.created_at))}</td>
+              <td>
+                <code>${escapeHtml(d.event_name || '')}</code>
+                ${d.retried_from_id ? `<span class="badge badge-neutral" style="margin-left:4px;">Reenvio</span>` : ''}
+              </td>
+              <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(d.target_url || '')}">
+                <code>${escapeHtml(d.target_url || '')}</code>
+              </td>
+              <td style="white-space:nowrap;">${renderWebhookDeliveryStatusBadge(d)}</td>
+              <td class="mono-subtle" style="white-space:nowrap;">${escapeHtml(String(d.attempts || 0))}x · ${escapeHtml(String(d.duration_ms || 0))} ms</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button type="button" class="btn btn-secondary btn-sm" ${opts.detailAttr}="${escapeHtml(d.id)}">Detalhes</button>
+                <button type="button" class="btn btn-primary btn-sm" ${opts.retryAttr}="${escapeHtml(d.id)}">Reenviar</button>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderWebhookDeliveryDetailHtml(d, closeBtnId) {
+  const payloadText = formatWebhookPayloadPretty(d.payload);
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+      <div>
+        <strong>Entrega <code>${escapeHtml(d.id)}</code></strong>
+        <span style="margin-left:8px;">${renderWebhookDeliveryStatusBadge(d)}</span>
+      </div>
+      <button id="${escapeHtml(closeBtnId)}" type="button" class="btn btn-secondary btn-sm">Fechar</button>
+    </div>
+    <div class="config-grid" style="margin-bottom:10px;">
+      <div><span class="field-label">Evento</span><div><code>${escapeHtml(d.event_name || '')}</code></div></div>
+      <div><span class="field-label">Data</span><div class="mono-subtle">${escapeHtml(formatDate(d.created_at))}</div></div>
+      <div style="grid-column:span 2;"><span class="field-label">URL de destino</span><div style="word-break:break-all;"><code>${escapeHtml(d.target_url || '')}</code></div></div>
+      <div><span class="field-label">Tentativas / Duração</span><div class="mono-subtle">${escapeHtml(String(d.attempts || 0))}x · ${escapeHtml(String(d.duration_ms || 0))} ms</div></div>
+      <div><span class="field-label">Webhook ID</span><div class="mono-subtle"><code>${escapeHtml(d.webhook_id || '—')}</code></div></div>
+      ${d.retried_from_id ? `<div style="grid-column:span 2;"><span class="field-label">Reenvio de</span><div class="mono-subtle"><code>${escapeHtml(d.retried_from_id)}</code></div></div>` : ''}
+    </div>
+    ${d.error_message ? `<div class="inline-alert inline-alert-danger" style="margin-bottom:10px;">${escapeHtml(d.error_message)}</div>` : ''}
+    <div style="margin-bottom:10px;">
+      <span class="field-label">Payload enviado</span>
+      <pre style="margin:6px 0 0;padding:10px;border-radius:6px;background:rgba(0,0,0,0.35);overflow:auto;max-height:220px;font-family:var(--font-mono);font-size:12px;">${escapeHtml(payloadText)}</pre>
+    </div>
+    ${d.response_body ? `
+      <div>
+        <span class="field-label">Resposta recebida (até 4 KiB)</span>
+        <pre style="margin:6px 0 0;padding:10px;border-radius:6px;background:rgba(0,0,0,0.35);overflow:auto;max-height:160px;font-family:var(--font-mono);font-size:12px;">${escapeHtml(d.response_body)}</pre>
+      </div>
+    ` : ''}
+  `;
 }
 
 /* ==================== MODAL HELPERS ==================== */
