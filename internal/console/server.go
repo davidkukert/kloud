@@ -223,6 +223,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/orgs/{id}", s.requireAuth(s.handleGetOrg))
 	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}", s.requireAuth(s.handleUpdateOrg))
 	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}", s.requireAuth(s.handleDeleteOrg))
+	s.mux.HandleFunc("POST /api/v1/orgs/{id}/transfer-ownership", s.requireAuth(s.handleTransferOrgOwnership))
 	s.mux.HandleFunc("POST /api/v1/orgs/{id}/members", s.requireAuth(s.handleAddOrgMember))
 	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleUpdateOrgMemberRole))
 	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleRemoveOrgMember))

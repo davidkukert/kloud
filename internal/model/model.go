@@ -726,6 +726,7 @@ type OrganizationMember struct {
 	Username string    `json:"username"`
 	Email    string    `json:"email"`
 	Role     string    `json:"role"`
+	IsActive bool      `json:"is_active"`
 	JoinedAt time.Time `json:"joined_at"`
 }
 
@@ -742,6 +743,15 @@ type OrganizationInvite struct {
 	ExpiresAt  time.Time  `json:"expires_at"`
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// OrgOwnershipTransferResult summarizes an atomic organization ownership transfer.
+type OrgOwnershipTransferResult struct {
+	Org                *Organization `json:"org"`
+	PreviousOwnerID    uuid.UUID     `json:"previous_owner_id"`
+	PreviousOwnerRole  string        `json:"previous_owner_role"`
+	NewOwnerID         uuid.UUID     `json:"new_owner_id"`
+	BucketsTransferred int64         `json:"buckets_transferred"`
 }
 
 // PaymentTransaction tracks a Pix or Card payment attempt against a billing invoice.
