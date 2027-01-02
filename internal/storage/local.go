@@ -113,6 +113,58 @@ func (s *LocalStore) Open(storageKey string) (*os.File, error) {
 	return os.Open(fullPath)
 }
 
+// RootDir returns the absolute root directory backing this LocalStore.
+func (s *LocalStore) RootDir() string {
+	return s.rootDir
+}
+
+// WriteRawBlob atomically restores a raw on-disk blob to storageKey (validating path confinement under objects/ or multipart/)
+// and returns the number of bytes written and its lowercase hex SHA-256 digest.
+func (s *LocalStore) WriteRawBlob(storageKey string, r io.Reader) (int64, string, error) {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(storageKey, "/")))
+	if !strings.HasPrefix(cleaned, "objects/") && !strings.HasPrefix(cleaned, "multipart/") {
+		return 0, "", ErrInvalidStorageKey
+	}
+	destPath, err := s.resolveSafePath(cleaned)
+	if err != nil {
+		return 0, "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
+		return 0, "", fmt.Errorf("create blob parent dir: %w", err)
+	}
+
+	tmpPath := filepath.Join(s.tmpDir, "restore-"+uuid.NewString())
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return 0, "", fmt.Errorf("create restore temp file: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), r)
+	if err != nil {
+		_ = f.Close()
+		return 0, "", fmt.Errorf("write restored blob: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return 0, "", fmt.Errorf("sync restored blob: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return 0, "", fmt.Errorf("close restored blob: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return 0, "", fmt.Errorf("commit restored blob: %w", err)
+	}
+	cleanup = false
+	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func (s *LocalStore) OpenObject(storageKey string, dataKey []byte, plaintextSize int64) (io.ReadSeekCloser, error) {
 	return s.OpenObjectAdvanced(storageKey, dataKey, plaintextSize, "")
 }

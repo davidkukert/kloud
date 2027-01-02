@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/davidkukert/kloud/internal/backup"
 	"github.com/davidkukert/kloud/internal/billing"
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
@@ -336,6 +337,106 @@ func runAdminCLI(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, sv
 		fmt.Printf("OK: e-mail de teste enviado via driver %q para %s\n", svc.Mailer.Driver(), strings.TrimSpace(*to))
 		return 0
 
+	case "backup":
+		fs := flag.NewFlagSet("admin backup", flag.ContinueOnError)
+		output := fs.String("output", "", "caminho do arquivo .tar.zst de saída (padrão: kloud-backup-<timestamp>.tar.zst)")
+		skipBlobs := fs.Bool("skip-blobs", false, "exportar apenas metadados do PostgreSQL (sem blobs de KLOUD_DATA_DIR)")
+		allowMissing := fs.Bool("allow-missing-blobs", false, "continuar backup mesmo se algum blob referenciado estiver ausente no disco")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		outPath := strings.TrimSpace(*output)
+		if outPath == "" {
+			outPath = fmt.Sprintf("kloud-backup-%s.tar.zst", time.Now().UTC().Format("20060102-150405Z"))
+		}
+		rep, err := backup.Create(ctx, pool, svc.Store, backup.BackupOptions{
+			OutputPath:               outPath,
+			Region:                   cfg.Region,
+			EncryptionKeyFingerprint: svc.Cipher.Fingerprint(),
+			SkipBlobs:                *skipBlobs,
+			AllowMissingBlobs:        *allowMissing,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao criar backup: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		return 0
+
+	case "verify-backup":
+		fs := flag.NewFlagSet("admin verify-backup", flag.ContinueOnError)
+		input := fs.String("input", "", "caminho do arquivo .tar.zst de backup")
+		ignoreKey := fs.Bool("ignore-key-mismatch", false, "não falhar se KLOUD_ENCRYPTION_KEY diferir do backup")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*input) == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --input <arquivo.tar.zst>")
+			return 1
+		}
+		fp := svc.Cipher.Fingerprint()
+		if *ignoreKey {
+			fp = ""
+		}
+		rep, err := backup.Verify(strings.TrimSpace(*input), fp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao verificar backup: %v\n", err)
+			return 1
+		}
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+		if !rep.Valid {
+			return 2
+		}
+		return 0
+
+	case "restore":
+		fs := flag.NewFlagSet("admin restore", flag.ContinueOnError)
+		input := fs.String("input", "", "caminho do arquivo .tar.zst de backup")
+		yes := fs.Bool("yes", false, "confirmar substituição completa dos dados do banco atual")
+		skipBlobs := fs.Bool("skip-blobs", false, "restaurar apenas metadados no PostgreSQL (não sobrescrever blobs em disco)")
+		ignoreKey := fs.Bool("ignore-key-mismatch", false, "permitir restore mesmo se KLOUD_ENCRYPTION_KEY diferir do backup")
+		verifyScrub := fs.Bool("verify-scrub", true, "executar scrub SHA-256 dos objetos restaurados após o restore")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*input) == "" {
+			fmt.Fprintln(os.Stderr, "erro: informe --input <arquivo.tar.zst>")
+			return 1
+		}
+		if !*yes {
+			fmt.Fprintln(os.Stderr, "erro: operação destrutiva; passe --yes para confirmar a substituição do banco atual")
+			return 1
+		}
+		rep, err := backup.Restore(ctx, pool, svc.Store, backup.RestoreOptions{
+			InputPath:                strings.TrimSpace(*input),
+			EncryptionKeyFingerprint: svc.Cipher.Fingerprint(),
+			SkipBlobs:                *skipBlobs,
+			IgnoreKeyMismatch:        *ignoreKey,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "erro ao restaurar backup: %v\n", err)
+			return 1
+		}
+		payload := map[string]any{"restore": rep}
+		exitCode := 0
+		if *verifyScrub && !*skipBlobs {
+			scrubRep, sErr := lcWorker.RunScrubOnce(ctx)
+			if sErr != nil {
+				fmt.Fprintf(os.Stderr, "aviso: restore concluído, mas falha no scrub pós-restore: %v\n", sErr)
+				exitCode = 2
+			} else {
+				payload["scrub"] = scrubRep
+				if scrubRep.Corrupted+scrubRep.Missing > 0 {
+					exitCode = 2
+				}
+			}
+		}
+		out, _ := json.MarshalIndent(payload, "", "  ")
+		fmt.Println(string(out))
+		return exitCode
+
 	default:
 		fmt.Fprintf(os.Stderr, "subcomando admin desconhecido: %q\n", sub)
 		printAdminUsage()
@@ -350,6 +451,9 @@ Comandos disponíveis:
   reset-password   --user <id> --password <nova_senha>
   create-key       --user <id> [--name <desc>] [--buckets a,b] [--prefix p/] [--permissions read|write|readwrite] [--expires-days N]
   rotate-key       --old-key <atual> --new-key <nova>
+  backup           [--output <arquivo.tar.zst>] [--skip-blobs] [--allow-missing-blobs]
+  verify-backup    --input <arquivo.tar.zst> [--ignore-key-mismatch]
+  restore          --input <arquivo.tar.zst> --yes [--skip-blobs] [--ignore-key-mismatch] [--verify-scrub=true]
   gc
   lifecycle
   scrub
