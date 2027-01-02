@@ -45,7 +45,7 @@ func IsTrustedProxy(remoteAddr string, trustedProxies []netip.Prefix) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	for _, pfx := range trustedProxies {
 		if pfx.Contains(addr) {
 			return true
@@ -55,7 +55,7 @@ func IsTrustedProxy(remoteAddr string, trustedProxies []netip.Prefix) bool {
 }
 
 func isAddrInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	for _, pfx := range prefixes {
 		if pfx.Contains(addr) {
 			return true
@@ -66,7 +66,7 @@ func isAddrInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
 
 // RealClientIP returns the peer IP, consulting X-Forwarded-For / X-Real-IP ONLY when
 // the immediate peer IP belongs to trustedProxies. X-Forwarded-For is walked right-to-left
-// to prevent spoofing via attacker-supplied leftmost entries.
+// across all X-Forwarded-For header lines to prevent spoofing via attacker-supplied leftmost entries.
 func RealClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	peer := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
@@ -76,12 +76,12 @@ func RealClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	if err != nil {
 		return peer
 	}
-	peerAddr = peerAddr.Unmap()
+	peerAddr = peerAddr.WithZone("").Unmap()
 	if len(trustedProxies) == 0 || !isAddrInPrefixes(peerAddr, trustedProxies) {
 		return peerAddr.String()
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
+	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+		parts := strings.Split(strings.Join(xffVals, ","), ",")
 		var lastValid netip.Addr
 		hasValid := false
 		for i := len(parts) - 1; i >= 0; i-- {
@@ -93,7 +93,7 @@ func RealClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 			if perr != nil {
 				break
 			}
-			addr = addr.Unmap()
+			addr = addr.WithZone("").Unmap()
 			lastValid = addr
 			hasValid = true
 			if !isAddrInPrefixes(addr, trustedProxies) {
@@ -106,7 +106,7 @@ func RealClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	}
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 		if addr, err := netip.ParseAddr(xri); err == nil {
-			return addr.Unmap().String()
+			return addr.WithZone("").Unmap().String()
 		}
 	}
 	return peerAddr.String()

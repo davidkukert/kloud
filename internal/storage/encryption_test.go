@@ -218,3 +218,29 @@ func TestSSECustomerKeyWrapAndEncryptedParts(t *testing.T) {
 		t.Fatalf("assembled SSE-C plaintext mismatch: len=%d want=%d err=%v", len(got), len(want), err)
 	}
 }
+
+type failingUnexpectedEOFReader struct {
+	data []byte
+	done bool
+}
+
+func (r *failingUnexpectedEOFReader) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		n := copy(p, r.data)
+		return n, nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestEncryptStreamPropagatesUnexpectedEOF(t *testing.T) {
+	dek, err := GenerateDataKey()
+	if err != nil {
+		t.Fatalf("GenerateDataKey: %v", err)
+	}
+	src := &failingUnexpectedEOFReader{data: []byte("partial plaintext before disconnect")}
+	var out bytes.Buffer
+	if _, err := EncryptStream(&out, src, dek); err != io.ErrUnexpectedEOF {
+		t.Fatalf("expected io.ErrUnexpectedEOF from EncryptStream, got: %v", err)
+	}
+}

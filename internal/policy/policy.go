@@ -142,7 +142,7 @@ func ParseAndValidate(raw []byte, bucketName string) (*Document, error) {
 			case "IpAddress", "NotIpAddress":
 				for k, cidrs := range kv {
 					if !strings.EqualFold(k, "aws:SourceIp") {
-						continue
+						return nil, fmt.Errorf("statement[%d]: unsupported condition key %q for %s", i, k, op)
 					}
 					for _, cidr := range cidrs {
 						if _, err := parseCIDROrIP(cidr); err != nil {
@@ -151,6 +151,13 @@ func ParseAndValidate(raw []byte, bucketName string) (*Document, error) {
 					}
 				}
 			case "StringEquals", "StringLike":
+				for k := range kv {
+					switch strings.ToLower(k) {
+					case "s3:prefix", "aws:username":
+					default:
+						return nil, fmt.Errorf("statement[%d]: unsupported condition key %q for %s", i, k, op)
+					}
+				}
 			default:
 				return nil, fmt.Errorf("statement[%d]: unsupported condition operator %q", i, op)
 			}
@@ -267,7 +274,13 @@ func matchConditions(cond map[string]map[string]StringOrSlice, req EvalRequest) 
 					return false
 				}
 			case "NotIpAddress":
-				if !strings.EqualFold(key, "aws:SourceIp") || ipMatchesAny(req.RemoteIP, expected) {
+				if !strings.EqualFold(key, "aws:SourceIp") {
+					return false
+				}
+				if _, err := parseNormalizedIP(req.RemoteIP); err != nil {
+					return false
+				}
+				if ipMatchesAny(req.RemoteIP, expected) {
 					return false
 				}
 			case "StringEquals":
@@ -309,34 +322,43 @@ func lookupConditionValue(key string, req EvalRequest) string {
 	}
 }
 
+func parseNormalizedIP(raw string) (netip.Addr, error) {
+	if raw == "" {
+		return netip.Addr{}, fmt.Errorf("empty ip")
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return addr.WithZone("").Unmap(), nil
+}
+
 func parseCIDROrIP(raw string) (netip.Prefix, error) {
 	if strings.Contains(raw, "/") {
 		p, err := netip.ParsePrefix(raw)
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		if p.Addr().Is4In6() && p.Bits() >= 96 {
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		addr := p.Addr().WithZone("")
+		if addr.Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96)
+		} else {
+			p = netip.PrefixFrom(addr, p.Bits())
 		}
 		return p.Masked(), nil
 	}
-	addr, err := netip.ParseAddr(raw)
+	addr, err := parseNormalizedIP(raw)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
-	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 func ipMatchesAny(rawIP string, cidrs []string) bool {
-	if rawIP == "" {
-		return false
-	}
-	addr, err := netip.ParseAddr(rawIP)
+	addr, err := parseNormalizedIP(rawIP)
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
 	for _, c := range cidrs {
 		pfx, err := parseCIDROrIP(c)
 		if err == nil && pfx.Contains(addr) {

@@ -78,6 +78,16 @@ func TestZstdAndCombinedSSE(t *testing.T) {
 	if err != nil || !bytes.Equal(again, payload) {
 		t.Fatalf("ReadAll after SeekStart mismatch: err=%v len=%d", err, len(again))
 	}
+
+	// Opening with a plaintextSize larger than actual decompressed bytes and seeking past real end must return ErrUnexpectedEOF.
+	rcBad, err := store.OpenObjectAdvanced(res.StorageKey, key, res.Size+4096, model.CompressionZstd)
+	if err != nil {
+		t.Fatalf("OpenObjectAdvanced overstated size: %v", err)
+	}
+	defer rcBad.Close()
+	if _, err := rcBad.Seek(res.Size+1024, io.SeekStart); err != io.ErrUnexpectedEOF {
+		t.Fatalf("expected io.ErrUnexpectedEOF on seek beyond actual zstd stream, got: %v", err)
+	}
 }
 
 func TestGenerateThumbnailJPEG(t *testing.T) {

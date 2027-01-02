@@ -149,21 +149,30 @@ func EncryptStream(dst io.Writer, src io.Reader, dataKey []byte) (int64, error) 
 	var total int64
 
 	for {
-		n, readErr := io.ReadFull(src, plainBuf)
-		if n > 0 {
+		filled := 0
+		var readErr error
+		for filled < len(plainBuf) {
+			n, err := src.Read(plainBuf[filled:])
+			filled += n
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return total, readErr
+		}
+		if filled > 0 {
 			nonce, aad := makeChunkNonceAndAAD(prefix, chunkIndex)
-			sealed := aead.Seal(cipherBuf[:0], nonce[:], plainBuf[:n], aad[:])
+			sealed := aead.Seal(cipherBuf[:0], nonce[:], plainBuf[:filled], aad[:])
 			if _, wErr := dst.Write(sealed); wErr != nil {
 				return total, fmt.Errorf("write encrypted chunk %d: %w", chunkIndex, wErr)
 			}
 			chunkIndex++
-			total += int64(n)
+			total += int64(filled)
 		}
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+		if errors.Is(readErr, io.EOF) {
 			return total, nil
-		}
-		if readErr != nil {
-			return total, readErr
 		}
 	}
 }

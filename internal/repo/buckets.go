@@ -344,6 +344,15 @@ func (r *BucketRepo) ForceDeleteBucket(ctx context.Context, id uuid.UUID) (stora
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Lock the bucket row first to serialize against concurrent PutObject / DeleteObject mutations.
+	var lockedID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM buckets WHERE id = $1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+
 	var hasLocked bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -356,6 +365,36 @@ func (r *BucketRepo) ForceDeleteBucket(ctx context.Context, id uuid.UUID) (stora
 	}
 	if hasLocked {
 		return nil, nil, ErrBucketHasLockedObjects
+	}
+
+	// Acquire sorted dedup advisory locks for any unencrypted blobs in this bucket so concurrent PutObjectVersion
+	// calls in other buckets cannot deduplicate onto a blob we are about to unlink from disk.
+	dedupRows, err := tx.Query(ctx, `
+		SELECT DISTINCT 'dedup:' || checksum_sha256 || ':' || compression AS lock_key
+		FROM objects
+		WHERE bucket_id = $1 AND sse_algorithm = '' AND checksum_sha256 <> '' AND storage_key <> ''
+		ORDER BY lock_key ASC
+	`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dedupLocks []string
+	for dedupRows.Next() {
+		var lk string
+		if err := dedupRows.Scan(&lk); err != nil {
+			dedupRows.Close()
+			return nil, nil, err
+		}
+		dedupLocks = append(dedupLocks, lk)
+	}
+	dedupRows.Close()
+	if err := dedupRows.Err(); err != nil {
+		return nil, nil, err
+	}
+	for _, lk := range dedupLocks {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lk); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	rows, err := tx.Query(ctx, `

@@ -165,9 +165,9 @@ func (p *AsaasProvider) CreateCharge(ctx context.Context, req ChargeRequest) (*C
 			return nil, fmt.Errorf("obter QR Code Pix Asaas: %w", err)
 		}
 		if qr.EncodedImage != "" {
-			if strings.HasPrefix(qr.EncodedImage, "data:") {
+			if strings.HasPrefix(qr.EncodedImage, "data:image/png;base64,") {
 				out.PixQRCode = qr.EncodedImage
-			} else {
+			} else if !strings.Contains(qr.EncodedImage, ":") {
 				out.PixQRCode = "data:image/png;base64," + qr.EncodedImage
 			}
 		}
@@ -208,7 +208,7 @@ func (p *AsaasProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEven
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("webhook Asaas inválido: %w", err)
 	}
-	status := "pending"
+	status := ""
 	switch strings.ToUpper(payload.Event) {
 	case "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED":
 		status = "paid"

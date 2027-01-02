@@ -524,7 +524,9 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, use
 		writeS3Error(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed.", "/"+bucketName)
 		return
 	}
-	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") &&
+		(ak == nil || ak.Permissions == "" || ak.Permissions == model.KeyPermReadWrite) &&
+		s.svc.CanManageBucketCtx(r.Context(), user, bucket)
 	result := deleteResultXML{XMLNS: s3XMLNS}
 	for _, obj := range req.Objects {
 		if obj.Key == "" {

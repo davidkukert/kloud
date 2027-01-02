@@ -89,7 +89,11 @@ func (s *Server) requireOrgPermission(w http.ResponseWriter, r *http.Request, or
 		return true
 	}
 	if s.svc.Orgs == nil {
-		return orgID == user.ID
+		if orgID == user.ID {
+			return true
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "organizações indisponíveis")
+		return false
 	}
 	role, err := s.svc.Orgs.GetMemberRole(r.Context(), orgID, user.ID)
 	if err != nil || !check(role) {
@@ -502,6 +506,9 @@ func (s *Server) handleUpdateOrgMemberRole(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusInternalServerError, "falha ao alterar papel")
 		return
 	}
+	if targetUser, uerr := s.svc.Users.GetUserByID(r.Context(), memberID); uerr == nil && targetUser != nil {
+		_ = s.svc.Orgs.DeletePendingInvitesByOrgAndEmail(r.Context(), orgID, targetUser.Email)
+	}
 	s.recordConsoleAudit(r, "UpdateOrgMemberRole", "", memberID.String()+":"+role, http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "role": role})
 }
@@ -548,6 +555,9 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "falha ao remover membro")
 		return
+	}
+	if targetUser, uerr := s.svc.Users.GetUserByID(r.Context(), memberID); uerr == nil && targetUser != nil {
+		_ = s.svc.Orgs.DeletePendingInvitesByOrgAndEmail(r.Context(), orgID, targetUser.Email)
 	}
 	_ = s.svc.Users.DeactivateAccessKeysForOrgUser(r.Context(), orgID, memberID)
 	s.recordConsoleAudit(r, "RemoveOrgMember", "", memberID.String(), http.StatusOK)
@@ -657,6 +667,10 @@ func (s *Server) handleDeleteOrgInvite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAcceptOrgInvite(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	if s.svc.Cfg.RequireEmailVerification && !user.EmailVerified {
+		writeJSONError(w, http.StatusForbidden, "verifique seu endereço de e-mail antes de aceitar convites de organização")
+		return
+	}
 	var req struct {
 		Token string `json:"token"`
 	}

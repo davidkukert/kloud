@@ -1771,6 +1771,7 @@ async function openBucketSettingsModal(activeTab = 'general') {
   });
 
   const content = el('stab-content');
+  try {
   if (activeTab === 'general') {
     const quotaGB = b.quota_bytes > 0 ? (b.quota_bytes / GB).toFixed(2) : '0';
     content.innerHTML = `
@@ -2594,6 +2595,11 @@ async function openBucketSettingsModal(activeTab = 'general') {
         errBox.classList.remove('hidden');
       }
     });
+  }
+  } catch (err) {
+    if (content) {
+      content.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message || 'Falha ao carregar configurações do bucket')}</div>`;
+    }
   }
 }
 

@@ -71,13 +71,13 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 	if strings.Contains(key, "${filename}") {
 		key = strings.ReplaceAll(key, "${filename}", filepath.Base(header.Filename))
-		fields["key"] = key
 	}
 	key = strings.TrimPrefix(key, "/")
 	if key == "" {
 		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid 'key' field.", "/"+bucketName)
 		return nil, ""
 	}
+	fields["key"] = key
 
 	authRes, err := s3auth.VerifyPostPolicy(bucketName, fields, header.Size, func(accessKeyID string) (string, any, error) {
 		secret, user, ak, err := s.svc.LookupAccessKeySecret(r.Context(), accessKeyID)
@@ -129,12 +129,8 @@ func (s *Server) handlePostObject(w http.ResponseWriter, r *http.Request, bucket
 		}
 	}
 
-	var contentType string
-	if ct, ok := fields["content-type"]; ok {
-		contentType = strings.TrimSpace(ct)
-	} else {
-		contentType = header.Header.Get("Content-Type")
-	}
+	// Only honor Content-Type when supplied as a policy-covered form field (never via unverified file part headers).
+	contentType := strings.TrimSpace(fields["content-type"])
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
