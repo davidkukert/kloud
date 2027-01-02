@@ -85,6 +85,9 @@ O mesmo binário oferece subcomandos operacionais sem subir os servidores HTTP:
 kloud admin reset-password --user admin --password nova-senha-segura
 kloud admin create-key --user admin --name ci-readonly --buckets backups --prefix app/ --permissions read --expires-days 30
 kloud admin rotate-key --old-key "$OLD_KEY" --new-key "$NEW_KEY"
+kloud admin backup --output /backups/kloud.tar.zst # snapshot transacional PG 19 + blobs (.tar.zst)
+kloud admin verify-backup --input /backups/kloud.tar.zst # valida SHA-256 e fingerprint da chave mestra
+kloud admin restore --input /backups/kloud.tar.zst --yes # restaura banco + blobs e executa scrub SHA-256
 kloud admin gc
 kloud admin lifecycle
 kloud admin scrub                               # retorna exit code 2 se detectar blob corrompido ou ausente
@@ -94,6 +97,8 @@ kloud admin billing-snapshot [--hours 1.0]      # registra amostra de armazename
 kloud admin billing-generate [--month YYYY-MM] [--org <id> | --user <id>]
 kloud admin export-config                       # exporta buckets, domínios e regras de replicação (sem segredos) em JSON
 ```
+
+Consulte também o runbook completo de backup, verificação e Disaster Recovery em [`docs/backup-restore.md`](docs/backup-restore.md).
 
 ## Início Rápido com Docker Compose
 

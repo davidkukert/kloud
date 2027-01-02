@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -21,7 +22,8 @@ const (
 
 // Cipher performs AES-256-GCM authenticated encryption for secrets stored at rest.
 type Cipher struct {
-	aead cipher.AEAD
+	aead        cipher.AEAD
+	fingerprint string
 }
 
 // NewCipher derives a 256-bit AES key using SHA-256 from keyMaterial.
@@ -38,7 +40,18 @@ func NewCipher(keyMaterial string) (*Cipher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create gcm aead: %w", err)
 	}
-	return &Cipher{aead: aead}, nil
+	mac := hmac.New(sha256.New, sum[:])
+	mac.Write([]byte("kloud-master-key-fingerprint-v1"))
+	fp := hex.EncodeToString(mac.Sum(nil))
+	return &Cipher{aead: aead, fingerprint: fp}, nil
+}
+
+// Fingerprint returns a deterministic non-reversible HMAC-SHA256 identifier of the master key.
+func (c *Cipher) Fingerprint() string {
+	if c == nil {
+		return ""
+	}
+	return c.fingerprint
 }
 
 // Encrypt encrypts plaintext with a random nonce and encodes nonce+ciphertext in base64.
