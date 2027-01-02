@@ -136,3 +136,85 @@ func TestLocalStoreDiskUsageAndMultipartEncrypted(t *testing.T) {
 		t.Fatalf("assembled encrypted mismatch: len=%d err=%v", len(got), err)
 	}
 }
+
+func TestSSECustomerKeyWrapAndEncryptedParts(t *testing.T) {
+	store, err := NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	customerKey, err := GenerateDataKey()
+	if err != nil {
+		t.Fatalf("GenerateDataKey customer: %v", err)
+	}
+	wrongKey, err := GenerateDataKey()
+	if err != nil {
+		t.Fatalf("GenerateDataKey wrong: %v", err)
+	}
+	dek, err := GenerateDataKey()
+	if err != nil {
+		t.Fatalf("GenerateDataKey dek: %v", err)
+	}
+
+	wrapped, err := WrapKeyWithCustomerKey(customerKey, dek)
+	if err != nil {
+		t.Fatalf("WrapKeyWithCustomerKey: %v", err)
+	}
+	unwrapped, err := UnwrapKeyWithCustomerKey(customerKey, wrapped)
+	if err != nil || !bytes.Equal(unwrapped, dek) {
+		t.Fatalf("UnwrapKeyWithCustomerKey mismatch: err=%v", err)
+	}
+	if _, err := UnwrapKeyWithCustomerKey(wrongKey, wrapped); err == nil {
+		t.Fatalf("expected error unwrapping DEK with wrong customer key")
+	}
+
+	// Encrypted multipart parts must not store plaintext on disk and must assemble cleanly.
+	p1Plain := bytes.Repeat([]byte("CustomerSecretPart1!"), 4000)
+	p2Plain := bytes.Repeat([]byte("CustomerSecretPart2!"), 1000)
+	p1, err := store.PutPartAdvanced("ssec-up", 1, bytes.NewReader(p1Plain), 0, dek)
+	if err != nil {
+		t.Fatalf("PutPartAdvanced 1: %v", err)
+	}
+	p2, err := store.PutPartAdvanced("ssec-up", 2, bytes.NewReader(p2Plain), 0, dek)
+	if err != nil {
+		t.Fatalf("PutPartAdvanced 2: %v", err)
+	}
+	rawPart1, err := os.ReadFile(filepath.Join(store.rootDir, filepath.FromSlash(p1.StorageKey)))
+	if err != nil {
+		t.Fatalf("read raw part 1: %v", err)
+	}
+	if bytes.Contains(rawPart1, []byte("CustomerSecretPart1!")) {
+		t.Fatalf("encrypted multipart part leaked plaintext on disk")
+	}
+
+	assembled, err := store.AssemblePartsWithPartKey("ssec-up", []PartSource{
+		{PartNumber: 1, StorageKey: p1.StorageKey, ETag: p1.ETag, Size: p1.Size},
+		{PartNumber: 2, StorageKey: p2.StorageKey, ETag: p2.ETag, Size: p2.Size},
+	}, dek, dek, "")
+	if err != nil {
+		t.Fatalf("AssemblePartsWithPartKey: %v", err)
+	}
+
+	// Validate header without key.
+	f, err := store.Open(assembled.StorageKey)
+	if err != nil {
+		t.Fatalf("Open assembled: %v", err)
+	}
+	if err := ValidateEncryptedBlobHeader(f); err != nil {
+		_ = f.Close()
+		t.Fatalf("ValidateEncryptedBlobHeader: %v", err)
+	}
+	_ = f.Close()
+
+	// Verify decrypted assembled plaintext matches concatenation.
+	rc, err := store.OpenObject(assembled.StorageKey, dek, assembled.Size)
+	if err != nil {
+		t.Fatalf("OpenObject assembled: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	want := append(append([]byte{}, p1Plain...), p2Plain...)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("assembled SSE-C plaintext mismatch: len=%d want=%d err=%v", len(got), len(want), err)
+	}
+}

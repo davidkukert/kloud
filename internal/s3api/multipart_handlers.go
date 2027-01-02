@@ -21,6 +21,16 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return
 	}
+	ssec, ssecErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if ssecErr != nil {
+		writeS3Error(w, r, ssecErr.status, ssecErr.code, ssecErr.message, "/"+bucketName+"/"+key)
+		return
+	}
+	reqSSE := strings.TrimSpace(r.Header.Get("X-Amz-Server-Side-Encryption"))
+	if ssec != nil && reqSSE != "" {
+		writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Server Side Encryption with Customer provided key cannot be combined with Server Side Encryption.", "/"+bucketName+"/"+key)
+		return
+	}
 	contentType := r.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -34,14 +44,12 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 	if user != nil {
 		initiatorID = user.ID
 	}
-	upload, err := s.svc.InitMultipartWithOptions(r.Context(), bucket, key, initiatorID, contentType, extractUserMetadata(r.Header), tags, r.Header.Get("X-Amz-Server-Side-Encryption"))
+	upload, err := s.svc.InitMultipartAdvanced(r.Context(), bucket, key, initiatorID, contentType, extractUserMetadata(r.Header), tags, reqSSE, ssec)
 	if err != nil {
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", err.Error(), "/"+bucketName+"/"+key)
 		return
 	}
-	if upload.SSEAlgorithm != "" {
-		w.Header().Set("x-amz-server-side-encryption", upload.SSEAlgorithm)
-	}
+	writeSSEHeaders(w, upload.SSEAlgorithm, upload.SSECustomerKeyMD5)
 	writeXML(w, http.StatusOK, initiateMultipartUploadResultXML{
 		XMLNS:    s3XMLNS,
 		Bucket:   bucket.Name,
@@ -55,6 +63,11 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 	if err != nil {
 		return
 	}
+	ssec, ssecErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if ssecErr != nil {
+		writeS3Error(w, r, ssecErr.status, ssecErr.code, ssecErr.message, "/"+bucketName+"/"+key)
+		return
+	}
 	q := r.URL.Query()
 	uploadID := q.Get("uploadId")
 	partNum, err := strconv.Atoi(q.Get("partNumber"))
@@ -64,8 +77,11 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 	}
 
 	body := makeChunkReader(r, authRes)
-	part, err := s.svc.UploadPartWithChecksum(r.Context(), bucket, key, uploadID, partNum, body, r.Header.Get("Content-MD5"), r.Header.Get("X-Amz-Content-Sha256"))
+	part, err := s.svc.UploadPartAdvanced(r.Context(), bucket, key, uploadID, partNum, body, r.Header.Get("Content-MD5"), r.Header.Get("X-Amz-Content-Sha256"), ssec)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, "/"+bucketName+"/"+key) {
+			return
+		}
 		switch {
 		case errors.Is(err, s3auth.ErrChunkSignatureMismatch):
 			writeS3Error(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature we calculated does not match.", "/"+bucketName+"/"+key)
@@ -93,12 +109,25 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 		sw.ingressBytes = part.Size
 	}
 	w.Header().Set("ETag", model.QuotedETag(part.ETag))
+	if ssec != nil {
+		writeSSEHeaders(w, model.SSEC, ssec.KeyMD5)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, dstBucketName, dstKey string) {
 	dstBucket, err := s.loadBucketForActionKey(w, r, user, ak, dstBucketName, "s3:PutObject", dstKey, "")
 	if err != nil {
+		return
+	}
+	srcSSEC, srcSSECErr := parseSSECustomerHeaders(r.Header, copySourceSSECHeaderPrefix)
+	if srcSSECErr != nil {
+		writeS3Error(w, r, srcSSECErr.status, srcSSECErr.code, srcSSECErr.message, "/"+dstBucketName+"/"+dstKey)
+		return
+	}
+	dstSSEC, dstSSECErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if dstSSECErr != nil {
+		writeS3Error(w, r, dstSSECErr.status, dstSSECErr.code, dstSSECErr.message, "/"+dstBucketName+"/"+dstKey)
 		return
 	}
 	q := r.URL.Query()
@@ -135,8 +164,24 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
-	rc, err := s.svc.OpenObject(srcObj)
+	if csIfMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Match")); csIfMatch != "" && csIfMatch != "*" {
+		if !etagMatches(csIfMatch, model.QuotedETag(srcObj.ETag)) {
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", rawSource)
+			return
+		}
+	}
+	if csIfNoneMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-None-Match")); csIfNoneMatch != "" {
+		if csIfNoneMatch == "*" || etagMatches(csIfNoneMatch, model.QuotedETag(srcObj.ETag)) {
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", rawSource)
+			return
+		}
+	}
+
+	rc, err := s.svc.OpenObjectWithCustomerKey(srcObj, srcSSEC)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, rawSource) {
+			return
+		}
 		writeS3Error(w, r, http.StatusInternalServerError, "InternalError", "Failed to open source object.", rawSource)
 		return
 	}
@@ -171,8 +216,11 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 		}
 	}
 
-	part, err := s.svc.UploadPart(r.Context(), dstBucket, dstKey, uploadID, partNum, reader)
+	part, err := s.svc.UploadPartAdvanced(r.Context(), dstBucket, dstKey, uploadID, partNum, reader, "", "", dstSSEC)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, "/"+dstBucketName+"/"+dstKey) {
+			return
+		}
 		switch {
 		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+dstBucketName+"/"+dstKey)
@@ -190,6 +238,9 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
+	if dstSSEC != nil {
+		writeSSEHeaders(w, model.SSEC, dstSSEC.KeyMD5)
+	}
 	if srcBucket.VersioningStatus != model.VersioningUnversioned || srcObj.VersionID != model.NullVersionID {
 		w.Header().Set("x-amz-copy-source-version-id", srcObj.VersionID)
 	}
@@ -203,6 +254,16 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, us
 func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, user *model.User, ak *model.AccessKey, bucketName, key string) {
 	bucket, err := s.loadBucketForActionKey(w, r, user, ak, bucketName, "s3:PutObject", key, "")
 	if err != nil {
+		return
+	}
+	conds, condErr := parseWriteConditions(r)
+	if condErr != nil {
+		writeS3Error(w, r, condErr.status, condErr.code, condErr.message, "/"+bucketName+"/"+key)
+		return
+	}
+	ssec, ssecErr := parseSSECustomerHeaders(r.Header, ssecHeaderPrefix)
+	if ssecErr != nil {
+		writeS3Error(w, r, ssecErr.status, ssecErr.code, ssecErr.message, "/"+bucketName+"/"+key)
 		return
 	}
 	uploadID := r.URL.Query().Get("uploadId")
@@ -222,9 +283,16 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 		refs = append(refs, service.CompletedPartRef{PartNumber: p.PartNumber, ETag: p.ETag})
 	}
 
-	ver, err := s.svc.CompleteMultipart(r.Context(), bucket, key, uploadID, refs)
+	ver, err := s.svc.CompleteMultipartAdvanced(r.Context(), bucket, key, uploadID, refs, ssec, conds)
 	if err != nil {
+		if writeSSECServiceError(w, r, err, "/"+bucketName+"/"+key) {
+			return
+		}
 		switch {
+		case errors.Is(err, service.ErrPreconditionFailed):
+			writeS3Error(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", "/"+bucketName+"/"+key)
+		case errors.Is(err, service.ErrConditionNotFound):
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.", "/"+bucketName+"/"+key)
 		case errors.Is(err, repo.ErrNotFound):
 			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "The specified multipart upload does not exist.", "/"+bucketName+"/"+key)
 		case errors.Is(err, service.ErrInvalidPartOrder):
@@ -241,9 +309,7 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if ver.SSEAlgorithm != "" {
-		w.Header().Set("x-amz-server-side-encryption", ver.SSEAlgorithm)
-	}
+	writeSSEHeaders(w, ver.SSEAlgorithm, ver.SSECustomerKeyMD5)
 	if bucket.VersioningStatus != model.VersioningUnversioned {
 		w.Header().Set("x-amz-version-id", ver.VersionID)
 	}

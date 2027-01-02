@@ -185,6 +185,10 @@ func (s *LocalStore) Delete(storageKey string) error {
 }
 
 func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBytes int64) (*WriteResult, error) {
+	return s.PutPartAdvanced(uploadID, partNumber, r, maxBytes, nil)
+}
+
+func (s *LocalStore) PutPartAdvanced(uploadID string, partNumber int, r io.Reader, maxBytes int64, dataKey []byte) (*WriteResult, error) {
 	if !isSafeID(uploadID) {
 		return nil, fmt.Errorf("invalid upload id: %q", uploadID)
 	}
@@ -202,7 +206,7 @@ func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBy
 	}
 
 	tmpPath := filepath.Join(s.tmpDir, fmt.Sprintf("part-%s-%d-%s", uploadID, partNumber, uuid.NewString()))
-	res, err := writeAdvancedAtomically(tmpPath, destPath, r, maxBytes, nil, "")
+	res, err := writeAdvancedAtomically(tmpPath, destPath, r, maxBytes, dataKey, "")
 	if err != nil {
 		return nil, err
 	}
@@ -211,15 +215,20 @@ func (s *LocalStore) PutPart(uploadID string, partNumber int, r io.Reader, maxBy
 }
 
 func (s *LocalStore) AssembleParts(uploadID string, parts []PartSource) (*WriteResult, error) {
-	return s.AssemblePartsAdvanced(uploadID, parts, nil, "")
+	return s.AssemblePartsWithPartKey(uploadID, parts, nil, nil, "")
 }
 
 func (s *LocalStore) AssemblePartsEncrypted(uploadID string, parts []PartSource, dataKey []byte) (*WriteResult, error) {
-	return s.AssemblePartsAdvanced(uploadID, parts, dataKey, "")
+	return s.AssemblePartsWithPartKey(uploadID, parts, nil, dataKey, "")
 }
 
 // AssemblePartsAdvanced concatenates multipart parts in order with optional zstd compression and SSE-S3 encryption.
 func (s *LocalStore) AssemblePartsAdvanced(uploadID string, parts []PartSource, dataKey []byte, compression string) (*WriteResult, error) {
+	return s.AssemblePartsWithPartKey(uploadID, parts, nil, dataKey, compression)
+}
+
+// AssemblePartsWithPartKey concatenates multipart parts (decrypting each part with partKey if set) and writes the final blob.
+func (s *LocalStore) AssemblePartsWithPartKey(uploadID string, parts []PartSource, partKey, dataKey []byte, compression string) (*WriteResult, error) {
 	if len(parts) == 0 {
 		return nil, errors.New("cannot assemble zero parts")
 	}
@@ -239,13 +248,21 @@ func (s *LocalStore) AssemblePartsAdvanced(uploadID string, parts []PartSource, 
 	go func() {
 		var wErr error
 		for _, part := range parts {
-			f, openErr := s.Open(part.StorageKey)
+			var (
+				rc      io.ReadCloser
+				openErr error
+			)
+			if len(partKey) > 0 {
+				rc, openErr = s.OpenObject(part.StorageKey, partKey, part.Size)
+			} else {
+				rc, openErr = s.Open(part.StorageKey)
+			}
 			if openErr != nil {
 				wErr = fmt.Errorf("open part %d: %w", part.PartNumber, openErr)
 				break
 			}
-			_, cErr := io.Copy(pw, f)
-			_ = f.Close()
+			_, cErr := io.Copy(pw, rc)
+			_ = rc.Close()
 			if cErr != nil {
 				wErr = fmt.Errorf("copy part %d: %w", part.PartNumber, cErr)
 				break

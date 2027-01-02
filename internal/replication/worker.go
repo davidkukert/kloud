@@ -151,6 +151,9 @@ func (w *Worker) SyncRuleNow(ctx context.Context, ruleID uuid.UUID) (synced int,
 }
 
 func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, rule model.ReplicationRule, obj *model.ObjectVersion) error {
+	if obj.IsSSEC() {
+		return service.ErrSSECustomerKeyRequired
+	}
 	if rule.DestType == "local" {
 		dstBucket, err := w.svc.Buckets.GetBucketByName(ctx, rule.DestBucket)
 		if err != nil {

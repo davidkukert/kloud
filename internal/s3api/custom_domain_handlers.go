@@ -221,6 +221,11 @@ func (s *Server) serveCustomDomain(sw *statusResponseWriter, r *http.Request, do
 		respStatus = http.StatusPartialContent
 	}
 
+	if obj.IsSSEC() {
+		http.Error(sw, "object encrypted with SSE-C cannot be served without customer key", http.StatusBadRequest)
+		return
+	}
+
 	if r.Method == http.MethodHead {
 		if isPartial {
 			sw.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rangeStart, rangeEnd, obj.Size))

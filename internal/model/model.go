@@ -16,6 +16,7 @@ const (
 	VersioningSuspended   = "Suspended"
 
 	SSEAES256       = "AES256"
+	SSEC            = "SSE-C"
 	CompressionZstd = "zstd"
 
 	RetentionGovernance = "GOVERNANCE"
@@ -282,28 +283,42 @@ type ObjectVersion struct {
 	StorageKey     string            `json:"-"`
 	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
 	ChecksumSHA256 string            `json:"checksum_sha256,omitempty"`
-	SSEAlgorithm   string            `json:"sse_algorithm,omitempty"`
-	SSEKeyEnc      string            `json:"-"`
-	Compression    string            `json:"compression,omitempty"`
-	RetentionMode  string            `json:"retention_mode,omitempty"`
-	RetainUntil    *time.Time        `json:"retain_until,omitempty"`
-	LegalHold      bool              `json:"legal_hold,omitempty"`
-	Tags           map[string]string `json:"tags,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
+	SSEAlgorithm      string            `json:"sse_algorithm,omitempty"`
+	SSEKeyEnc         string            `json:"-"`
+	SSECustomerKeyMD5 string            `json:"sse_customer_key_md5,omitempty"`
+	Compression       string            `json:"compression,omitempty"`
+	RetentionMode     string            `json:"retention_mode,omitempty"`
+	RetainUntil       *time.Time        `json:"retain_until,omitempty"`
+	LegalHold         bool              `json:"legal_hold,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+}
+
+// IsSSEC reports whether this object version is encrypted with a customer-provided key (SSE-C).
+func (o *ObjectVersion) IsSSEC() bool {
+	return o != nil && o.SSEAlgorithm == SSEC
 }
 
 // MultipartUpload represents an in-progress S3 multipart upload.
 type MultipartUpload struct {
-	UploadID     string            `json:"upload_id"`
-	BucketID     uuid.UUID         `json:"bucket_id"`
-	Key          string            `json:"key"`
-	InitiatorID  uuid.UUID         `json:"initiator_id"`
-	ContentType  string            `json:"content_type"`
-	UserMetadata map[string]string `json:"user_metadata,omitempty"`
-	SSEAlgorithm string            `json:"sse_algorithm,omitempty"`
-	Compression  string            `json:"compression,omitempty"`
-	Tags         map[string]string `json:"tags,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
+	UploadID          string            `json:"upload_id"`
+	BucketID          uuid.UUID         `json:"bucket_id"`
+	Key               string            `json:"key"`
+	InitiatorID       uuid.UUID         `json:"initiator_id"`
+	ContentType       string            `json:"content_type"`
+	UserMetadata      map[string]string `json:"user_metadata,omitempty"`
+	SSEAlgorithm      string            `json:"sse_algorithm,omitempty"`
+	SSECustomerKeyMD5 string            `json:"sse_customer_key_md5,omitempty"`
+	SSEKeyEnc         string            `json:"-"`
+	SSETempKeyEnc     string            `json:"-"`
+	Compression       string            `json:"compression,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+}
+
+// IsSSEC reports whether this multipart upload uses customer-provided encryption keys (SSE-C).
+func (m *MultipartUpload) IsSSEC() bool {
+	return m != nil && m.SSEAlgorithm == SSEC
 }
 
 // MultipartPart represents a single uploaded part of a multipart upload.
