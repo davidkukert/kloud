@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/davidkukert/kloud/internal/config"
 	"github.com/davidkukert/kloud/internal/crypto"
@@ -71,6 +73,7 @@ type Service struct {
 	repo       *repo.BillingRepo
 	users      *repo.UserRepo
 	audit      *repo.AuditRepo
+	deliveries *repo.WebhookDeliveryRepo
 	cipher     *crypto.Cipher
 	notifier   BillingNotifier
 	httpClient *http.Client
@@ -105,6 +108,8 @@ func NewService(cfg *config.Config, billingRepo *repo.BillingRepo, users *repo.U
 func (s *Service) Repo() *repo.BillingRepo { return s.repo }
 
 func (s *Service) SetNotifier(n BillingNotifier) { s.notifier = n }
+
+func (s *Service) SetDeliveryRepo(r *repo.WebhookDeliveryRepo) { s.deliveries = r }
 
 // Seed initializes default billing plans idempotently.
 func (s *Service) Seed(ctx context.Context) error {
@@ -921,10 +926,17 @@ func (s *Service) recordAudit(ctx context.Context, actorID *uuid.UUID, actorName
 	})
 }
 
+const (
+	maxWebhookResponseBytes = 4096
+	maxWebhookErrorBytes    = 1024
+)
+
 type webhookTarget struct {
-	url    string
-	secret string
-	events []string
+	id         string
+	url        string
+	secret     string
+	decryptErr string
+	events     []string
 }
 
 func webhookMatches(patterns []string, event string) bool {
@@ -948,6 +960,7 @@ func (s *Service) EmitWebhook(ctx context.Context, eventType string, payload map
 	var targets []webhookTarget
 	if s.cfg != nil && s.cfg.BillingWebhookURL != "" {
 		targets = append(targets, webhookTarget{
+			id:     "env",
 			url:    s.cfg.BillingWebhookURL,
 			secret: s.cfg.BillingWebhookSecret,
 			events: []string{"*"},
@@ -959,15 +972,22 @@ func (s *Service) EmitWebhook(ctx context.Context, eventType string, payload map
 				continue
 			}
 			sec := ""
-			if h.SecretEnc != "" && s.cipher != nil {
-				if plain, err := s.cipher.Decrypt(h.SecretEnc); err == nil {
+			decErr := ""
+			if h.SecretEnc != "" {
+				if s.cipher == nil {
+					decErr = "cipher indisponível para descriptografar segredo do webhook"
+				} else if plain, err := s.cipher.Decrypt(h.SecretEnc); err == nil {
 					sec = plain
+				} else {
+					decErr = "falha ao descriptografar segredo do webhook"
 				}
 			}
 			targets = append(targets, webhookTarget{
-				url:    h.URL,
-				secret: sec,
-				events: h.Events,
+				id:         h.ID.String(),
+				url:        h.URL,
+				secret:     sec,
+				decryptErr: decErr,
+				events:     h.Events,
 			})
 		}
 	}
@@ -976,10 +996,10 @@ func (s *Service) EmitWebhook(ctx context.Context, eventType string, payload map
 	}
 
 	envelope := map[string]any{
-		"event":      eventType,
-		"timestamp":  time.Now().UTC().Format(time.RFC3339),
-		"data":       payload,
-		"event_id":   uuid.NewString(),
+		"event":     eventType,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"data":      payload,
+		"event_id":  uuid.NewString(),
 	}
 	body, err := json.Marshal(envelope)
 	if err != nil {
@@ -996,7 +1016,107 @@ func (s *Service) EmitWebhook(ctx context.Context, eventType string, payload map
 	}
 }
 
+// RetryWebhookDelivery re-sends a recorded billing webhook delivery synchronously using the webhook's current configuration and secret.
+func (s *Service) RetryWebhookDelivery(ctx context.Context, original *model.WebhookDelivery) (*model.WebhookDelivery, error) {
+	if original == nil || original.Kind != model.WebhookKindBilling {
+		return nil, repo.ErrNotFound
+	}
+	var target webhookTarget
+	switch original.WebhookID {
+	case "env":
+		if s.cfg == nil || strings.TrimSpace(s.cfg.BillingWebhookURL) == "" {
+			return nil, repo.ErrNotFound
+		}
+		target = webhookTarget{
+			id:     "env",
+			url:    strings.TrimSpace(s.cfg.BillingWebhookURL),
+			secret: s.cfg.BillingWebhookSecret,
+		}
+	default:
+		whID, err := uuid.Parse(original.WebhookID)
+		if err != nil {
+			return nil, repo.ErrNotFound
+		}
+		h, err := s.repo.GetWebhook(ctx, whID)
+		if err != nil {
+			return nil, err
+		}
+		sec := ""
+		decErr := ""
+		if h.SecretEnc != "" {
+			if s.cipher == nil {
+				decErr = "cipher indisponível para descriptografar segredo do webhook"
+			} else if plain, err := s.cipher.Decrypt(h.SecretEnc); err == nil {
+				sec = plain
+			} else {
+				decErr = "falha ao descriptografar segredo do webhook"
+			}
+		}
+		target = webhookTarget{
+			id:         h.ID.String(),
+			url:        h.URL,
+			secret:     sec,
+			decryptErr: decErr,
+		}
+	}
+
+	origID := original.ID
+	delivery := s.executeWebhookDelivery(ctx, target, original.EventName, original.PayloadJSON, []time.Duration{0}, &origID, false)
+	return delivery, nil
+}
+
 func (s *Service) deliverWithRetry(target webhookTarget, eventType string, body []byte) {
+	backoffs := []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond}
+	s.executeWebhookDelivery(context.Background(), target, eventType, body, backoffs, nil, true)
+}
+
+func (s *Service) executeWebhookDelivery(
+	ctx context.Context,
+	target webhookTarget,
+	eventType string,
+	body []byte,
+	backoffs []time.Duration,
+	retriedFromID *uuid.UUID,
+	respectStopCh bool,
+) *model.WebhookDelivery {
+	start := time.Now()
+	delivery := &model.WebhookDelivery{
+		ID:            uuid.New(),
+		Kind:          model.WebhookKindBilling,
+		WebhookID:     target.id,
+		EventName:     eventType,
+		TargetURL:     target.url,
+		PayloadJSON:   append(json.RawMessage(nil), body...),
+		Status:        model.WebhookDeliveryFailed,
+		Attempts:      0,
+		RetriedFromID: retriedFromID,
+		CreatedAt:     start.UTC(),
+	}
+
+	persist := func() *model.WebhookDelivery {
+		delivery.DurationMS = time.Since(start).Milliseconds()
+		if s.deliveries != nil {
+			recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.deliveries.InsertDelivery(recCtx, delivery); err != nil {
+				slog.Warn("falha ao registrar entrega de webhook de cobrança", "url", target.url, "err", err)
+			}
+		}
+		return delivery
+	}
+
+	allowPrivate := s.cfg != nil && s.cfg.AllowPrivateTargets
+	if err := netutil.ValidateExternalURL(target.url, allowPrivate); err != nil {
+		slog.Warn("billing webhook blocked by SSRF policy", "url", target.url, "error", err)
+		delivery.ErrorMessage = sanitizeWebhookText("bloqueado por política SSRF: "+err.Error(), maxWebhookErrorBytes)
+		return persist()
+	}
+	if target.decryptErr != "" {
+		slog.Warn("billing webhook secret decrypt failed", "webhook_id", target.id, "error", target.decryptErr)
+		delivery.ErrorMessage = target.decryptErr
+		return persist()
+	}
+
 	var sig string
 	if target.secret != "" {
 		mac := hmac.New(sha256.New, []byte(target.secret))
@@ -1004,34 +1124,86 @@ func (s *Service) deliverWithRetry(target webhookTarget, eventType string, body 
 		sig = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
 
-	backoffs := []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(backoffs) == 0 {
+		backoffs = []time.Duration{0}
+	}
+
 	for attempt, wait := range backoffs {
 		if wait > 0 {
-			select {
-			case <-s.stopCh:
-				return
-			case <-time.After(wait):
+			timer := time.NewTimer(wait)
+			if respectStopCh {
+				select {
+				case <-s.stopCh:
+					timer.Stop()
+					delivery.ErrorMessage = "serviço de cobrança encerrado antes da conclusão das tentativas"
+					return persist()
+				case <-ctx.Done():
+					timer.Stop()
+					delivery.ErrorMessage = sanitizeWebhookText(ctx.Err().Error(), maxWebhookErrorBytes)
+					return persist()
+				case <-timer.C:
+				}
+			} else {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					delivery.ErrorMessage = sanitizeWebhookText(ctx.Err().Error(), maxWebhookErrorBytes)
+					return persist()
+				case <-timer.C:
+				}
 			}
 		}
-		req, err := http.NewRequest(http.MethodPost, target.url, bytes.NewReader(body))
+		delivery.Attempts++
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.url, bytes.NewReader(body))
 		if err != nil {
 			slog.Warn("billing webhook invalid url", "url", target.url, "error", err)
-			return
+			delivery.HTTPStatus = 0
+			delivery.ResponseBody = ""
+			delivery.ErrorMessage = sanitizeWebhookText(err.Error(), maxWebhookErrorBytes)
+			return persist()
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "kloud-webhooks/1.0")
 		req.Header.Set("X-Kloud-Event", eventType)
 		if sig != "" {
 			req.Header.Set("X-Kloud-Signature-256", sig)
 		}
 		resp, err := s.httpClient.Do(req)
 		if err == nil {
+			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookResponseBytes))
 			_ = resp.Body.Close()
+			delivery.HTTPStatus = resp.StatusCode
+			delivery.ResponseBody = sanitizeWebhookText(string(respBytes), maxWebhookResponseBytes)
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return
+				delivery.Status = model.WebhookDeliverySuccess
+				delivery.ErrorMessage = ""
+				return persist()
 			}
+			delivery.ErrorMessage = fmt.Sprintf("HTTP %d", resp.StatusCode)
 			slog.Warn("billing webhook non-2xx", "url", target.url, "event", eventType, "status", resp.StatusCode, "attempt", attempt+1)
 		} else {
+			delivery.HTTPStatus = 0
+			delivery.ResponseBody = ""
+			delivery.ErrorMessage = sanitizeWebhookText(err.Error(), maxWebhookErrorBytes)
 			slog.Warn("billing webhook delivery failed", "url", target.url, "event", eventType, "attempt", attempt+1, "error", err)
 		}
 	}
+	return persist()
+}
+
+func sanitizeWebhookText(s string, maxBytes int) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ToValidUTF8(s, "")
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s[:maxBytes])
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
 }

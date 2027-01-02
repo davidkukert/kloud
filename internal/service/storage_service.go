@@ -114,9 +114,10 @@ type StorageService struct {
 	Audit       *repo.AuditRepo
 	Shares      *repo.ShareRepo
 	Replication *repo.ReplicationRepo
-	Domains     *repo.DomainRepo
-	Migrations  *repo.MigrationRepo
-	DNSResolver DNSResolver
+	Domains           *repo.DomainRepo
+	Migrations        *repo.MigrationRepo
+	WebhookDeliveries *repo.WebhookDeliveryRepo
+	DNSResolver       DNSResolver
 	Mailer      *mailer.Service
 	Metrics     *metrics.Registry
 	Events      *events.Dispatcher

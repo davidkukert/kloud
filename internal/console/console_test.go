@@ -75,7 +75,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 		pool.Close()
 		t.Fatalf("db.Migrate: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE TABLE bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE webhook_deliveries, bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, bucket_domains, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, replication_rules, share_links, audit_logs, multipart_parts, multipart_uploads, objects, buckets, sessions, access_keys, users CASCADE`); err != nil {
 		pool.Close()
 		t.Fatalf("truncate: %v", err)
 	}
@@ -120,6 +120,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	orgRepo := repo.NewOrgRepo(pool)
 	migRepo := repo.NewMigrationRepo(pool)
 	payRepo := repo.NewPaymentRepo(pool)
+	whDelivRepo := repo.NewWebhookDeliveryRepo(pool)
 	svc := service.NewStorageService(
 		cfg, cipher, store,
 		userRepo,
@@ -129,6 +130,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	)
 	svc.Orgs = orgRepo
 	svc.Migrations = migRepo
+	svc.WebhookDeliveries = whDelivRepo
 	svc.Mailer = mailer.NewFromConfig(cfg)
 	svc.Audit = auditRepo
 	svc.Shares = repo.NewShareRepo(pool)
@@ -136,6 +138,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 	svc.Domains = repo.NewDomainRepo(pool)
 	svc.Events = events.NewDispatcher(64, 2)
 	svc.Events.SetCipher(cipher)
+	svc.Events.SetDeliveryRecorder(whDelivRepo)
 	svc.Events.SetAllowPrivateTargets(cfg.AllowPrivateTargets)
 	svc.Metrics = metrics.NewRegistry(func(mctx context.Context) (*model.Stats, *model.DiskStats, error) {
 		st, _ := bucketRepo.GetStats(mctx, nil)
@@ -147,6 +150,7 @@ func setupConsoleEnv(t *testing.T, tweak func(*config.Config)) *consoleTestEnv {
 
 	billingSvc := billing.NewService(cfg, billingRepo, userRepo, auditRepo, cipher)
 	billingSvc.SetNotifier(svc.Mailer)
+	billingSvc.SetDeliveryRepo(whDelivRepo)
 	if err := billingSvc.Seed(ctx); err != nil {
 		svc.Events.Close()
 		pool.Close()
