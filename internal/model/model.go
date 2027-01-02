@@ -16,6 +16,7 @@ const (
 	VersioningSuspended   = "Suspended"
 
 	SSEAES256       = "AES256"
+	SSEC            = "SSE-C"
 	CompressionZstd = "zstd"
 
 	RetentionGovernance = "GOVERNANCE"
@@ -193,6 +194,44 @@ type WebhookRule struct {
 	Enabled   bool     `json:"enabled"`
 }
 
+const (
+	WebhookKindBucket      = "bucket"
+	WebhookKindBilling     = "billing"
+	WebhookDeliverySuccess = "success"
+	WebhookDeliveryFailed  = "failed"
+)
+
+// WebhookDelivery records a bucket or billing webhook delivery outcome and payload for inspection and manual retry.
+type WebhookDelivery struct {
+	ID            uuid.UUID       `json:"id"`
+	Kind          string          `json:"kind"` // "bucket" | "billing"
+	BucketID      *uuid.UUID      `json:"bucket_id,omitempty"`
+	BucketName    string          `json:"bucket_name,omitempty"`
+	WebhookID     string          `json:"webhook_id,omitempty"`
+	EventName     string          `json:"event_name"`
+	TargetURL     string          `json:"target_url"`
+	PayloadJSON   json.RawMessage `json:"payload"`
+	Status        string          `json:"status"` // "success" | "failed"
+	HTTPStatus    int             `json:"http_status"`
+	Attempts      int             `json:"attempts"`
+	DurationMS    int64           `json:"duration_ms"`
+	ResponseBody  string          `json:"response_body,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
+	RetriedFromID *uuid.UUID      `json:"retried_from_id,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+// WebhookDeliveryFilter narrows queries over webhook delivery history.
+type WebhookDeliveryFilter struct {
+	Kind      string
+	BucketID  *uuid.UUID
+	WebhookID string
+	Status    string
+	EventName string
+	Limit     int
+	Offset    int
+}
+
 // ObjectLockConfig summarizes a bucket's WORM / Object Lock settings.
 type ObjectLockConfig struct {
 	Enabled              bool   `json:"enabled"`
@@ -282,28 +321,84 @@ type ObjectVersion struct {
 	StorageKey     string            `json:"-"`
 	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
 	ChecksumSHA256 string            `json:"checksum_sha256,omitempty"`
-	SSEAlgorithm   string            `json:"sse_algorithm,omitempty"`
-	SSEKeyEnc      string            `json:"-"`
-	Compression    string            `json:"compression,omitempty"`
-	RetentionMode  string            `json:"retention_mode,omitempty"`
-	RetainUntil    *time.Time        `json:"retain_until,omitempty"`
-	LegalHold      bool              `json:"legal_hold,omitempty"`
-	Tags           map[string]string `json:"tags,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
+	SSEAlgorithm      string            `json:"sse_algorithm,omitempty"`
+	SSEKeyEnc         string            `json:"-"`
+	SSECustomerKeyMD5 string            `json:"sse_customer_key_md5,omitempty"`
+	Compression       string            `json:"compression,omitempty"`
+	RetentionMode     string            `json:"retention_mode,omitempty"`
+	RetainUntil       *time.Time        `json:"retain_until,omitempty"`
+	LegalHold         bool              `json:"legal_hold,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+}
+
+// IsSSEC reports whether this object version is encrypted with a customer-provided key (SSE-C).
+func (o *ObjectVersion) IsSSEC() bool {
+	return o != nil && o.SSEAlgorithm == SSEC
+}
+
+// ObjectSearchFilter configures cross-bucket latest-object and tag search queries.
+type ObjectSearchFilter struct {
+	BucketIDs   []uuid.UUID
+	Query       string            // case-insensitive substring match on object_key
+	Prefix      string            // prefix match on object_key
+	ContentType string            // case-insensitive substring match on content_type
+	TagKeys     []string          // tag key existence filters (tags ? key)
+	Tags        map[string]string // exact key=value tag filters (tags @> jsonb)
+	MinSize     *int64
+	MaxSize     *int64
+	Compression string // "" | "zstd" | "none"
+	SSE         string // "" | "AES256" | "none"
+	SortBy      string // "newest" | "oldest" | "largest" | "smallest" | "key"
+	Limit       int
+	Offset      int
+}
+
+// ObjectSearchItem represents a matching latest object with its parent bucket metadata.
+type ObjectSearchItem struct {
+	BucketID     uuid.UUID         `json:"bucket_id"`
+	BucketName   string            `json:"bucket_name"`
+	Key          string            `json:"key"`
+	VersionID    string            `json:"version_id"`
+	Size         int64             `json:"size"`
+	StoredSize   int64             `json:"stored_size"`
+	ETag         string            `json:"etag"`
+	ContentType  string            `json:"content_type"`
+	SSEAlgorithm string            `json:"sse_algorithm,omitempty"`
+	Compression  string            `json:"compression,omitempty"`
+	LegalHold    bool              `json:"legal_hold,omitempty"`
+	Tags         map[string]string `json:"tags,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+}
+
+// ObjectSearchResult returns paginated cross-bucket search matches and total count.
+type ObjectSearchResult struct {
+	Items  []ObjectSearchItem `json:"items"`
+	Total  int64              `json:"total"`
+	Limit  int                `json:"limit"`
+	Offset int                `json:"offset"`
 }
 
 // MultipartUpload represents an in-progress S3 multipart upload.
 type MultipartUpload struct {
-	UploadID     string            `json:"upload_id"`
-	BucketID     uuid.UUID         `json:"bucket_id"`
-	Key          string            `json:"key"`
-	InitiatorID  uuid.UUID         `json:"initiator_id"`
-	ContentType  string            `json:"content_type"`
-	UserMetadata map[string]string `json:"user_metadata,omitempty"`
-	SSEAlgorithm string            `json:"sse_algorithm,omitempty"`
-	Compression  string            `json:"compression,omitempty"`
-	Tags         map[string]string `json:"tags,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
+	UploadID          string            `json:"upload_id"`
+	BucketID          uuid.UUID         `json:"bucket_id"`
+	Key               string            `json:"key"`
+	InitiatorID       uuid.UUID         `json:"initiator_id"`
+	ContentType       string            `json:"content_type"`
+	UserMetadata      map[string]string `json:"user_metadata,omitempty"`
+	SSEAlgorithm      string            `json:"sse_algorithm,omitempty"`
+	SSECustomerKeyMD5 string            `json:"sse_customer_key_md5,omitempty"`
+	SSEKeyEnc         string            `json:"-"`
+	SSETempKeyEnc     string            `json:"-"`
+	Compression       string            `json:"compression,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+}
+
+// IsSSEC reports whether this multipart upload uses customer-provided encryption keys (SSE-C).
+func (m *MultipartUpload) IsSSEC() bool {
+	return m != nil && m.SSEAlgorithm == SSEC
 }
 
 // MultipartPart represents a single uploaded part of a multipart upload.
@@ -726,6 +821,7 @@ type OrganizationMember struct {
 	Username string    `json:"username"`
 	Email    string    `json:"email"`
 	Role     string    `json:"role"`
+	IsActive bool      `json:"is_active"`
 	JoinedAt time.Time `json:"joined_at"`
 }
 
@@ -742,6 +838,15 @@ type OrganizationInvite struct {
 	ExpiresAt  time.Time  `json:"expires_at"`
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// OrgOwnershipTransferResult summarizes an atomic organization ownership transfer.
+type OrgOwnershipTransferResult struct {
+	Org                *Organization `json:"org"`
+	PreviousOwnerID    uuid.UUID     `json:"previous_owner_id"`
+	PreviousOwnerRole  string        `json:"previous_owner_role"`
+	NewOwnerID         uuid.UUID     `json:"new_owner_id"`
+	BucketsTransferred int64         `json:"buckets_transferred"`
 }
 
 // PaymentTransaction tracks a Pix or Card payment attempt against a billing invoice.

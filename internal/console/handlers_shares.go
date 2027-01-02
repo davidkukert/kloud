@@ -101,16 +101,23 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "key é obrigatória")
 		return
 	}
+	var obj *model.ObjectVersion
 	if req.VersionID != "" {
-		if obj, err := s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID); err != nil || obj.IsDeleteMarker {
+		obj, err = s.svc.Objects.GetObjectByVersion(r.Context(), b.ID, req.Key, req.VersionID)
+		if err != nil || obj.IsDeleteMarker {
 			writeJSONError(w, http.StatusNotFound, "versão do objeto não encontrada")
 			return
 		}
 	} else {
-		if obj, err := s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key); err != nil || obj.IsDeleteMarker {
+		obj, err = s.svc.Objects.GetLatestObject(r.Context(), b.ID, req.Key)
+		if err != nil || obj.IsDeleteMarker {
 			writeJSONError(w, http.StatusNotFound, "objeto não encontrado")
 			return
 		}
+	}
+	if obj.IsSSEC() {
+		writeJSONError(w, http.StatusBadRequest, "objetos criptografados com SSE-C não podem ser compartilhados via link público")
+		return
 	}
 
 	slug := strings.TrimSpace(req.Slug)
@@ -324,6 +331,10 @@ func (s *Server) streamShareDownload(w http.ResponseWriter, r *http.Request, lin
 			renderShareMessage(w, http.StatusPaymentRequired, "Download indisponível", "O proprietário deste arquivo atingiu o limite do plano ou possui pendência financeira.")
 			return
 		}
+	}
+	if obj.IsSSEC() {
+		renderShareMessage(w, http.StatusBadRequest, "Criptografia SSE-C", "Este objeto usa criptografia com chave do cliente (SSE-C) e só pode ser baixado via API S3.")
+		return
 	}
 	if err := s.svc.Shares.IncrementShareDownload(r.Context(), link.ID); err != nil {
 		renderShareMessage(w, http.StatusGone, "Link expirado", "Este link atingiu o limite de downloads ou expirou.")

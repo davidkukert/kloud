@@ -14,10 +14,15 @@ import (
 )
 
 var (
-	ErrOrgHasBuckets        = errors.New("organization still owns buckets")
-	ErrLastOrgOwner         = errors.New("organization must keep at least one owner")
-	ErrPersonalOrgProtected = errors.New("personal organization cannot be deleted")
-	ErrInviteEmailMismatch  = errors.New("invite email does not match authenticated user email")
+	ErrOrgHasBuckets         = errors.New("organization still owns buckets")
+	ErrLastOrgOwner          = errors.New("organization must keep at least one owner")
+	ErrPersonalOrgProtected  = errors.New("personal organization cannot be deleted")
+	ErrInviteEmailMismatch   = errors.New("invite email does not match authenticated user email")
+	ErrPrimaryOwnerProtected = errors.New("primary organization owner cannot be removed or demoted before transferring ownership")
+	ErrNotPrimaryOwner       = errors.New("only the primary organization owner can transfer ownership")
+	ErrTargetNotOrgMember    = errors.New("new owner must be an existing member of the organization")
+	ErrTargetUserInactive    = errors.New("new owner account is inactive")
+	ErrSameOrgOwner          = errors.New("user is already the primary owner of the organization")
 
 	orgSlugCleanRe = regexp.MustCompile(`[^a-z0-9-]+`)
 	orgSlugTrimRe  = regexp.MustCompile(`-+`)
@@ -141,6 +146,10 @@ func (r *OrgRepo) GetOrgByID(ctx context.Context, id uuid.UUID) (*model.Organiza
 	return scanOrg(r.pool.QueryRow(ctx, orgSelectBase+` WHERE o.id = $1`, id))
 }
 
+func (r *OrgRepo) GetOrgBySlug(ctx context.Context, slug string) (*model.Organization, error) {
+	return scanOrg(r.pool.QueryRow(ctx, orgSelectBase+` WHERE lower(o.slug) = lower($1)`, strings.TrimSpace(slug)))
+}
+
 func (r *OrgRepo) ListOrgsForUser(ctx context.Context, userID uuid.UUID) ([]model.Organization, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT o.id, o.name, o.slug, o.is_personal, o.owner_user_id, o.quota_bytes, m.role,
@@ -249,7 +258,7 @@ func (r *OrgRepo) GetMemberRole(ctx context.Context, orgID, userID uuid.UUID) (s
 
 func (r *OrgRepo) ListMembers(ctx context.Context, orgID uuid.UUID) ([]model.OrganizationMember, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT m.org_id, m.user_id, u.username, u.email, m.role, m.joined_at
+		SELECT m.org_id, m.user_id, u.username, u.email, m.role, u.is_active, m.joined_at
 		FROM organization_members m
 		JOIN users u ON u.id = m.user_id
 		WHERE m.org_id = $1
@@ -269,7 +278,7 @@ func (r *OrgRepo) ListMembers(ctx context.Context, orgID uuid.UUID) ([]model.Org
 	out := make([]model.OrganizationMember, 0)
 	for rows.Next() {
 		var m model.OrganizationMember
-		if err := rows.Scan(&m.OrgID, &m.UserID, &m.Username, &m.Email, &m.Role, &m.JoinedAt); err != nil {
+		if err := rows.Scan(&m.OrgID, &m.UserID, &m.Username, &m.Email, &m.Role, &m.IsActive, &m.JoinedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -277,19 +286,20 @@ func (r *OrgRepo) ListMembers(ctx context.Context, orgID uuid.UUID) ([]model.Org
 	return out, rows.Err()
 }
 
-func (r *OrgRepo) lockTeamOrgForMemberMutation(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) error {
+func (r *OrgRepo) lockTeamOrgForMemberMutation(ctx context.Context, tx pgx.Tx, orgID uuid.UUID) (uuid.UUID, error) {
 	var isPersonal bool
-	err := tx.QueryRow(ctx, `SELECT is_personal FROM organizations WHERE id = $1 FOR UPDATE`, orgID).Scan(&isPersonal)
+	var ownerUserID uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT is_personal, owner_user_id FROM organizations WHERE id = $1 FOR UPDATE`, orgID).Scan(&isPersonal, &ownerUserID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+		return uuid.Nil, ErrNotFound
 	}
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	if isPersonal {
-		return ErrPersonalOrgProtected
+		return uuid.Nil, ErrPersonalOrgProtected
 	}
-	return nil
+	return ownerUserID, nil
 }
 
 func (r *OrgRepo) UpsertMember(ctx context.Context, orgID, userID uuid.UUID, role string) error {
@@ -302,8 +312,12 @@ func (r *OrgRepo) UpsertMember(ctx context.Context, orgID, userID uuid.UUID, rol
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+	ownerUserID, err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID)
+	if err != nil {
 		return err
+	}
+	if userID == ownerUserID && role != model.OrgRoleOwner {
+		return ErrPrimaryOwnerProtected
 	}
 
 	var current string
@@ -344,8 +358,12 @@ func (r *OrgRepo) UpdateMemberRole(ctx context.Context, orgID, userID uuid.UUID,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+	ownerUserID, err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID)
+	if err != nil {
 		return err
+	}
+	if userID == ownerUserID && role != model.OrgRoleOwner {
+		return ErrPrimaryOwnerProtected
 	}
 
 	var current string
@@ -383,8 +401,12 @@ func (r *OrgRepo) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID); err != nil {
+	ownerUserID, err := r.lockTeamOrgForMemberMutation(ctx, tx, orgID)
+	if err != nil {
 		return err
+	}
+	if userID == ownerUserID {
+		return ErrPrimaryOwnerProtected
 	}
 
 	var current string
@@ -415,28 +437,102 @@ func (r *OrgRepo) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) err
 	return tx.Commit(ctx)
 }
 
-func (r *OrgRepo) TransferOwnership(ctx context.Context, orgID, newOwnerID uuid.UUID) error {
+func (r *OrgRepo) TransferOwnership(ctx context.Context, orgID uuid.UUID, expectedCurrentOwnerID *uuid.UUID, newOwnerID uuid.UUID, previousOwnerRole string) (*model.OrgOwnershipTransferResult, error) {
+	previousOwnerRole = strings.ToLower(strings.TrimSpace(previousOwnerRole))
+	if previousOwnerRole == "" {
+		previousOwnerRole = model.OrgRoleAdmin
+	}
+	if !model.ValidOrgRole(previousOwnerRole) {
+		return nil, ErrInvalidTransition
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `UPDATE organizations SET owner_user_id = $2, updated_at = NOW() WHERE id = $1`, orgID, newOwnerID)
+	var isPersonal bool
+	var oldOwnerID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT is_personal, owner_user_id FROM organizations WHERE id = $1 FOR UPDATE`, orgID).Scan(&isPersonal, &oldOwnerID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if isPersonal {
+		return nil, ErrPersonalOrgProtected
+	}
+	if expectedCurrentOwnerID != nil {
+		if oldOwnerID != *expectedCurrentOwnerID {
+			return nil, ErrNotPrimaryOwner
+		}
+		var callerRole string
+		if err := tx.QueryRow(ctx, `SELECT role FROM organization_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE`, orgID, *expectedCurrentOwnerID).Scan(&callerRole); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotPrimaryOwner
+			}
+			return nil, err
+		}
+		if callerRole != model.OrgRoleOwner {
+			return nil, ErrNotPrimaryOwner
+		}
+	}
+	if oldOwnerID == newOwnerID {
+		return nil, ErrSameOrgOwner
+	}
+
+	var isActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM users WHERE id = $1 FOR KEY SHARE`, newOwnerID).Scan(&isActive); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if !isActive {
+		return nil, ErrTargetUserInactive
+	}
+
+	var targetRole string
+	if err := tx.QueryRow(ctx, `SELECT role FROM organization_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE`, orgID, newOwnerID).Scan(&targetRole); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTargetNotOrgMember
+		}
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE organizations SET owner_user_id = $2, updated_at = NOW() WHERE id = $1`, orgID, newOwnerID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE organization_members SET role = 'owner' WHERE org_id = $1 AND user_id = $2`, orgID, newOwnerID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE organization_members SET role = $3 WHERE org_id = $1 AND user_id = $2`, orgID, oldOwnerID, previousOwnerRole); err != nil {
+		return nil, err
+	}
+	bucketsTag, err := tx.Exec(ctx, `UPDATE buckets SET owner_id = $2 WHERE org_id = $1`, orgID, newOwnerID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if _, err := tx.Exec(ctx, `UPDATE billing_accounts SET user_id = $2, updated_at = NOW() WHERE org_id = $1`, orgID, newOwnerID); err != nil {
+		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO organization_members (org_id, user_id, role)
-		VALUES ($1, $2, 'owner')
-		ON CONFLICT (org_id, user_id) DO UPDATE SET role = 'owner'
-	`, orgID, newOwnerID); err != nil {
-		return err
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
-	return tx.Commit(ctx)
+
+	updatedOrg, err := r.GetOrgByID(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	return &model.OrgOwnershipTransferResult{
+		Org:                updatedOrg,
+		PreviousOwnerID:    oldOwnerID,
+		PreviousOwnerRole:  previousOwnerRole,
+		NewOwnerID:         newOwnerID,
+		BucketsTransferred: bucketsTag.RowsAffected(),
+	}, nil
 }
 
 func (r *OrgRepo) CreateInvite(ctx context.Context, inv *model.OrganizationInvite) error {

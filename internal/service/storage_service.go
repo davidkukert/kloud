@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -42,21 +43,39 @@ func SkipReplication(ctx context.Context) bool {
 	return v
 }
 
+// SSECustomerParams holds validated customer-provided encryption key parameters (SSE-C).
+type SSECustomerParams struct {
+	Algorithm string
+	Key       []byte
+	KeyMD5    string // Base64-encoded 128-bit MD5 of Key
+}
+
+// WriteConditions carries optional S3 conditional write headers (If-Match / If-None-Match).
+type WriteConditions struct {
+	IfMatch     string
+	IfNoneMatch string
+}
+
 var (
-	ErrForbidden          = errors.New("forbidden")
-	ErrInvalidBucketName  = errors.New("invalid bucket name")
-	ErrInvalidInput       = errors.New("invalid input")
-	ErrInvalidTags        = errors.New("invalid tags")
-	ErrQuotaExceeded      = errors.New("quota exceeded")
-	ErrPaymentRequired    = errors.New("payment required")
-	ErrPlanLimitExceeded  = errors.New("plan limit exceeded")
-	ErrObjectLocked       = errors.New("object is locked by retention or legal hold")
-	ErrPartNotFound       = errors.New("invalid part")
-	ErrInvalidPartOrder   = errors.New("invalid part order")
-	ErrInvalidPartETag    = errors.New("invalid part etag")
-	ErrDeleteMarker       = errors.New("object is delete marker")
-	ErrBadDigest          = errors.New("content-md5 mismatch")
-	ErrSHA256Mismatch     = errors.New("x-amz-content-sha256 mismatch")
+	ErrForbidden              = errors.New("forbidden")
+	ErrInvalidBucketName      = errors.New("invalid bucket name")
+	ErrInvalidInput           = errors.New("invalid input")
+	ErrInvalidTags            = errors.New("invalid tags")
+	ErrQuotaExceeded          = errors.New("quota exceeded")
+	ErrPaymentRequired        = errors.New("payment required")
+	ErrPlanLimitExceeded      = errors.New("plan limit exceeded")
+	ErrObjectLocked           = errors.New("object is locked by retention or legal hold")
+	ErrPreconditionFailed     = errors.New("precondition failed")
+	ErrConditionNotFound      = errors.New("conditional target object does not exist")
+	ErrSSECustomerKeyRequired = errors.New("sse-c customer encryption key is required")
+	ErrSSECustomerKeyMismatch = errors.New("sse-c customer encryption key does not match")
+	ErrSSECustomerNotEncrypted = errors.New("object is not encrypted with sse-c")
+	ErrPartNotFound           = errors.New("invalid part")
+	ErrInvalidPartOrder       = errors.New("invalid part order")
+	ErrInvalidPartETag        = errors.New("invalid part etag")
+	ErrDeleteMarker           = errors.New("object is delete marker")
+	ErrBadDigest              = errors.New("content-md5 mismatch")
+	ErrSHA256Mismatch         = errors.New("x-amz-content-sha256 mismatch")
 
 	bucketNameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	ipv4Re          = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
@@ -95,9 +114,10 @@ type StorageService struct {
 	Audit       *repo.AuditRepo
 	Shares      *repo.ShareRepo
 	Replication *repo.ReplicationRepo
-	Domains     *repo.DomainRepo
-	Migrations  *repo.MigrationRepo
-	DNSResolver DNSResolver
+	Domains           *repo.DomainRepo
+	Migrations        *repo.MigrationRepo
+	WebhookDeliveries *repo.WebhookDeliveryRepo
+	DNSResolver       DNSResolver
 	Mailer      *mailer.Service
 	Metrics     *metrics.Registry
 	Events      *events.Dispatcher
@@ -518,8 +538,47 @@ func (s *StorageService) PrepareDataKey(sseAlgo string) (plainKey []byte, encKey
 	return plainKey, encKey, nil
 }
 
+// PrepareCustomerDataKey generates a random 256-bit DEK and wraps it exclusively under the customer's SSE-C key.
+func (s *StorageService) PrepareCustomerDataKey(ssec *SSECustomerParams) (plainKey []byte, wrappedKeyEnc string, err error) {
+	if ssec == nil {
+		return nil, "", ErrSSECustomerKeyRequired
+	}
+	plainKey, err = storage.GenerateDataKey()
+	if err != nil {
+		return nil, "", err
+	}
+	wrappedKeyEnc, err = storage.WrapKeyWithCustomerKey(ssec.Key, plainKey)
+	if err != nil {
+		return nil, "", err
+	}
+	return plainKey, wrappedKeyEnc, nil
+}
+
 func (s *StorageService) DecryptObjectDataKey(obj *model.ObjectVersion) ([]byte, error) {
-	if obj == nil || obj.SSEAlgorithm != model.SSEAES256 || obj.SSEKeyEnc == "" {
+	return s.DecryptObjectDataKeyWithCustomer(obj, nil)
+}
+
+func (s *StorageService) DecryptObjectDataKeyWithCustomer(obj *model.ObjectVersion, ssec *SSECustomerParams) ([]byte, error) {
+	if obj == nil {
+		return nil, nil
+	}
+	if obj.IsSSEC() {
+		if ssec == nil {
+			return nil, ErrSSECustomerKeyRequired
+		}
+		if subtle.ConstantTimeCompare([]byte(ssec.KeyMD5), []byte(obj.SSECustomerKeyMD5)) != 1 {
+			return nil, ErrSSECustomerKeyMismatch
+		}
+		raw, err := storage.UnwrapKeyWithCustomerKey(ssec.Key, obj.SSEKeyEnc)
+		if err != nil {
+			return nil, ErrSSECustomerKeyMismatch
+		}
+		return raw, nil
+	}
+	if ssec != nil {
+		return nil, ErrSSECustomerNotEncrypted
+	}
+	if obj.SSEAlgorithm != model.SSEAES256 || obj.SSEKeyEnc == "" {
 		return nil, nil
 	}
 	b64, err := s.Cipher.Decrypt(obj.SSEKeyEnc)
@@ -534,7 +593,11 @@ func (s *StorageService) DecryptObjectDataKey(obj *model.ObjectVersion) ([]byte,
 }
 
 func (s *StorageService) OpenObject(obj *model.ObjectVersion) (io.ReadSeekCloser, error) {
-	dataKey, err := s.DecryptObjectDataKey(obj)
+	return s.OpenObjectWithCustomerKey(obj, nil)
+}
+
+func (s *StorageService) OpenObjectWithCustomerKey(obj *model.ObjectVersion, ssec *SSECustomerParams) (io.ReadSeekCloser, error) {
+	dataKey, err := s.DecryptObjectDataKeyWithCustomer(obj, ssec)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +883,7 @@ func (s *StorageService) PutObjectFull(ctx context.Context, bucket *model.Bucket
 		return nil, nil, err
 	}
 	mode, until := s.ResolveDefaultRetention(bucket, retMode, retainUntil)
-	ver, wr, err := s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta, tags, sseAlgo, encKey, comp, mode, until, legalHold)
+	ver, wr, err := s.commitWrittenObject(ctx, bucket, key, wr, contentType, userMeta, tags, sseAlgo, encKey, "", comp, mode, until, legalHold, WriteConditions{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -837,26 +900,29 @@ func (s *StorageService) isSharedBlob(ctx context.Context, storageKey string) bo
 	return exists
 }
 
-func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey, comp, retMode string, retainUntil *time.Time, legalHold bool) (*model.ObjectVersion, *storage.WriteResult, error) {
+func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.Bucket, key string, wr *storage.WriteResult, contentType string, userMeta, tags map[string]string, sseAlgo, encKey, sseCustomerKeyMD5, comp, retMode string, retainUntil *time.Time, legalHold bool, conds WriteConditions) (*model.ObjectVersion, *storage.WriteResult, error) {
 	res, err := s.Objects.PutObjectVersion(ctx, repo.PutObjectParams{
-		BucketID:         bucket.ID,
-		Key:              key,
-		VersioningStatus: bucket.VersioningStatus,
-		Size:             wr.Size,
-		StoredSize:       wr.StoredSize,
-		ETag:             wr.ETag,
-		ContentType:      contentType,
-		StorageKey:       wr.StorageKey,
-		UserMetadata:     userMeta,
-		ChecksumSHA256:   wr.SHA256Hex,
-		SSEAlgorithm:     sseAlgo,
-		SSEKeyEnc:        encKey,
-		Compression:      comp,
-		RetentionMode:    retMode,
-		RetainUntil:      retainUntil,
-		LegalHold:        legalHold,
-		Tags:             tags,
-		DedupEnabled:     s.Cfg.DedupEnabled,
+		BucketID:          bucket.ID,
+		Key:               key,
+		VersioningStatus:  bucket.VersioningStatus,
+		Size:              wr.Size,
+		StoredSize:        wr.StoredSize,
+		ETag:              wr.ETag,
+		ContentType:       contentType,
+		StorageKey:        wr.StorageKey,
+		UserMetadata:      userMeta,
+		ChecksumSHA256:    wr.SHA256Hex,
+		SSEAlgorithm:      sseAlgo,
+		SSEKeyEnc:         encKey,
+		SSECustomerKeyMD5: sseCustomerKeyMD5,
+		Compression:       comp,
+		RetentionMode:     retMode,
+		RetainUntil:       retainUntil,
+		LegalHold:         legalHold,
+		Tags:              tags,
+		DedupEnabled:      s.Cfg.DedupEnabled,
+		IfMatch:           conds.IfMatch,
+		IfNoneMatch:       conds.IfNoneMatch,
 	})
 	if err != nil {
 		if !s.isSharedBlob(ctx, wr.StorageKey) {
@@ -864,6 +930,12 @@ func (s *StorageService) commitWrittenObject(ctx context.Context, bucket *model.
 		}
 		if errors.Is(err, repo.ErrObjectLocked) {
 			return nil, nil, ErrObjectLocked
+		}
+		if errors.Is(err, repo.ErrPreconditionFailed) {
+			return nil, nil, ErrPreconditionFailed
+		}
+		if errors.Is(err, repo.ErrConditionNotFound) {
+			return nil, nil, ErrConditionNotFound
 		}
 		return nil, nil, err
 	}
@@ -883,6 +955,10 @@ func (s *StorageService) CopyObject(ctx context.Context, src *model.ObjectVersio
 }
 
 func (s *StorageService) CopyObjectWithOptions(ctx context.Context, src *model.ObjectVersion, dstBucket *model.Bucket, dstKey, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.ObjectVersion, error) {
+	return s.CopyObjectAdvanced(ctx, src, nil, dstBucket, dstKey, contentType, userMeta, tags, requestedSSE, nil, WriteConditions{})
+}
+
+func (s *StorageService) CopyObjectAdvanced(ctx context.Context, src *model.ObjectVersion, srcSSEC *SSECustomerParams, dstBucket *model.Bucket, dstKey, contentType string, userMeta, tags map[string]string, requestedSSE string, dstSSEC *SSECustomerParams, conds WriteConditions) (*model.ObjectVersion, error) {
 	if src.IsDeleteMarker {
 		return nil, ErrDeleteMarker
 	}
@@ -900,23 +976,38 @@ func (s *StorageService) CopyObjectWithOptions(ctx context.Context, src *model.O
 		userMeta = src.UserMetadata
 	}
 
-	srcKey, err := s.DecryptObjectDataKey(src)
+	srcKey, err := s.DecryptObjectDataKeyWithCustomer(src, srcSSEC)
 	if err != nil {
 		return nil, err
 	}
-	sseAlgo := s.ResolveSSEAlgorithm(dstBucket, requestedSSE)
+	var (
+		sseAlgo      string
+		dstKeyPlain  []byte
+		dstKeyEnc    string
+		dstKeyMD5    string
+	)
+	if dstSSEC != nil {
+		sseAlgo = model.SSEC
+		dstKeyMD5 = dstSSEC.KeyMD5
+		dstKeyPlain, dstKeyEnc, err = s.PrepareCustomerDataKey(dstSSEC)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sseAlgo = s.ResolveSSEAlgorithm(dstBucket, requestedSSE)
+		dstKeyPlain, dstKeyEnc, err = s.PrepareDataKey(sseAlgo)
+		if err != nil {
+			return nil, err
+		}
+	}
 	dstComp := s.ResolveCompression(dstBucket, contentType, dstKey)
-	dstKeyPlain, dstKeyEnc, err := s.PrepareDataKey(sseAlgo)
-	if err != nil {
-		return nil, err
-	}
 
 	wr, err := s.Store.CopyAdvanced(src.StorageKey, srcKey, src.Size, src.Compression, dstKeyPlain, dstComp)
 	if err != nil {
 		return nil, err
 	}
 	mode, until := s.ResolveDefaultRetention(dstBucket, "", nil)
-	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta, tags, sseAlgo, dstKeyEnc, dstComp, mode, until, false)
+	ver, _, err := s.commitWrittenObject(ctx, dstBucket, dstKey, wr, contentType, userMeta, tags, sseAlgo, dstKeyEnc, dstKeyMD5, dstComp, mode, until, false, conds)
 	if err != nil {
 		return nil, err
 	}
@@ -992,10 +1083,14 @@ func (s *StorageService) ForceDeleteBucket(ctx context.Context, bucket *model.Bu
 }
 
 func (s *StorageService) InitMultipart(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta map[string]string) (*model.MultipartUpload, error) {
-	return s.InitMultipartWithOptions(ctx, bucket, key, initiatorID, contentType, userMeta, nil, "")
+	return s.InitMultipartAdvanced(ctx, bucket, key, initiatorID, contentType, userMeta, nil, "", nil)
 }
 
 func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta, tags map[string]string, requestedSSE string) (*model.MultipartUpload, error) {
+	return s.InitMultipartAdvanced(ctx, bucket, key, initiatorID, contentType, userMeta, tags, requestedSSE, nil)
+}
+
+func (s *StorageService) InitMultipartAdvanced(ctx context.Context, bucket *model.Bucket, key string, initiatorID uuid.UUID, contentType string, userMeta, tags map[string]string, requestedSSE string, ssec *SSECustomerParams) (*model.MultipartUpload, error) {
 	if err := ValidateTags(tags); err != nil {
 		return nil, err
 	}
@@ -1003,16 +1098,35 @@ func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *m
 	if err != nil {
 		return nil, err
 	}
+	sseAlgo := s.ResolveSSEAlgorithm(bucket, requestedSSE)
+	var sseKeyMD5, sseKeyEnc, sseTempKeyEnc string
+	if ssec != nil {
+		sseAlgo = model.SSEC
+		sseKeyMD5 = ssec.KeyMD5
+		plainDEK, wrapped, kerr := s.PrepareCustomerDataKey(ssec)
+		if kerr != nil {
+			return nil, kerr
+		}
+		tmpEnc, terr := s.Cipher.Encrypt(base64.StdEncoding.EncodeToString(plainDEK))
+		if terr != nil {
+			return nil, fmt.Errorf("encrypt temp multipart key: %w", terr)
+		}
+		sseKeyEnc = wrapped
+		sseTempKeyEnc = tmpEnc
+	}
 	m := &model.MultipartUpload{
-		UploadID:     uid,
-		BucketID:     bucket.ID,
-		Key:          key,
-		InitiatorID:  initiatorID,
-		ContentType:  contentType,
-		UserMetadata: userMeta,
-		SSEAlgorithm: s.ResolveSSEAlgorithm(bucket, requestedSSE),
-		Compression:  s.ResolveCompression(bucket, contentType, key),
-		Tags:         tags,
+		UploadID:          uid,
+		BucketID:          bucket.ID,
+		Key:               key,
+		InitiatorID:       initiatorID,
+		ContentType:       contentType,
+		UserMetadata:      userMeta,
+		SSEAlgorithm:      sseAlgo,
+		SSECustomerKeyMD5: sseKeyMD5,
+		SSEKeyEnc:         sseKeyEnc,
+		SSETempKeyEnc:     sseTempKeyEnc,
+		Compression:       s.ResolveCompression(bucket, contentType, key),
+		Tags:              tags,
 	}
 	if err := s.Multipart.CreateMultipartUpload(ctx, m); err != nil {
 		return nil, err
@@ -1021,17 +1135,38 @@ func (s *StorageService) InitMultipartWithOptions(ctx context.Context, bucket *m
 }
 
 func (s *StorageService) UploadPart(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader) (*model.MultipartPart, error) {
-	return s.UploadPartWithChecksum(ctx, bucket, key, uploadID, partNumber, r, "", "")
+	return s.UploadPartAdvanced(ctx, bucket, key, uploadID, partNumber, r, "", "", nil)
 }
 
 func (s *StorageService) UploadPartWithChecksum(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader, contentMD5, contentSHA256 string) (*model.MultipartPart, error) {
+	return s.UploadPartAdvanced(ctx, bucket, key, uploadID, partNumber, r, contentMD5, contentSHA256, nil)
+}
+
+func (s *StorageService) UploadPartAdvanced(ctx context.Context, bucket *model.Bucket, key, uploadID string, partNumber int, r io.Reader, contentMD5, contentSHA256 string, ssec *SSECustomerParams) (*model.MultipartPart, error) {
 	if partNumber < 1 || partNumber > 10000 {
 		return nil, ErrInvalidInput
 	}
-	if _, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID); err != nil {
+	upload, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID)
+	if err != nil {
 		return nil, err
 	}
-	wr, err := s.Store.PutPart(uploadID, partNumber, r, s.Cfg.MaxUploadSize)
+	var partKey []byte
+	if upload.IsSSEC() {
+		if ssec == nil {
+			return nil, ErrSSECustomerKeyRequired
+		}
+		if subtle.ConstantTimeCompare([]byte(ssec.KeyMD5), []byte(upload.SSECustomerKeyMD5)) != 1 {
+			return nil, ErrSSECustomerKeyMismatch
+		}
+		partKey, err = storage.UnwrapKeyWithCustomerKey(ssec.Key, upload.SSEKeyEnc)
+		if err != nil {
+			return nil, ErrSSECustomerKeyMismatch
+		}
+	} else if ssec != nil {
+		return nil, ErrSSECustomerNotEncrypted
+	}
+
+	wr, err := s.Store.PutPartAdvanced(uploadID, partNumber, r, s.Cfg.MaxUploadSize, partKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1093,12 +1228,58 @@ type CompletedPartRef struct {
 }
 
 func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bucket, key, uploadID string, requested []CompletedPartRef) (*model.ObjectVersion, error) {
+	return s.CompleteMultipartAdvanced(ctx, bucket, key, uploadID, requested, nil, WriteConditions{})
+}
+
+func (s *StorageService) CompleteMultipartAdvanced(ctx context.Context, bucket *model.Bucket, key, uploadID string, requested []CompletedPartRef, ssec *SSECustomerParams, conds WriteConditions) (*model.ObjectVersion, error) {
 	upload, err := s.Multipart.GetMultipartUpload(ctx, bucket.ID, key, uploadID)
 	if err != nil {
 		return nil, err
 	}
 	if len(requested) == 0 {
 		return nil, ErrPartNotFound
+	}
+
+	var (
+		partKey   []byte
+		dataKey   []byte
+		encKey    string
+		sseKeyMD5 string
+	)
+	if upload.IsSSEC() {
+		sseKeyMD5 = upload.SSECustomerKeyMD5
+		encKey = upload.SSEKeyEnc
+		if ssec != nil {
+			if subtle.ConstantTimeCompare([]byte(ssec.KeyMD5), []byte(upload.SSECustomerKeyMD5)) != 1 {
+				return nil, ErrSSECustomerKeyMismatch
+			}
+			dataKey, err = storage.UnwrapKeyWithCustomerKey(ssec.Key, upload.SSEKeyEnc)
+			if err != nil {
+				return nil, ErrSSECustomerKeyMismatch
+			}
+		} else {
+			if upload.SSETempKeyEnc == "" {
+				return nil, ErrSSECustomerKeyRequired
+			}
+			b64, derr := s.Cipher.Decrypt(upload.SSETempKeyEnc)
+			if derr != nil {
+				return nil, fmt.Errorf("decrypt temp multipart key: %w", derr)
+			}
+			raw, decErr := base64.StdEncoding.DecodeString(b64)
+			if decErr != nil || len(raw) != 32 {
+				return nil, errors.New("corrupt temp multipart key")
+			}
+			dataKey = raw
+		}
+		partKey = dataKey
+	} else {
+		if ssec != nil {
+			return nil, ErrSSECustomerNotEncrypted
+		}
+		dataKey, encKey, err = s.PrepareDataKey(upload.SSEAlgorithm)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	storedParts, err := s.Multipart.ListMultipartParts(ctx, uploadID)
@@ -1139,16 +1320,12 @@ func (s *StorageService) CompleteMultipart(ctx context.Context, bucket *model.Bu
 		return nil, err
 	}
 
-	dataKey, encKey, err := s.PrepareDataKey(upload.SSEAlgorithm)
-	if err != nil {
-		return nil, err
-	}
-	wr, err := s.Store.AssemblePartsAdvanced(uploadID, sources, dataKey, upload.Compression)
+	wr, err := s.Store.AssemblePartsWithPartKey(uploadID, sources, partKey, dataKey, upload.Compression)
 	if err != nil {
 		return nil, err
 	}
 	mode, until := s.ResolveDefaultRetention(bucket, "", nil)
-	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata, upload.Tags, upload.SSEAlgorithm, encKey, upload.Compression, mode, until, false)
+	ver, _, err := s.commitWrittenObject(ctx, bucket, key, wr, upload.ContentType, upload.UserMetadata, upload.Tags, upload.SSEAlgorithm, encKey, sseKeyMD5, upload.Compression, mode, until, false, conds)
 	if err != nil {
 		return nil, err
 	}
@@ -1243,7 +1420,10 @@ func (s *StorageService) RotateMasterKey(ctx context.Context, oldCipher, newCiph
 	if err := rotateTable("access_keys", `SELECT id::text, secret_key_enc FROM access_keys WHERE secret_key_enc <> ''`, `UPDATE access_keys SET secret_key_enc = $2 WHERE id = $1::uuid`); err != nil {
 		return nil, err
 	}
-	if err := rotateTable("objects_sse", `SELECT id::text, sse_key_enc FROM objects WHERE sse_key_enc <> ''`, `UPDATE objects SET sse_key_enc = $2 WHERE id = $1::uuid`); err != nil {
+	if err := rotateTable("objects_sse", `SELECT id::text, sse_key_enc FROM objects WHERE sse_algorithm = 'AES256' AND sse_key_enc <> ''`, `UPDATE objects SET sse_key_enc = $2 WHERE id = $1::uuid`); err != nil {
+		return nil, err
+	}
+	if err := rotateTable("multipart_ssec_temp", `SELECT upload_id, sse_temp_key_enc FROM multipart_uploads WHERE sse_temp_key_enc <> ''`, `UPDATE multipart_uploads SET sse_temp_key_enc = $2 WHERE upload_id = $1`); err != nil {
 		return nil, err
 	}
 	if err := rotateTable("users_totp", `SELECT id::text, totp_secret_enc FROM users WHERE totp_secret_enc <> ''`, `UPDATE users SET totp_secret_enc = $2 WHERE id = $1::uuid`); err != nil {

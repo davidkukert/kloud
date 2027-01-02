@@ -1009,6 +1009,65 @@ func (s *Server) handleAdminBillingDeleteWebhook(w http.ResponseWriter, r *http.
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleAdminBillingListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	if s.svc.WebhookDeliveries == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "histórico de entregas indisponível")
+		return
+	}
+	filter, err := parseWebhookDeliveryFilter(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	filter.Kind = model.WebhookKindBilling
+
+	deliveries, err := s.svc.WebhookDeliveries.ListDeliveries(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao listar entregas de webhook")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deliveries": deliveries})
+}
+
+func (s *Server) handleAdminBillingRetryWebhookDelivery(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureBillingReady(w) {
+		return
+	}
+	if s.svc.WebhookDeliveries == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "histórico de entregas indisponível")
+		return
+	}
+	deliveryID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "id de entrega inválido")
+		return
+	}
+	orig, err := s.svc.WebhookDeliveries.GetDeliveryByID(r.Context(), deliveryID)
+	if errors.Is(err, repo.ErrNotFound) || (err == nil && orig.Kind != model.WebhookKindBilling) {
+		writeJSONError(w, http.StatusNotFound, "entrega de webhook não encontrada")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar entrega de webhook")
+		return
+	}
+
+	result, err := s.billing.RetryWebhookDelivery(r.Context(), orig)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeJSONError(w, http.StatusBadRequest, "webhook de cobrança não encontrado na configuração atual")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao reenviar webhook de cobrança")
+		return
+	}
+	s.recordConsoleAudit(r, "RetryBillingWebhook", "", orig.ID.String(), http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"delivery": result})
+}
+
 func maxInt64(v, floor int64) int64 {
 	if v < floor {
 		return floor

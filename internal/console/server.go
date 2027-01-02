@@ -223,6 +223,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/orgs/{id}", s.requireAuth(s.handleGetOrg))
 	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}", s.requireAuth(s.handleUpdateOrg))
 	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}", s.requireAuth(s.handleDeleteOrg))
+	s.mux.HandleFunc("POST /api/v1/orgs/{id}/transfer-ownership", s.requireAuth(s.handleTransferOrgOwnership))
 	s.mux.HandleFunc("POST /api/v1/orgs/{id}/members", s.requireAuth(s.handleAddOrgMember))
 	s.mux.HandleFunc("PATCH /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleUpdateOrgMemberRole))
 	s.mux.HandleFunc("DELETE /api/v1/orgs/{id}/members/{userId}", s.requireAuth(s.handleRemoveOrgMember))
@@ -267,6 +268,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/buckets/{name}/domains/{id}", s.requireAuth(s.handleDeleteBucketDomain))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/webhooks", s.requireAuth(s.handleGetBucketWebhooks))
 	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/webhooks", s.requireAuth(s.handlePutBucketWebhooks))
+	s.mux.HandleFunc("GET /api/v1/buckets/{name}/webhooks/deliveries", s.requireAuth(s.handleListBucketWebhookDeliveries))
+	s.mux.HandleFunc("POST /api/v1/buckets/{name}/webhooks/deliveries/{id}/retry", s.requireAuth(s.handleRetryBucketWebhookDelivery))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/object-lock", s.requireAuth(s.handleGetBucketObjectLock))
 	s.mux.HandleFunc("PUT /api/v1/buckets/{name}/object-lock", s.requireAuth(s.handlePutBucketObjectLock))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/replication", s.requireAuth(s.handleListBucketReplication))
@@ -275,6 +278,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/replication/{id}/sync", s.requireAuth(s.handleSyncBucketReplication))
 
 	// Objects & Batch Ops
+	s.mux.HandleFunc("GET /api/v1/objects/search", s.requireAuth(s.handleSearchObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects", s.requireAuth(s.handleListObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/versions", s.requireAuth(s.handleListVersions))
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/upload", s.requireAuth(s.handleUploadObject))
@@ -346,6 +350,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/admin/billing/webhooks", s.requireAdmin(s.handleAdminBillingCreateWebhook))
 	s.mux.HandleFunc("PATCH /api/v1/admin/billing/webhooks/{id}", s.requireAdmin(s.handleAdminBillingUpdateWebhook))
 	s.mux.HandleFunc("DELETE /api/v1/admin/billing/webhooks/{id}", s.requireAdmin(s.handleAdminBillingDeleteWebhook))
+	s.mux.HandleFunc("GET /api/v1/admin/billing/webhooks/deliveries", s.requireAdmin(s.handleAdminBillingListWebhookDeliveries))
+	s.mux.HandleFunc("POST /api/v1/admin/billing/webhooks/deliveries/{id}/retry", s.requireAdmin(s.handleAdminBillingRetryWebhookDelivery))
 	s.mux.HandleFunc("GET /api/v1/admin/system/health", s.requireAdmin(s.handleSystemHealth))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/lifecycle", s.requireAdmin(s.handleRunLifecycle))
 	s.mux.HandleFunc("POST /api/v1/admin/maintenance/gc", s.requireAdmin(s.handleRunGC))

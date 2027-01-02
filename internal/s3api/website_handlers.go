@@ -183,6 +183,10 @@ func ServeStaticWebsite(svc *service.StorageService, w http.ResponseWriter, r *h
 }
 
 func streamWebsiteObject(svc *service.StorageService, bucket *model.Bucket, w http.ResponseWriter, r *http.Request, obj *model.ObjectVersion, status int) {
+	if obj.IsSSEC() {
+		http.Error(w, "object encrypted with SSE-C cannot be served without customer key", http.StatusBadRequest)
+		return
+	}
 	w.Header().Set("Content-Type", obj.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("ETag", model.QuotedETag(obj.ETag))

@@ -56,6 +56,78 @@ export function openCreateOrgModal({ onCreated, openModal, closeModal }) {
   });
 }
 
+export function openTransferOwnershipModal({ org, members, onTransferred, openModal, closeModal }) {
+  const candidates = (members || []).filter((m) => m.user_id !== org.owner_user_id && m.is_active !== false);
+  const bucketCount = org.bucket_count || 0;
+  openModal(
+    'Transferir propriedade da organização',
+    `<form id="transfer-org-form" class="form-stack">
+      <div id="transfer-org-err" class="inline-alert inline-alert-danger hidden"></div>
+      <div class="inline-alert inline-alert-warning">
+        Esta ação transfere atomicamente a titularidade principal de <strong>${escapeHtml(org.name)}</strong>, a propriedade de <strong>${bucketCount} bucket(s)</strong> da organização e o vínculo da conta de cobrança.
+      </div>
+      <label class="field">
+        <span class="field-label">Novo proprietário principal</span>
+        <select id="transfer-org-target" class="input" required>
+          ${candidates.map((m) =>
+            `<option value="${escapeHtml(m.user_id)}">${escapeHtml(m.username)} (${escapeHtml(m.email)}) — ${escapeHtml(ROLE_LABELS[m.role] || m.role)}</option>`
+          ).join('')}
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Papel do proprietário anterior após a transferência</span>
+        <select id="transfer-org-prev-role" class="input">
+          <option value="admin" selected>Admin</option>
+          <option value="owner">Proprietário (co-owner)</option>
+          <option value="developer">Desenvolvedor</option>
+          <option value="billing">Financeiro</option>
+          <option value="viewer">Leitura</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Digite <code>${escapeHtml(org.slug)}</code> para confirmar</span>
+        <input id="transfer-org-confirm" type="text" class="input" placeholder="${escapeHtml(org.slug)}" autocomplete="off" required />
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="transfer-org-cancel">Cancelar</button>
+        <button type="submit" class="btn btn-danger" id="transfer-org-submit">Confirmar transferência</button>
+      </div>
+    </form>`
+  );
+  document.getElementById('transfer-org-cancel')?.addEventListener('click', closeModal);
+  document.getElementById('transfer-org-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('transfer-org-err');
+    errEl.classList.add('hidden');
+    const confirmVal = document.getElementById('transfer-org-confirm').value.trim();
+    if (confirmVal !== org.slug) {
+      errEl.textContent = `Digite exatamente "${org.slug}" para confirmar a transferência.`;
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const newOwnerUserId = document.getElementById('transfer-org-target').value;
+    const previousOwnerRole = document.getElementById('transfer-org-prev-role').value;
+    const submitBtn = document.getElementById('transfer-org-submit');
+    submitBtn.disabled = true;
+    try {
+      const res = await apiRequest(`/api/v1/orgs/${encodeURIComponent(org.id)}/transfer-ownership`, {
+        method: 'POST',
+        body: {
+          new_owner_user_id: newOwnerUserId,
+          previous_owner_role: previousOwnerRole,
+        },
+      });
+      closeModal();
+      showToast(`Propriedade transferida (${res.buckets_transferred || 0} bucket(s) atualizados)`);
+      if (onTransferred) await onTransferred(res);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+      submitBtn.disabled = false;
+    }
+  });
+}
+
 export async function renderOrgView(container, ctx, lastInvite = null) {
   const { state, refreshOrgs, setActiveOrg, openModal, closeModal } = ctx;
   const activeId = state.activeOrgId || state.user?.id;
@@ -79,6 +151,9 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
   const isPlatformAdmin = state.user?.role === 'admin';
   const canManageMembers = !org.is_personal && (isPlatformAdmin || org.role === 'owner' || org.role === 'admin');
   const canManageOrg = isPlatformAdmin || org.role === 'owner';
+  const canTransferOwnership = !org.is_personal && (isPlatformAdmin || (org.owner_user_id === state.user?.id && org.role === 'owner'));
+  const primaryOwner = members.find((m) => m.user_id === org.owner_user_id);
+  const transferCandidates = members.filter((m) => m.user_id !== org.owner_user_id && m.is_active !== false);
 
   container.innerHTML = `
     <div class="page-head">
@@ -144,13 +219,22 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
             </tr>
           </thead>
           <tbody>
-            ${members.map((m) => `
+            ${members.map((m) => {
+              const isPrimaryOwner = !org.is_personal && m.user_id === org.owner_user_id;
+              const isInactive = m.is_active === false;
+              const primaryLockTitle = 'Transfira a propriedade principal antes de alterar ou sair';
+              return `
               <tr>
-                <td><strong>${escapeHtml(m.username)}</strong>${m.user_id === state.user.id ? ' <span class="badge badge-neutral">você</span>' : ''}</td>
+                <td>
+                  <strong>${escapeHtml(m.username)}</strong>
+                  ${m.user_id === state.user.id ? ' <span class="badge badge-neutral">você</span>' : ''}
+                  ${isPrimaryOwner ? ' <span class="badge badge-accent">Principal</span>' : ''}
+                  ${isInactive ? ' <span class="badge badge-danger">Inativo</span>' : ''}
+                </td>
                 <td class="mono-subtle">${escapeHtml(m.email)}</td>
                 <td>
                   ${canManageMembers ? `
-                    <select class="input input-sm org-member-role" data-uid="${escapeHtml(m.user_id)}" style="max-width:155px;">
+                    <select class="input input-sm org-member-role" data-uid="${escapeHtml(m.user_id)}" style="max-width:155px;" ${isPrimaryOwner ? `disabled title="${primaryLockTitle}"` : ''}>
                       ${['owner', 'admin', 'developer', 'billing', 'viewer'].map((r) =>
                         `<option value="${r}" ${m.role === r ? 'selected' : ''}>${escapeHtml(ROLE_LABELS[r])}</option>`
                       ).join('')}
@@ -160,13 +244,13 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
                 <td class="mono-subtle">${formatDate(m.joined_at)}</td>
                 <td style="text-align:right;">
                   ${(!org.is_personal && (canManageMembers || m.user_id === state.user.id)) ? `
-                    <button type="button" class="btn btn-secondary btn-sm org-member-remove" data-uid="${escapeHtml(m.user_id)}" data-self="${m.user_id === state.user.id ? '1' : '0'}">
+                    <button type="button" class="btn btn-secondary btn-sm org-member-remove" data-uid="${escapeHtml(m.user_id)}" data-self="${m.user_id === state.user.id ? '1' : '0'}" ${isPrimaryOwner ? `disabled title="${primaryLockTitle}"` : ''}>
                       ${m.user_id === state.user.id ? 'Sair' : 'Remover'}
                     </button>
                   ` : '—'}
                 </td>
-              </tr>
-            `).join('')}
+              </tr>`;
+            }).join('')}
           </tbody>
         </table>
       </div>
@@ -233,6 +317,29 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
         ` : `<p class="field-hint" style="margin:0;">Nenhum convite pendente.</p>`}
       </section>
     ` : ''}
+
+    ${canTransferOwnership ? `
+      <section class="panel" style="margin-top:18px;">
+        <div class="panel-head"><h2 class="panel-title">Propriedade da organização</h2></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:240px;">
+            <p style="margin:0 0 6px;">
+              Proprietário principal atual:
+              <strong>${escapeHtml(primaryOwner ? primaryOwner.username : org.owner_user_id)}</strong>
+              ${primaryOwner?.email ? `<span class="mono-subtle">(${escapeHtml(primaryOwner.email)})</span>` : ''}
+            </p>
+            <p class="field-hint" style="margin:0;">
+              A transferência atualiza atomicamente a titularidade da organização, <strong>${org.bucket_count || 0} bucket(s)</strong> e o vínculo da conta de cobrança.
+            </p>
+          </div>
+          ${transferCandidates.length > 0 ? `
+            <button id="org-transfer-btn" type="button" class="btn btn-danger">Transferir propriedade...</button>
+          ` : `
+            <p class="field-hint" style="margin:0;">Adicione ou convide outro membro ativo antes de transferir a propriedade.</p>
+          `}
+        </div>
+      </section>
+    ` : ''}
   `;
 
   document.getElementById('org-new-btn')?.addEventListener('click', () => {
@@ -242,6 +349,19 @@ export async function renderOrgView(container, ctx, lastInvite = null) {
       onCreated: async (created) => {
         await refreshOrgs();
         await setActiveOrg(created.id);
+      },
+    });
+  });
+
+  document.getElementById('org-transfer-btn')?.addEventListener('click', () => {
+    openTransferOwnershipModal({
+      org,
+      members,
+      openModal,
+      closeModal,
+      onTransferred: async () => {
+        await refreshOrgs();
+        await renderOrgView(container, ctx);
       },
     });
   });

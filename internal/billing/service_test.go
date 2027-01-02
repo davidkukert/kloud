@@ -38,7 +38,7 @@ func setupBillingTest(t *testing.T) (*Service, *repo.UserRepo, *repo.BucketRepo,
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate db: %v", err)
 	}
-	_, _ = pool.Exec(ctx, `TRUNCATE bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
+	_, _ = pool.Exec(ctx, `TRUNCATE webhook_deliveries, bucket_migrations, payment_transactions, organization_invites, organization_members, organizations, auth_tokens, billing_credit_ledger, billing_invoices, billing_webhooks, usage_daily, billing_accounts, billing_plans, audit_logs, share_links, replication_rules, multipart_parts, multipart_uploads, objects, buckets, access_keys, sessions, users RESTART IDENTITY CASCADE`)
 
 	cipher, err := crypto.NewCipher("test-billing-encryption-key")
 	if err != nil {
@@ -356,11 +356,11 @@ func TestBillingRound3Regressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateInvoiceForUser team: %v", err)
 	}
-	if err := orgRepo.RemoveMember(ctx, team.ID, founder.ID); err != nil {
-		t.Fatalf("remove founder from team: %v", err)
-	}
 	if _, err := userRepo.Pool().Exec(ctx, `UPDATE organizations SET owner_user_id = $2 WHERE id = $1`, team.ID, successor.ID); err != nil {
 		t.Fatalf("transfer org owner_user_id: %v", err)
+	}
+	if err := orgRepo.RemoveMember(ctx, team.ID, founder.ID); err != nil {
+		t.Fatalf("remove founder from team: %v", err)
 	}
 	if _, err := userRepo.Pool().Exec(ctx, `UPDATE buckets SET owner_id = $2 WHERE id = $1`, teamBkt.ID, successor.ID); err != nil {
 		t.Fatalf("transfer bucket owner_id: %v", err)
