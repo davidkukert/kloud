@@ -1202,6 +1202,161 @@ func (r *ObjectRepo) ListReferencedStorageKeys(ctx context.Context) (map[string]
 	return refs, rows.Err()
 }
 
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+// SearchObjectsGlobal searches latest non-deleted objects across the caller-authorized buckets with optional key, tag, MIME, size, and storage filters.
+func (r *ObjectRepo) SearchObjectsGlobal(ctx context.Context, f model.ObjectSearchFilter) (*model.ObjectSearchResult, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if len(f.BucketIDs) == 0 {
+		return &model.ObjectSearchResult{
+			Items:  make([]model.ObjectSearchItem, 0),
+			Total:  0,
+			Limit:  limit,
+			Offset: offset,
+		}, nil
+	}
+
+	conds := []string{
+		"o.bucket_id = ANY($1)",
+		"o.is_latest = true",
+		"o.is_delete_marker = false",
+	}
+	args := []any{f.BucketIDs}
+	argIdx := 2
+
+	if q := strings.TrimSpace(f.Query); q != "" {
+		conds = append(conds, fmt.Sprintf(`o.object_key ILIKE $%d ESCAPE '\'`, argIdx))
+		args = append(args, "%"+escapeLikePattern(q)+"%")
+		argIdx++
+	}
+	if p := strings.TrimSpace(f.Prefix); p != "" {
+		conds = append(conds, fmt.Sprintf(`o.object_key LIKE $%d ESCAPE '\'`, argIdx))
+		args = append(args, escapeLikePattern(p)+"%")
+		argIdx++
+	}
+	if ct := strings.TrimSpace(f.ContentType); ct != "" {
+		conds = append(conds, fmt.Sprintf(`o.content_type ILIKE $%d ESCAPE '\'`, argIdx))
+		args = append(args, "%"+escapeLikePattern(ct)+"%")
+		argIdx++
+	}
+	for _, tk := range f.TagKeys {
+		tk = strings.TrimSpace(tk)
+		if tk == "" {
+			continue
+		}
+		conds = append(conds, fmt.Sprintf(`o.tags ? $%d`, argIdx))
+		args = append(args, tk)
+		argIdx++
+	}
+	if len(f.Tags) > 0 {
+		rawTags, err := json.Marshal(f.Tags)
+		if err != nil {
+			return nil, fmt.Errorf("marshal tag filter: %w", err)
+		}
+		conds = append(conds, fmt.Sprintf(`o.tags @> $%d::jsonb`, argIdx))
+		args = append(args, string(rawTags))
+		argIdx++
+	}
+	if f.MinSize != nil {
+		conds = append(conds, fmt.Sprintf(`o.size >= $%d`, argIdx))
+		args = append(args, *f.MinSize)
+		argIdx++
+	}
+	if f.MaxSize != nil {
+		conds = append(conds, fmt.Sprintf(`o.size <= $%d`, argIdx))
+		args = append(args, *f.MaxSize)
+		argIdx++
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Compression)) {
+	case model.CompressionZstd:
+		conds = append(conds, `o.compression = 'zstd'`)
+	case "none":
+		conds = append(conds, `o.compression = ''`)
+	}
+	switch strings.ToUpper(strings.TrimSpace(f.SSE)) {
+	case model.SSEAES256:
+		conds = append(conds, `o.sse_algorithm = 'AES256'`)
+	case "NONE":
+		conds = append(conds, `o.sse_algorithm = ''`)
+	}
+
+	whereClause := " WHERE " + strings.Join(conds, " AND ")
+
+	var total int64
+	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM objects o`+whereClause, args...).Scan(&total); err != nil {
+		return nil, err
+	}
+
+	orderBy := "o.created_at DESC, o.id DESC"
+	switch strings.ToLower(strings.TrimSpace(f.SortBy)) {
+	case "oldest":
+		orderBy = "o.created_at ASC, o.id ASC"
+	case "largest":
+		orderBy = "o.size DESC, o.created_at DESC, o.id DESC"
+	case "smallest":
+		orderBy = "o.size ASC, o.created_at DESC, o.id DESC"
+	case "key":
+		orderBy = `o.object_key COLLATE "C" ASC, b.name ASC`
+	}
+
+	query := fmt.Sprintf(`
+		SELECT o.bucket_id, b.name, o.object_key, o.version_id, o.size, o.stored_size,
+		       o.etag, o.content_type, o.sse_algorithm, o.compression, o.legal_hold, o.tags, o.created_at
+		FROM objects o
+		JOIN buckets b ON b.id = o.bucket_id
+		%s
+		ORDER BY %s
+		LIMIT $%d OFFSET $%d
+	`, whereClause, orderBy, argIdx, argIdx+1)
+	queryArgs := append(append([]any{}, args...), limit, offset)
+
+	rows, err := r.pool.Query(ctx, query, queryArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.ObjectSearchItem, 0)
+	for rows.Next() {
+		var it model.ObjectSearchItem
+		var tagsJSON []byte
+		if err := rows.Scan(
+			&it.BucketID, &it.BucketName, &it.Key, &it.VersionID, &it.Size, &it.StoredSize,
+			&it.ETag, &it.ContentType, &it.SSEAlgorithm, &it.Compression, &it.LegalHold, &tagsJSON, &it.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(tagsJSON) > 0 {
+			_ = json.Unmarshal(tagsJSON, &it.Tags)
+		}
+		if it.Tags == nil {
+			it.Tags = map[string]string{}
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &model.ObjectSearchResult{
+		Items:  items,
+		Total:  total,
+		Limit:  limit,
+		Offset: offset,
+	}, nil
+}
+
 func scanObjects(rows pgx.Rows) ([]model.ObjectVersion, error) {
 	out := make([]model.ObjectVersion, 0)
 	for rows.Next() {

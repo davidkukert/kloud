@@ -1466,3 +1466,169 @@ func (s *Server) handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "aborted"})
 }
+
+func (s *Server) handleSearchObjects(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+
+	var (
+		buckets []model.Bucket
+		err     error
+	)
+	if rawOrg := strings.TrimSpace(r.Header.Get("X-Kloud-Org")); rawOrg != "" {
+		orgID, role, orgErr := s.resolveActiveOrg(r)
+		if orgErr != nil {
+			writeJSONError(w, http.StatusForbidden, "acesso negado a esta organização")
+			return
+		}
+		if !model.OrgRoleCanReadBuckets(role) {
+			writeJSON(w, http.StatusOK, model.ObjectSearchResult{Items: []model.ObjectSearchItem{}, Total: 0, Limit: 50, Offset: 0})
+			return
+		}
+		buckets, err = s.svc.Buckets.ListBucketsByOrg(r.Context(), orgID)
+	} else if user.Role == model.RoleAdmin {
+		buckets, err = s.svc.Buckets.ListBuckets(r.Context(), nil)
+	} else {
+		buckets, err = s.svc.Buckets.ListBucketsForUser(r.Context(), user.ID)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao carregar buckets autorizados")
+		return
+	}
+
+	q := r.URL.Query()
+	filter := model.ObjectSearchFilter{
+		Query:       strings.TrimSpace(q.Get("q")),
+		Prefix:      strings.TrimPrefix(strings.TrimSpace(q.Get("prefix")), "/"),
+		ContentType: strings.TrimSpace(q.Get("content_type")),
+		Tags:        map[string]string{},
+		Limit:       50,
+		Offset:      0,
+	}
+
+	if rawBucket := strings.TrimSpace(q.Get("bucket")); rawBucket != "" {
+		var matchedID *uuid.UUID
+		for i := range buckets {
+			if buckets[i].Name == rawBucket {
+				idCopy := buckets[i].ID
+				matchedID = &idCopy
+				break
+			}
+		}
+		if matchedID == nil {
+			if _, bErr := s.svc.Buckets.GetBucketByName(r.Context(), rawBucket); errors.Is(bErr, repo.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "bucket não encontrado")
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "acesso negado a este bucket")
+			return
+		}
+		filter.BucketIDs = []uuid.UUID{*matchedID}
+	} else {
+		filter.BucketIDs = make([]uuid.UUID, 0, len(buckets))
+		for i := range buckets {
+			filter.BucketIDs = append(filter.BucketIDs, buckets[i].ID)
+		}
+	}
+
+	// Parse repeatable ?tag=k=v or ?tag=k plus optional ?tag_key=&tag_value=
+	tagCount := 0
+	for _, rawTag := range q["tag"] {
+		for _, part := range strings.Split(rawTag, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			tagCount++
+			if tagCount > 10 {
+				writeJSONError(w, http.StatusBadRequest, "máximo de 10 filtros de tag por busca")
+				return
+			}
+			if k, v, hasEq := strings.Cut(part, "="); hasEq {
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				if k == "" {
+					writeJSONError(w, http.StatusBadRequest, "filtro de tag inválido")
+					return
+				}
+				filter.Tags[k] = v
+			} else {
+				filter.TagKeys = append(filter.TagKeys, part)
+			}
+		}
+	}
+	if tk := strings.TrimSpace(q.Get("tag_key")); tk != "" {
+		if tv := strings.TrimSpace(q.Get("tag_value")); tv != "" {
+			filter.Tags[tk] = tv
+		} else {
+			filter.TagKeys = append(filter.TagKeys, tk)
+		}
+	}
+
+	if raw := strings.TrimSpace(q.Get("min_size")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "min_size inválido")
+			return
+		}
+		filter.MinSize = &v
+	}
+	if raw := strings.TrimSpace(q.Get("max_size")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "max_size inválido")
+			return
+		}
+		filter.MaxSize = &v
+	}
+	if filter.MinSize != nil && filter.MaxSize != nil && *filter.MinSize > *filter.MaxSize {
+		writeJSONError(w, http.StatusBadRequest, "min_size não pode ser maior que max_size")
+		return
+	}
+
+	if comp := strings.ToLower(strings.TrimSpace(q.Get("compression"))); comp != "" {
+		if comp != model.CompressionZstd && comp != "none" {
+			writeJSONError(w, http.StatusBadRequest, "compression inválido; use zstd ou none")
+			return
+		}
+		filter.Compression = comp
+	}
+	if sse := strings.ToUpper(strings.TrimSpace(q.Get("sse"))); sse != "" {
+		if sse != model.SSEAES256 && sse != "NONE" {
+			writeJSONError(w, http.StatusBadRequest, "sse inválido; use AES256 ou none")
+			return
+		}
+		filter.SSE = sse
+	}
+	if sortBy := strings.ToLower(strings.TrimSpace(q.Get("sort"))); sortBy != "" {
+		switch sortBy {
+		case "newest", "oldest", "largest", "smallest", "key":
+			filter.SortBy = sortBy
+		default:
+			writeJSONError(w, http.StatusBadRequest, "sort inválido; use newest, oldest, largest, smallest ou key")
+			return
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 200 {
+			writeJSONError(w, http.StatusBadRequest, "limit deve estar entre 1 e 200")
+			return
+		}
+		filter.Limit = v
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "offset inválido")
+			return
+		}
+		filter.Offset = v
+	}
+
+	res, err := s.svc.Objects.SearchObjectsGlobal(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "falha ao buscar objetos")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

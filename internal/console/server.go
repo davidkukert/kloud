@@ -278,6 +278,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/replication/{id}/sync", s.requireAuth(s.handleSyncBucketReplication))
 
 	// Objects & Batch Ops
+	s.mux.HandleFunc("GET /api/v1/objects/search", s.requireAuth(s.handleSearchObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/objects", s.requireAuth(s.handleListObjects))
 	s.mux.HandleFunc("GET /api/v1/buckets/{name}/versions", s.requireAuth(s.handleListVersions))
 	s.mux.HandleFunc("POST /api/v1/buckets/{name}/objects/upload", s.requireAuth(s.handleUploadObject))
