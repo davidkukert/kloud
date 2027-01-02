@@ -292,6 +292,48 @@ type ObjectVersion struct {
 	CreatedAt      time.Time         `json:"created_at"`
 }
 
+// ObjectSearchFilter configures cross-bucket latest-object and tag search queries.
+type ObjectSearchFilter struct {
+	BucketIDs   []uuid.UUID
+	Query       string            // case-insensitive substring match on object_key
+	Prefix      string            // prefix match on object_key
+	ContentType string            // case-insensitive substring match on content_type
+	TagKeys     []string          // tag key existence filters (tags ? key)
+	Tags        map[string]string // exact key=value tag filters (tags @> jsonb)
+	MinSize     *int64
+	MaxSize     *int64
+	Compression string // "" | "zstd" | "none"
+	SSE         string // "" | "AES256" | "none"
+	SortBy      string // "newest" | "oldest" | "largest" | "smallest" | "key"
+	Limit       int
+	Offset      int
+}
+
+// ObjectSearchItem represents a matching latest object with its parent bucket metadata.
+type ObjectSearchItem struct {
+	BucketID     uuid.UUID         `json:"bucket_id"`
+	BucketName   string            `json:"bucket_name"`
+	Key          string            `json:"key"`
+	VersionID    string            `json:"version_id"`
+	Size         int64             `json:"size"`
+	StoredSize   int64             `json:"stored_size"`
+	ETag         string            `json:"etag"`
+	ContentType  string            `json:"content_type"`
+	SSEAlgorithm string            `json:"sse_algorithm,omitempty"`
+	Compression  string            `json:"compression,omitempty"`
+	LegalHold    bool              `json:"legal_hold,omitempty"`
+	Tags         map[string]string `json:"tags,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+}
+
+// ObjectSearchResult returns paginated cross-bucket search matches and total count.
+type ObjectSearchResult struct {
+	Items  []ObjectSearchItem `json:"items"`
+	Total  int64              `json:"total"`
+	Limit  int                `json:"limit"`
+	Offset int                `json:"offset"`
+}
+
 // MultipartUpload represents an in-progress S3 multipart upload.
 type MultipartUpload struct {
 	UploadID     string            `json:"upload_id"`
