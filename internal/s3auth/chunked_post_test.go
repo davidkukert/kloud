@@ -122,6 +122,13 @@ func TestAWSChunkedReaderTrailerSignatureVerification(t *testing.T) {
 	if _, err := io.ReadAll(crTruncNoCRLF); !errors.Is(err, ErrChunkSignatureMismatch) {
 		t.Fatalf("expected ErrChunkSignatureMismatch on premature EOF without CRLF, got: %v", err)
 	}
+
+	// Unsigned stream truncated right after a complete chunk (missing terminating 0 chunk) must fail with ErrUnexpectedEOF.
+	unsignedTrunc := "b\r\n" + string(payload) + "\r\n"
+	crUnsignedTrunc := NewAWSChunkedReader(strings.NewReader(unsignedTrunc))
+	if _, err := io.ReadAll(crUnsignedTrunc); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on unsigned chunked stream missing 0 chunk, got: %v", err)
+	}
 }
 
 func TestVerifyPostPolicyHardening(t *testing.T) {

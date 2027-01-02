@@ -1119,6 +1119,8 @@ func (r *ObjectRepo) ListExpiredLatestObjects(ctx context.Context, bucketID uuid
 		SELECT `+objectSelectColumns+`
 		FROM objects
 		WHERE bucket_id = $1 AND is_latest = true AND is_delete_marker = false
+		  AND legal_hold = false
+		  AND (retain_until IS NULL OR retain_until <= NOW())
 		  AND ($2 = '' OR starts_with(object_key, $2))
 		  AND created_at <= $3
 		ORDER BY created_at ASC LIMIT 500
@@ -1135,6 +1137,8 @@ func (r *ObjectRepo) ListExpiredNoncurrentVersions(ctx context.Context, bucketID
 		SELECT `+objectSelectColumns+`
 		FROM objects
 		WHERE bucket_id = $1 AND is_latest = false
+		  AND legal_hold = false
+		  AND (retain_until IS NULL OR retain_until <= NOW())
 		  AND ($2 = '' OR starts_with(object_key, $2))
 		  AND created_at <= $3
 		ORDER BY created_at ASC LIMIT 500

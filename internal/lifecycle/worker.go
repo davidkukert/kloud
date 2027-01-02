@@ -183,6 +183,11 @@ func (w *Worker) RunLifecycleOnce(ctx context.Context, now time.Time) (*model.Li
 					report.Errors++
 				} else {
 					for _, obj := range expiredObjs {
+						// Guard against race where the key was overwritten after ListExpiredLatestObjects ran.
+						current, cerr := w.svc.Objects.GetLatestObject(ctx, bucket.ID, obj.Key)
+						if cerr != nil || current.ID != obj.ID {
+							continue
+						}
 						if _, err := w.svc.DeleteObject(ctx, bucket, obj.Key, ""); err != nil {
 							report.Errors++
 							continue

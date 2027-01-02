@@ -278,6 +278,25 @@ func (r *UserRepo) SetUserTOTP(ctx context.Context, id uuid.UUID, secretEnc stri
 	return nil
 }
 
+// ConsumeTOTPStep atomically records step if strictly greater than the user's previously consumed step.
+func (r *UserRepo) ConsumeTOTPStep(ctx context.Context, id uuid.UUID, step int64) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE users
+		SET totp_last_used_step = $2
+		WHERE id = $1 AND totp_last_used_step < $2
+	`, id, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ResetTOTPStep clears the last consumed TOTP step (used during 2FA re-enrollment or disable).
+func (r *UserRepo) ResetTOTPStep(ctx context.Context, id uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE users SET totp_last_used_step = 0 WHERE id = $1`, id)
+	return err
+}
+
 func (r *UserRepo) DeleteUser(ctx context.Context, id uuid.UUID) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -578,6 +597,15 @@ func (r *UserRepo) DeleteSessionReturningIDToken(ctx context.Context, tokenHash 
 
 func (r *UserRepo) DeleteUserSessions(ctx context.Context, userID uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID)
+	return err
+}
+
+// DeleteUserSessionsExcept revokes all active sessions for userID except keepTokenHash.
+func (r *UserRepo) DeleteUserSessionsExcept(ctx context.Context, userID uuid.UUID, keepTokenHash string) error {
+	if keepTokenHash == "" {
+		return r.DeleteUserSessions(ctx, userID)
+	}
+	_, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, userID, keepTokenHash)
 	return err
 }
 

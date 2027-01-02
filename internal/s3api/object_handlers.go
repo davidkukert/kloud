@@ -72,6 +72,12 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 			writeS3Error(w, r, http.StatusBadRequest, "InvalidRequest", "Bucket is missing Object Lock Configuration.", "/"+bucketName+"/"+key)
 			return
 		}
+		if reqRetMode != "" || reqRetUntilStr != "" {
+			if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:PutObjectRetention", key, s.realIP(r), "") {
+				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName+"/"+key)
+				return
+			}
+		}
 		if reqRetMode != "" {
 			if reqRetMode != model.RetentionGovernance && reqRetMode != model.RetentionCompliance {
 				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-object-lock-mode.", "/"+bucketName+"/"+key)
@@ -86,9 +92,20 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-object-lock-retain-until-date.", "/"+bucketName+"/"+key)
 				return
 			}
+			if !t.After(time.Now().UTC()) {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "The retain until date must be in the future!", "/"+bucketName+"/"+key)
+				return
+			}
 			reqRetUntil = &t
+		} else if reqRetUntilStr != "" {
+			writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "x-amz-object-lock-mode is required with retain-until-date.", "/"+bucketName+"/"+key)
+			return
 		}
 		if reqLegalHoldStr != "" {
+			if !s.svc.AuthorizeS3ActionWithKey(user, ak, bucket, "s3:PutObjectLegalHold", key, s.realIP(r), "") {
+				writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied", "/"+bucketName+"/"+key)
+				return
+			}
 			if reqLegalHoldStr != "ON" && reqLegalHoldStr != "OFF" {
 				writeS3Error(w, r, http.StatusBadRequest, "InvalidArgument", "x-amz-object-lock-legal-hold must be ON or OFF.", "/"+bucketName+"/"+key)
 				return
@@ -163,9 +180,12 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
-	if shaHeader := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256")); shaHeader != "" &&
-		shaHeader != s3auth.UnsignedPayload && !strings.HasPrefix(shaHeader, "STREAMING-") {
-		if !strings.EqualFold(shaHeader, wr.SHA256Hex) {
+	shaExpected := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	if authRes != nil && authRes.PayloadHash != "" {
+		shaExpected = authRes.PayloadHash
+	}
+	if shaExpected != "" && shaExpected != s3auth.UnsignedPayload && !strings.HasPrefix(shaExpected, "STREAMING-") {
+		if !strings.EqualFold(shaExpected, wr.SHA256Hex) {
 			_ = s.svc.Store.Delete(wr.StorageKey)
 			writeS3Error(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", "/"+bucketName+"/"+key)
 			return
@@ -459,7 +479,9 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, user
 	if err != nil {
 		return
 	}
-	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") && s.svc.CanManageBucketCtx(r.Context(), user, bucket)
+	bypass := strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true") &&
+		(ak == nil || ak.Permissions == "" || ak.Permissions == model.KeyPermReadWrite) &&
+		s.svc.CanManageBucketCtx(r.Context(), user, bucket)
 	res, err := s.svc.DeleteObjectWithBypass(r.Context(), bucket, key, versionID, bypass)
 	if err != nil {
 		if errors.Is(err, service.ErrObjectLocked) {

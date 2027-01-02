@@ -1,12 +1,14 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/davidkukert/kloud/internal/crypto"
+	"github.com/davidkukert/kloud/internal/model"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -103,6 +105,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if user.TOTPEnabled {
+		mfaKey := "mfa:" + user.ID.String()
+		if allowed, retryAfter := s.loginLimiter.Allow(mfaKey, now); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+			writeJSONError(w, http.StatusTooManyRequests, "muitas tentativas de verificação 2FA; aguarde alguns minutos")
+			return
+		}
 		code := strings.TrimSpace(req.TOTPCode)
 		if code == "" {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -112,12 +120,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secret, decErr := s.svc.Cipher.Decrypt(user.TOTPSecretEnc)
-		if decErr != nil || !s.verifyAndConsumeTOTP(user.ID, secret, code, now) {
+		if decErr != nil || !s.verifyAndConsumeTOTP(r.Context(), user.ID, secret, code, now) {
 			s.loginLimiter.RecordFailure(limitKey, now)
+			s.loginLimiter.RecordFailure(mfaKey, now)
 			s.ipLoginLimiter.RecordFailure(ipKey, now)
 			writeJSONError(w, http.StatusUnauthorized, "código 2FA inválido")
 			return
 		}
+		s.loginLimiter.Reset(mfaKey)
 	}
 
 	s.loginLimiter.Reset(limitKey)
@@ -177,7 +187,7 @@ func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao salvar configuração 2FA")
 		return
 	}
-	s.resetTOTPStep(user.ID)
+	s.resetTOTPStep(r.Context(), user.ID)
 	uri := crypto.BuildOTPAuthURI("Kloud", user.Username, secret)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":      secret,
@@ -211,7 +221,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret, err := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc)
-	if err != nil || !s.verifyAndConsumeTOTP(user.ID, secret, req.Code, now) {
+	if err != nil || !s.verifyAndConsumeTOTP(r.Context(), user.ID, secret, req.Code, now) {
 		s.loginLimiter.RecordFailure(limitKey, now)
 		writeJSONError(w, http.StatusUnauthorized, "código inválido; verifique o horário do dispositivo")
 		return
@@ -220,6 +230,10 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.Users.SetUserTOTP(r.Context(), user.ID, fresh.TOTPSecretEnc, true); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao ativar 2FA")
 		return
+	}
+	// Revoke any pre-existing sessions other than the current one so stolen sessions cannot bypass newly enabled 2FA.
+	if curTok := extractSessionToken(r); curTok != "" {
+		_ = s.svc.Users.DeleteUserSessionsExcept(r.Context(), user.ID, crypto.HashToken(curTok))
 	}
 	s.recordConsoleAudit(r, "Enable2FA", "", "", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": true})
@@ -253,7 +267,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	}
 	verified := false
 	if req.Code != "" && fresh.TOTPSecretEnc != "" {
-		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && s.verifyAndConsumeTOTP(user.ID, secret, req.Code, now) {
+		if secret, decErr := s.svc.Cipher.Decrypt(fresh.TOTPSecretEnc); decErr == nil && s.verifyAndConsumeTOTP(r.Context(), user.ID, secret, req.Code, now) {
 			verified = true
 		}
 	}
@@ -272,15 +286,22 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "falha ao desativar 2FA")
 		return
 	}
-	s.resetTOTPStep(user.ID)
+	s.resetTOTPStep(r.Context(), user.ID)
 	s.recordConsoleAudit(r, "Disable2FA", "", "", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": false})
 }
 
-func (s *Server) verifyAndConsumeTOTP(userID uuid.UUID, secret, code string, now time.Time) bool {
+func (s *Server) verifyAndConsumeTOTP(ctx context.Context, userID uuid.UUID, secret, code string, now time.Time) bool {
 	step, ok := crypto.ValidateTOTPWithStep(secret, code, now)
 	if !ok {
 		return false
+	}
+	// Persist step consumption in PostgreSQL so TOTP replay is prevented across restarts and replicas.
+	if s.svc != nil && s.svc.Users != nil {
+		consumed, err := s.svc.Users.ConsumeTOTPStep(ctx, userID, step)
+		if err != nil || !consumed {
+			return false
+		}
 	}
 	s.totpMu.Lock()
 	defer s.totpMu.Unlock()
@@ -294,7 +315,10 @@ func (s *Server) verifyAndConsumeTOTP(userID uuid.UUID, secret, code string, now
 	return true
 }
 
-func (s *Server) resetTOTPStep(userID uuid.UUID) {
+func (s *Server) resetTOTPStep(ctx context.Context, userID uuid.UUID) {
+	if s.svc != nil && s.svc.Users != nil {
+		_ = s.svc.Users.ResetTOTPStep(ctx, userID)
+	}
 	s.totpMu.Lock()
 	delete(s.totpUsedStep, userID)
 	s.totpMu.Unlock()
@@ -363,9 +387,13 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	if rawOrg := strings.TrimSpace(r.Header.Get("X-Kloud-Org")); rawOrg != "" {
-		orgID, _, err := s.resolveActiveOrg(r)
+		orgID, role, err := s.resolveActiveOrg(r)
 		if err != nil {
 			writeJSONError(w, http.StatusForbidden, "acesso negado à organização")
+			return
+		}
+		if !model.OrgRoleCanReadBuckets(role) {
+			writeJSON(w, http.StatusOK, &model.Stats{})
 			return
 		}
 		stats, err := s.svc.Buckets.GetStatsForOrg(r.Context(), orgID)

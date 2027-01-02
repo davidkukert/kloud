@@ -59,7 +59,13 @@ func sanitizeReturnTo(raw string) string {
 	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
 		return "/"
 	}
-	if strings.ContainsAny(raw, "\r\n\\") {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f || raw[i] == '\\' {
+			return "/"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
 		return "/"
 	}
 	return raw
@@ -385,9 +391,11 @@ func (s *Server) authenticateOIDCBearer(ctx context.Context, rawToken string) (*
 			return nil, errors.New("user is inactive")
 		}
 		if mappedRole != "" && u.Role != mappedRole {
-			if synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, "", false, "", mappedRole); serr == nil {
-				u = synced
+			synced, serr := s.svc.Users.SyncOIDCUserProfile(ctx, u.ID, "", false, "", mappedRole)
+			if serr != nil {
+				return nil, fmt.Errorf("failed to sync oidc role: %w", serr)
 			}
+			u = synced
 		}
 		return u, nil
 	}

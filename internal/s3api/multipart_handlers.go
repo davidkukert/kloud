@@ -77,7 +77,11 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, user *
 	}
 
 	body := makeChunkReader(r, authRes)
-	part, err := s.svc.UploadPartAdvanced(r.Context(), bucket, key, uploadID, partNum, body, r.Header.Get("Content-MD5"), r.Header.Get("X-Amz-Content-Sha256"), ssec)
+	expectedSHA := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	if authRes != nil && authRes.PayloadHash != "" {
+		expectedSHA = authRes.PayloadHash
+	}
+	part, err := s.svc.UploadPartAdvanced(r.Context(), bucket, key, uploadID, partNum, body, r.Header.Get("Content-MD5"), expectedSHA, ssec)
 	if err != nil {
 		if writeSSECServiceError(w, r, err, "/"+bucketName+"/"+key) {
 			return

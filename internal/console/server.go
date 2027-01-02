@@ -170,7 +170,7 @@ func (s *Server) isAllowedConsoleOrigin(r *http.Request, origin string) bool {
 	}
 	if r.Host != "" {
 		h := strings.ToLower(r.Host)
-		if norm == "http://"+h || norm == "https://"+h {
+		if norm == "https://"+h || (!s.isCookieSecure() && norm == "http://"+h) {
 			return true
 		}
 	}

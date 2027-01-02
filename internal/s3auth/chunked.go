@@ -106,8 +106,7 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 				if c.verifyCfg.VerifySignatures {
 					return 0, ErrChunkSignatureMismatch
 				}
-				c.done = true
-				return 0, io.EOF
+				return 0, io.ErrUnexpectedEOF
 			}
 			return 0, fmt.Errorf("read aws-chunk header: %w", err)
 		}
@@ -180,9 +179,7 @@ func (c *AWSChunkedReader) Read(p []byte) (int, error) {
 		if c.verifyCfg.VerifySignatures {
 			return 0, ErrChunkSignatureMismatch
 		}
-		if c.remaining > 0 {
-			return n, io.ErrUnexpectedEOF
-		}
+		return n, io.ErrUnexpectedEOF
 	}
 	return n, err
 }

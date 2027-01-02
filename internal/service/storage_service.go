@@ -331,7 +331,8 @@ func (s *StorageService) CanDeleteBucketCtx(ctx context.Context, user *model.Use
 
 func isBucketAdminAction(action string) bool {
 	switch action {
-	case "s3:DeleteBucket",
+	case "s3:CreateBucket", "s3:DeleteBucket",
+		"s3:PutBucketAcl",
 		"s3:PutBucketPolicy", "s3:DeleteBucketPolicy",
 		"s3:PutBucketCORS", "s3:DeleteBucketCORS",
 		"s3:PutLifecycleConfiguration", "s3:DeleteLifecycleConfiguration",

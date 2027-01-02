@@ -19,27 +19,37 @@ const STATUS_META = {
 };
 
 let migPollTimer = null;
+let migSession = 0;
 
-export function stopMigrationsPolling() {
+function clearMigPollTimer() {
   if (migPollTimer) {
     clearInterval(migPollTimer);
     migPollTimer = null;
   }
 }
 
+export function stopMigrationsPolling() {
+  migSession++;
+  clearMigPollTimer();
+}
+
 export async function renderMigrationsView(container, ctx) {
   stopMigrationsPolling();
+  const session = migSession;
   const { openModal, closeModal } = ctx;
 
   const draw = async () => {
+    if (session !== migSession) return;
     let data;
     try {
       data = await apiRequest('/api/v1/migrations');
     } catch (err) {
+      if (session !== migSession) return;
       container.innerHTML = `<div class="inline-alert inline-alert-danger">${escapeHtml(err.message)}</div>`;
-      stopMigrationsPolling();
+      clearMigPollTimer();
       return;
     }
+    if (session !== migSession) return;
     const jobs = data.migrations || [];
     const hasActive = jobs.some((j) => j.status === 'pending' || j.status === 'running');
 
@@ -128,10 +138,10 @@ export async function renderMigrationsView(container, ctx) {
       });
     });
 
-    if (hasActive && !migPollTimer) {
+    if (hasActive && !migPollTimer && session === migSession) {
       migPollTimer = setInterval(draw, 1500);
     } else if (!hasActive) {
-      stopMigrationsPolling();
+      clearMigPollTimer();
     }
   };
 

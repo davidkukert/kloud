@@ -529,21 +529,30 @@ func (s *Service) ChangePlan(ctx context.Context, orgID, planID uuid.UUID, actor
 		return nil, fmt.Errorf("%w: regularize faturas pendentes antes de alterar o plano", ErrPlanChangeBlocked)
 	}
 	if cur.Plan != nil && plan.MonthlyPriceCents < cur.Plan.MonthlyPriceCents {
-		invs, ierr := s.repo.ListInvoices(ctx, &orgID, "", 50)
-		if ierr != nil {
-			return nil, ierr
-		}
-		for _, inv := range invs {
-			if (inv.Status == model.InvoiceStatusOpen || inv.Status == model.InvoiceStatusOverdue) && inv.TotalCents > 0 {
-				return nil, fmt.Errorf("%w: existem faturas em aberto; quite-as antes de fazer downgrade", ErrPlanChangeBlocked)
+		for _, unpaidStatus := range []string{model.InvoiceStatusOpen, model.InvoiceStatusOverdue} {
+			invs, ierr := s.repo.ListInvoices(ctx, &orgID, unpaidStatus, 50)
+			if ierr != nil {
+				return nil, ierr
+			}
+			for _, inv := range invs {
+				if inv.TotalCents > 0 {
+					return nil, fmt.Errorf("%w: existem faturas em aberto; quite-as antes de fazer downgrade", ErrPlanChangeBlocked)
+				}
 			}
 		}
 		if plan.OveragePolicy == model.OverageBlock {
 			_ = s.Flush(ctx)
 			start, end := MonthBounds(time.Now().UTC())
 			usage, uerr := s.repo.GetUsageSummary(ctx, orgID, start, end)
-			if uerr == nil && usage != nil {
-				if (plan.IncludedStorageBytes > 0 && usage.CurrentStorageBytes > plan.IncludedStorageBytes) ||
+			if uerr != nil {
+				return nil, uerr
+			}
+			if usage != nil {
+				storageUsed := usage.CurrentStorageBytes
+				if usage.PeakStorageBytes > storageUsed {
+					storageUsed = usage.PeakStorageBytes
+				}
+				if (plan.IncludedStorageBytes > 0 && storageUsed > plan.IncludedStorageBytes) ||
 					(plan.IncludedEgressBytes > 0 && usage.EgressBytes > plan.IncludedEgressBytes) ||
 					(plan.IncludedIngressBytes > 0 && usage.IngressBytes > plan.IncludedIngressBytes) ||
 					(plan.IncludedClassAOps > 0 && usage.ClassAOps > plan.IncludedClassAOps) ||
@@ -715,6 +724,7 @@ func (s *Service) GenerateInvoicesForMonth(ctx context.Context, periodMonth stri
 		return nil, 0, err
 	}
 	created = make([]model.BillingInvoice, 0)
+	var firstErr error
 	for _, acct := range accounts {
 		targetID := acct.OrgID
 		if targetID == uuid.Nil {
@@ -726,11 +736,15 @@ func (s *Service) GenerateInvoicesForMonth(ctx context.Context, periodMonth stri
 			continue
 		}
 		if err != nil {
-			return created, skipped, err
+			slog.Warn("falha ao gerar fatura para conta", "org_id", targetID.String(), "period", periodMonth, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		created = append(created, *inv)
 	}
-	return created, skipped, nil
+	return created, skipped, firstErr
 }
 
 // MarkInvoicePaid settles an open or overdue invoice and reactivates the account if no overdue invoices remain.
@@ -901,9 +915,11 @@ func (s *Service) RunOverdueCheck(ctx context.Context, now time.Time) (markedOve
 		}
 	}
 
-	if now.UTC().Day() == 1 {
+	if now.UTC().Day() <= 5 {
 		prevMonth := now.UTC().AddDate(0, -1, 0).Format("2006-01")
-		_, _, _ = s.GenerateInvoicesForMonth(ctx, prevMonth, nil, "billing-worker")
+		if _, _, genErr := s.GenerateInvoicesForMonth(ctx, prevMonth, nil, "billing-worker"); genErr != nil {
+			slog.Warn("billing auto-invoicing failed", "month", prevMonth, "err", genErr)
+		}
 	}
 
 	return markedOverdue, suspended, nil

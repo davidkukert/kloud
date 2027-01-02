@@ -33,9 +33,13 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := strings.TrimSpace(req.Username)
-	email := strings.TrimSpace(req.Email)
+	email := strings.ToLower(strings.TrimSpace(req.Email))
 	if username == "" || email == "" || len(req.Password) < 6 {
 		writeJSONError(w, http.StatusBadRequest, "informe usuário, e-mail e senha (mínimo 6 caracteres)")
+		return
+	}
+	if !isValidEmail(email) {
+		writeJSONError(w, http.StatusBadRequest, "informe um endereço de e-mail válido")
 		return
 	}
 	if len(req.Password) > 72 {

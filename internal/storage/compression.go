@@ -106,10 +106,14 @@ func (z *zstdReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
 		if z.dec == nil {
 			return 0, errors.New("zstd decoder unavailable")
 		}
-		if _, err := io.CopyN(io.Discard, z.dec, target-z.pos); err != nil && err != io.EOF {
-			return 0, err
+		copied, err := io.CopyN(io.Discard, z.dec, target-z.pos)
+		z.pos += copied
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return z.pos, io.ErrUnexpectedEOF
+			}
+			return z.pos, err
 		}
-		z.pos = target
 	}
 	return z.pos, nil
 }

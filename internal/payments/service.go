@@ -187,7 +187,15 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		return nil, repo.ErrNotFound
 	}
 
-	// Idempotent handling: refunded is terminal; paid retries invoice settlement to heal transient failures.
+	// Ignore unrecognized / non-state-changing webhook events without mutating transaction state.
+	if ev.Status == "" {
+		return tx, nil
+	}
+
+	// Idempotent deduplication by webhook event ID and terminal state guard.
+	if ev.EventID != "" && tx.LastWebhookEventID == ev.EventID {
+		return tx, nil
+	}
 	if tx.Status == "refunded" {
 		return tx, nil
 	}
@@ -222,8 +230,25 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 			nil,
 			"payment-webhook:"+tx.Provider,
 		)
-		if markErr != nil && !errors.Is(markErr, repo.ErrInvalidTransition) {
-			return nil, markErr
+		if markErr != nil {
+			if errors.Is(markErr, repo.ErrInvalidTransition) {
+				// Distinguish already-paid (idempotent) from voided invoice (must not silently mark tx paid).
+				inv, ierr := s.billingSvc.Repo().GetInvoice(ctx, tx.InvoiceID)
+				if ierr != nil {
+					return nil, ierr
+				}
+				if inv.Status == model.InvoiceStatusVoid {
+					s.recordAudit(ctx, "payment.webhook.void_invoice_conflict", map[string]any{
+						"tx_id":      tx.ID.String(),
+						"invoice_id": tx.InvoiceID.String(),
+						"provider":   tx.Provider,
+						"charge_id":  tx.ProviderChargeID,
+					})
+					return nil, repo.ErrInvalidTransition
+				}
+			} else {
+				return nil, markErr
+			}
 		}
 		if tx.Status == "paid" {
 			return tx, nil
@@ -243,7 +268,11 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, r *htt
 		return updated, nil
 	}
 
+	// Never regress a paid transaction on non-refund events, nor regress failed/expired back to pending.
 	if tx.Status == "paid" && ev.Status != "refunded" {
+		return tx, nil
+	}
+	if (tx.Status == "failed" || tx.Status == "expired") && ev.Status == "pending" {
 		return tx, nil
 	}
 
@@ -285,6 +314,12 @@ func (s *Service) SimulateConfirm(ctx context.Context, txID, orgID uuid.UUID) (*
 	}
 	if orgID != uuid.Nil && tx.OrgID != orgID {
 		return nil, repo.ErrNotFound
+	}
+	if tx.Status != "pending" {
+		return nil, repo.ErrInvalidTransition
+	}
+	if tx.ExpiresAt != nil && time.Now().UTC().After(*tx.ExpiresAt) {
+		return nil, repo.ErrInvalidTransition
 	}
 	sim, ok := s.providers["simulated"].(*SimulatedProvider)
 	if !ok {

@@ -30,6 +30,11 @@ var specialBlockedPrefixes = mustParsePrefixes([]string{
 	"fec0::/10",
 	"64:ff9b::/96",
 	"64:ff9b:1::/48",
+	"::/96",
+	"::ffff:0:0:0/96",
+	"2002::/16",
+	"2001::/32",
+	"2001:10::/28",
 })
 
 func mustParsePrefixes(raw []string) []netip.Prefix {

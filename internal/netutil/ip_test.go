@@ -39,4 +39,13 @@ func TestRealClientIPRightToLeftAndIPv4Mapped(t *testing.T) {
 	if got := RealClientIP(req3, trusted); got != "198.51.100.99" {
 		t.Fatalf("mapped proxy in XFF: got %q want 198.51.100.99", got)
 	}
+
+	// Multiple X-Forwarded-For header lines: proxy appends a second header; must evaluate all values right-to-left.
+	req4 := httptest.NewRequest("GET", "/", nil)
+	req4.RemoteAddr = "10.0.0.1:8080"
+	req4.Header.Add("X-Forwarded-For", "1.2.3.4")
+	req4.Header.Add("X-Forwarded-For", "198.51.100.55")
+	if got := RealClientIP(req4, trusted); got != "198.51.100.55" {
+		t.Fatalf("multi-header XFF: got %q want 198.51.100.55", got)
+	}
 }

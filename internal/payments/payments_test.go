@@ -250,6 +250,29 @@ func TestStripeProvider_MockedAPIAndSignature(t *testing.T) {
 			t.Fatalf("expected payment_status=%q not to produce paid status, got %+v", ps, uEv)
 		}
 	}
+	// Partial refund must not reopen the entire invoice (status remains empty no-op).
+	partialRefBody := []byte(`{"id":"evt_r2","type":"charge.refunded","data":{"object":{"id":"ch_999","amount":29900,"amount_refunded":5000,"refunded":false,"currency":"brl","metadata":{"invoice_id":"` + inv.ID.String() + `"}}}}`)
+	prReq := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(partialRefBody))
+	prReq.Header.Set("Stripe-Signature", sign(now, partialRefBody))
+	prEv, err := prov.ParseWebhook(prReq, partialRefBody)
+	if err != nil {
+		t.Fatalf("Stripe ParseWebhook partial refund: %v", err)
+	}
+	if prEv.Status != "" {
+		t.Fatalf("expected partial refund to return empty status (no-op), got %q", prEv.Status)
+	}
+
+	// Unrecognized Stripe event type must yield empty status (no-op), never "pending".
+	unkBody := []byte(`{"id":"evt_unk1","type":"customer.updated","data":{"object":{"id":"cus_123"}}}`)
+	unkReq := httptest.NewRequest(http.MethodPost, "/wh", bytes.NewReader(unkBody))
+	unkReq.Header.Set("Stripe-Signature", sign(now, unkBody))
+	unkEv, err := prov.ParseWebhook(unkReq, unkBody)
+	if err != nil {
+		t.Fatalf("Stripe ParseWebhook unknown event: %v", err)
+	}
+	if unkEv.Status != "" {
+		t.Fatalf("expected unknown event to return empty status, got %q", unkEv.Status)
+	}
 }
 
 func TestPaymentService_RetryHealAndRefundReopen(t *testing.T) {
@@ -322,20 +345,23 @@ func TestPaymentService_RetryHealAndRefundReopen(t *testing.T) {
 	if _, err := payRepo.UpdateTransactionStatus(ctx, tx.ID, "paid", &paidAt, "ev-prior", nil); err != nil {
 		t.Fatalf("force tx paid: %v", err)
 	}
-	sendWH := func(eventID, status string) *model.PaymentTransaction {
-		t.Helper()
+	sendWHRaw := func(chargeID string, invoiceID uuid.UUID, amountCents int64, currency, eventID, status string) (*model.PaymentTransaction, error) {
 		raw, _ := json.Marshal(map[string]any{
 			"event_id":           eventID,
-			"provider_charge_id": tx.ProviderChargeID,
-			"invoice_id":         inv.ID.String(),
+			"provider_charge_id": chargeID,
+			"invoice_id":         invoiceID.String(),
 			"method":             "pix",
 			"status":             status,
-			"amount_cents":       tx.AmountCents,
-			"currency":           tx.Currency,
+			"amount_cents":       amountCents,
+			"currency":           currency,
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payments/simulated", bytes.NewReader(raw))
 		req.Header.Set(SimulatedSignatureHeader, simProv.SignPayload(raw))
-		got, err := paySvc.HandleWebhook(ctx, "simulated", req)
+		return paySvc.HandleWebhook(ctx, "simulated", req)
+	}
+	sendWH := func(eventID, status string) *model.PaymentTransaction {
+		t.Helper()
+		got, err := sendWHRaw(tx.ProviderChargeID, inv.ID, tx.AmountCents, tx.Currency, eventID, status)
 		if err != nil {
 			t.Fatalf("HandleWebhook(%s): %v", status, err)
 		}
@@ -357,5 +383,27 @@ func TestPaymentService_RetryHealAndRefundReopen(t *testing.T) {
 	reopened, err := billingRepo.GetInvoice(ctx, inv.ID)
 	if err != nil || (reopened.Status != model.InvoiceStatusOpen && reopened.Status != model.InvoiceStatusOverdue) {
 		t.Fatalf("expected refunded webhook to reopen invoice, got status=%v err=%v", reopened, err)
+	}
+
+	// Create a new charge on the reopened invoice, mark it failed, and verify "pending" cannot regress it.
+	tx2, err := paySvc.CreateInvoicePayment(ctx, inv.ID, u.ID, "pix")
+	if err != nil {
+		t.Fatalf("CreateInvoicePayment 2: %v", err)
+	}
+	failedTx, err := sendWHRaw(tx2.ProviderChargeID, inv.ID, tx2.AmountCents, tx2.Currency, "ev-fail-1", "failed")
+	if err != nil || failedTx.Status != "failed" {
+		t.Fatalf("expected failed status, got %+v err=%v", failedTx, err)
+	}
+	afterPending, err := sendWHRaw(tx2.ProviderChargeID, inv.ID, tx2.AmountCents, tx2.Currency, "ev-pend-1", "pending")
+	if err != nil || afterPending.Status != "failed" {
+		t.Fatalf("expected failed tx not to regress to pending, got %+v err=%v", afterPending, err)
+	}
+
+	// Void the invoice and verify a late "paid" webhook returns ErrInvalidTransition instead of silently marking tx paid.
+	if _, err := billingSvc.VoidInvoice(ctx, inv.ID, "cancelada", &u.ID, u.Username); err != nil {
+		t.Fatalf("VoidInvoice: %v", err)
+	}
+	if _, err := sendWHRaw(tx2.ProviderChargeID, inv.ID, tx2.AmountCents, tx2.Currency, "ev-void-paid", "paid"); !errors.Is(err, repo.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition settling payment on void invoice, got: %v", err)
 	}
 }

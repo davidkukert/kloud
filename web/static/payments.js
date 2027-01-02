@@ -4,6 +4,7 @@ import { escapeHtml, formatBRL, formatDate, copyText, showToast } from './utils.
 export function openInvoicePaymentModal({ invoice, provider, openModal, closeModal, onPaid }) {
   let activeMethod = provider === 'stripe' ? 'card' : 'pix';
   let pollTimer = null;
+  let loadSeq = 0;
 
   const stopPolling = () => {
     if (pollTimer) {
@@ -35,9 +36,12 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
           </div>
         `;
       } else if (activeMethod === 'pix') {
+        const safeQr = typeof tx.pix_qr_code === 'string' && /^(data:image\/(png|svg\+xml);base64,|https:\/\/)/i.test(tx.pix_qr_code.trim())
+          ? tx.pix_qr_code.trim()
+          : '';
         content = `
           <div class="pix-box">
-            ${tx.pix_qr_code ? `<img src="${escapeHtml(tx.pix_qr_code)}" alt="QR Code Pix" class="pix-qr" />` : ''}
+            ${safeQr ? `<img src="${escapeHtml(safeQr)}" alt="QR Code Pix" class="pix-qr" />` : ''}
             <div class="pix-details">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                 <span class="badge badge-accent">Pix Copia e Cola</span>
@@ -58,6 +62,9 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
           </div>
         `;
       } else {
+        const safeCheckoutUrl = typeof tx.checkout_url === 'string' && /^https?:\/\//i.test(tx.checkout_url.trim())
+          ? tx.checkout_url.trim()
+          : '';
         content = `
           <div class="panel" style="padding:18px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -68,8 +75,8 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
               Total a pagar: <strong>${formatBRL(tx.amount_cents)}</strong> (${escapeHtml(invoice.invoice_number)}).
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              ${!isSandbox && tx.checkout_url ? `
-                <a href="${escapeHtml(tx.checkout_url)}" target="_blank" rel="noopener" class="btn btn-primary" style="text-decoration:none;">Abrir Checkout Seguro</a>
+              ${!isSandbox && safeCheckoutUrl ? `
+                <a href="${escapeHtml(safeCheckoutUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration:none;">Abrir Checkout Seguro</a>
               ` : ''}
               ${isSandbox ? `
                 <button type="button" class="btn btn-primary" id="simulate-pay-btn">Simular pagamento aprovado</button>
@@ -135,6 +142,7 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
   };
 
   const loadCharge = async () => {
+    const seq = ++loadSeq;
     stopPolling();
     renderBody(null, provider || 'simulated', true, '');
     try {
@@ -142,16 +150,22 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
         method: 'POST',
         body: { method: activeMethod },
       });
+      if (seq !== loadSeq || !document.getElementById('pay-invoice-root')) return;
       const provName = res.provider || provider || 'simulated';
       renderBody(res.transaction, provName, false, '');
       if (res.transaction?.status === 'pending') {
+        stopPolling();
         pollTimer = setInterval(async () => {
-          if (!document.getElementById('pay-invoice-root')) {
+          if (seq !== loadSeq || !document.getElementById('pay-invoice-root')) {
             stopPolling();
             return;
           }
           try {
             const inv = await apiRequest(`/api/v1/billing/invoices/${encodeURIComponent(invoice.id)}`);
+            if (seq !== loadSeq || !document.getElementById('pay-invoice-root')) {
+              stopPolling();
+              return;
+            }
             if (inv.status === 'paid') {
               stopPolling();
               showToast('Pagamento confirmado!');
@@ -162,6 +176,7 @@ export function openInvoicePaymentModal({ invoice, provider, openModal, closeMod
         }, 4000);
       }
     } catch (err) {
+      if (seq !== loadSeq || !document.getElementById('pay-invoice-root')) return;
       renderBody(null, provider || 'simulated', false, err.message);
     }
   };

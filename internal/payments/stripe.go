@@ -161,6 +161,7 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 				AmountReceived    int64             `json:"amount_received"`
 				AmountRefunded    int64             `json:"amount_refunded"`
 				Amount            int64             `json:"amount"`
+				Refunded          bool              `json:"refunded"`
 				Currency          string            `json:"currency"`
 				ClientReferenceID string            `json:"client_reference_id"`
 				Metadata          map[string]string `json:"metadata"`
@@ -170,7 +171,7 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return nil, fmt.Errorf("webhook Stripe inválido: %w", err)
 	}
-	status := "pending"
+	status := ""
 	switch ev.Type {
 	case "checkout.session.completed":
 		if ev.Data.Object.PaymentStatus == "paid" {
@@ -183,7 +184,10 @@ func (p *StripeProvider) ParseWebhook(r *http.Request, body []byte) (*WebhookEve
 	case "checkout.session.expired":
 		status = "expired"
 	case "charge.refunded":
-		status = "refunded"
+		// Only reopen the entire invoice on a full refund (partial refunds must not mark the full invoice unpaid).
+		if ev.Data.Object.Refunded || (ev.Data.Object.Amount > 0 && ev.Data.Object.AmountRefunded >= ev.Data.Object.Amount) || (ev.Data.Object.Amount == 0 && ev.Data.Object.AmountRefunded > 0) {
+			status = "refunded"
+		}
 	}
 	amountCents := ev.Data.Object.AmountTotal
 	if amountCents == 0 {

@@ -649,6 +649,19 @@ func (r *OrgRepo) DeleteInvite(ctx context.Context, orgID, inviteID uuid.UUID) e
 	return nil
 }
 
+// DeletePendingInvitesByOrgAndEmail revokes any unaccepted invites for email in orgID (used on member removal or role changes).
+func (r *OrgRepo) DeletePendingInvitesByOrgAndEmail(ctx context.Context, orgID uuid.UUID, email string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM organization_invites
+		WHERE org_id = $1 AND lower(email) = $2 AND accepted_at IS NULL
+	`, orgID, email)
+	return err
+}
+
 func (r *OrgRepo) DeleteExpiredInvites(ctx context.Context) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `DELETE FROM organization_invites WHERE expires_at < NOW() OR accepted_at < NOW() - INTERVAL '30 days'`)
 	if err != nil {

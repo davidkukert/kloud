@@ -177,6 +177,11 @@ func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, r
 		return err
 	}
 
+	if w.svc.Billing != nil {
+		if err := w.svc.Billing.CheckAccess(ctx, srcBucket.BillingOrgID(), "read", obj.Size); err != nil {
+			return err
+		}
+	}
 	client, err := w.buildRemoteClient(ctx, rule)
 	if err != nil {
 		return err
@@ -195,6 +200,9 @@ func (w *Worker) replicateOnePut(ctx context.Context, srcBucket *model.Bucket, r
 		ContentType:   aws.String(obj.ContentType),
 		Metadata:      obj.UserMetadata,
 	})
+	if err == nil && w.svc.Billing != nil {
+		w.svc.Billing.RecordUsage(srcBucket.BillingOrgID(), srcBucket.ID, srcBucket.Name, obj.Size, 0, 0, 1)
+	}
 	return err
 }
 
